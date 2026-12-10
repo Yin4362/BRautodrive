@@ -1,335 +1,65 @@
-from collections import deque
-import ctypes
-import os
+"""Tkinter overlay UI and autopilot monitoring loop for BRautodrive."""
+
 import re
-import subprocess
-import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import ttk
+
 import mss
-from PIL import Image, ImageFilter, ImageOps
-import pydirectinput
-import pytesseract
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
-    try:
-        ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:
-        pass
-
-if sys.platform == "win32":
-    try:
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)
-        ctypes.windll.kernel32.FreeConsole()
-    except Exception:
-        pass
-
-    _orig_popen = subprocess.Popen
-
-    def _hidden_popen(*args, **kwargs):
-        si = kwargs.get("startupinfo") or subprocess.STARTUPINFO()
-        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = subprocess.SW_HIDE
-        kwargs["startupinfo"] = si
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
-        return _orig_popen(*args, **kwargs)
-
-    subprocess.Popen = _hidden_popen
-
-
-def _find_tesseract():
-    base = sys._MEIPASS if hasattr(sys, "_MEIPASS") else (
-        os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
-    )
-    for p in (os.path.join(base, "Tesseract-OCR", "tesseract.exe"), r"C:\Program Files\Tesseract-OCR\tesseract.exe"):
-        if os.path.exists(p):
-            return p
-    return "tesseract"
-
-
-pytesseract.pytesseract.tesseract_cmd = _find_tesseract()
-
-REGIONS = {
-    k: {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
-    for k, (x1, y1, x2, y2) in {
-        "depart": (552, 1949, 638, 1974),
-        "expt_depart": (853, 2005, 1001, 2027),
-        "target_hm": (884, 1966, 1005, 2000),
-        "current_hms": (893, 2106, 1001, 2132),
-        "remindUI": (1761, 58, 2073, 135),
-        "now_speed": (97, 2080, 147, 2109),
-        "speed_limit": (97, 2113, 142, 2136),
-        "arrsta": (551, 2100, 685, 2133),
-        "signal": (243, 1930, 383, 2094),
-        "distance": (243, 2113, 368, 2139),
-    }.items()
-}
-
-WIN_W, WIN_H = 790, 470
-MIN_LIMIT, MAX_LIMIT = 5, 250
-MAX_SPD_JUMP = 60  # 單次輪詢允許的最大合理速度跳變（mph）
-PLAT_BRAKE_SPD, PLAT_CLOSE_SPD = 45, 35
-METERS_PER_MILE = 1609.344
-PLAT_CLOSE_METERS = 70.0
-PLAT_CLOSE_MI = PLAT_CLOSE_METERS / METERS_PER_MILE
-PLAT_50_MI = 0.38  # 距離車站尚餘約 0.35mi 以下改以 50 為新限速（含 OCR 微幅誤差）
-PLAT_60_MI = 0.85  # 距離車站尚餘約 0.8mi 以下改以 60 為新限速（含 OCR 微幅誤差）
-PLAT_NO_ACCEL_MI = 0.20  # 距離車站尚餘 0.2mi 以下禁止加速
-ARR_CONFIRM_READS = 3  # arrsta 需連續 3 次明確符合進站條件才視為生效，避免誤觸發
-CHANGE_STREAK_MIN = 2  # now_speed 連續同向變化次數門檻
-STABLE_READS, ZERO_READS, STALL_READS = 1, 2, 2
-STOP_CONFIRM_READS = 2  # 確認完全停定需連續讀到 0 的次數
-SPEED_CHANGE_COOLDOWN, SIG_SAVE_INT = 0.6, 0.8
-READ_INTERVAL = 0.25  # 加快各區域讀取更新間隔（秒）
-LOOP_SLEEP = 0.10  # 主迴圈反應間隔（秒）
-SPD_CHANGING_WINDOW = 0.9  # 判定速度仍在上升/下降的觀察時間窗（秒）
-STEP_MPH, DOOR_DELAY = 5, 0.5
-ACCEL_KEY, BRAKE_KEY = "w", "s"
-SPEED_STEP_INTERVAL, SPEED_HOLD_TIME = 0.11, 0.06
-KEY_WORKER_MAX_SEC = 6.0  # 單次按鍵序列最長允許時間，防止異常卡死
-
-
-def round_step(delta):
-    diff = abs(delta)
-    if diff > 1 or diff < 1:
-        rk = max(1, int(diff // STEP_MPH) * STEP_MPH)
-        return rk, max(1, int(diff // STEP_MPH))
-    rk = max(STEP_MPH, int(round(diff / STEP_MPH) * STEP_MPH))
-    return rk, max(1, rk // STEP_MPH)
-
-
-def in_plat_zone(r):
-    return r is not None and ((0.003 <= r <= 0.0035) or (3.0 <= r <= 3.5))
-
-
-def has_bright(img, th=110, ratio=0.01):
-    px = list(ImageOps.grayscale(img).getdata())
-    return bool(px) and (sum(v >= th for v in px) / len(px)) >= ratio
-
-
-def grab_rgb(sct, box):
-    raw = sct.grab(box)
-    return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-
-
-def has_color(img, mode="red", ratio=0.015):
-    px = list(img.convert("RGB").getdata())
-    if not px:
-        return False
-    if mode == "red":
-        cnt = sum(r >= 150 and r - g >= 55 and r - b >= 55 for r, g, b in px)
-    else:
-        cnt = sum(r >= 165 and g >= 130 and b <= 135 and r - b >= 65 and g - b >= 40 for r, g, b in px)
-    return (cnt / len(px)) >= ratio
-
-
-def count_dots(img):
-    rgb = img.convert("RGB")
-    w, h = rgb.size
-    px = rgb.load()
-    ym = [[False] * w for _ in range(h)]
-    rm = [[False] * w for _ in range(h)]
-    lm = [[False] * w for _ in range(h)]
-    gm = [[False] * w for _ in range(h)]
-    for y in range(h):
-        for x in range(w):
-            r, g, b = px[x, y]
-            if r >= 165 and g >= 130 and b <= 135 and r - b >= 65 and g - b >= 40:
-                ym[y][x] = True
-            elif r >= 165 and g <= 95 and b <= 95 and r - g >= 75 and r - b >= 75:
-                rm[y][x] = True
-            elif g >= 150 and r <= 120 and g - r >= 45 and g - b >= 45:
-                gm[y][x] = True
-            elif r >= 170 and g >= 165 and b >= 160 and abs(r - g) <= 20 and abs(g - b) <= 20:
-                lm[y][x] = True
-
-    def blobs(mask):
-        vis = [[False] * w for _ in range(h)]
-        n = 0
-        for y in range(h):
-            for x in range(w):
-                if mask[y][x] and not vis[y][x]:
-                    q = deque([(x, y)])
-                    vis[y][x] = True
-                    area = 0
-                    x0 = x1 = x
-                    y0 = y1 = y
-                    while q:
-                        cx, cy = q.popleft()
-                        area += 1
-                        if cx < x0: x0 = cx
-                        elif cx > x1: x1 = cx
-                        if cy < y0: y0 = cy
-                        elif cy > y1: y1 = cy
-                        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-                            if 0 <= nx < w and 0 <= ny < h and mask[ny][nx] and not vis[ny][nx]:
-                                vis[ny][nx] = True
-                                q.append((nx, ny))
-                    if area >= 16 and 0.5 <= ((x1 - x0 + 1) / max(1, y1 - y0 + 1)) <= 2.0:
-                        n += 1
-        return n
-
-    return blobs(ym), blobs(rm), blobs(lm), blobs(gm)
-
-
-def ocr_dist_variants(img):
-    """多組前處理嘗試辨識距離/站點區域，回傳第一組非空字串"""
-    scale = 4
-    base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-    base = ImageOps.autocontrast(base, cutoff=1)
-
-    variants = [
-        base.point(lambda x: 255 if x > 105 else 0),
-        base.point(lambda x: 255 if x > 80 else 0),
-        ImageOps.invert(base).point(lambda x: 255 if x > 105 else 0),
-    ]
-    for g in variants:
-        for psm in (7, 6):
-            txt = pytesseract.image_to_string(g, config=f"--psm {psm}").strip()
-            cleaned = " ".join(txt.split()).strip()
-            if cleaned:
-                return cleaned
-    return ""
-
-
-def grab_dist_ocr(sct, box):
-    return ocr_dist_variants(grab_rgb(sct, box))
-
-
-def parse_signal_distance(txt, allow_plain_meters=False):
-    """
-    擷取 Signal distance 數字與單位（m / mi）。
-    若無合法數字或為亂碼，回傳 (None, None, None)。
-    """
-    if not txt:
-        return None, None, None
-    s = " ".join(txt.lower().replace(",", ".").replace("。", ".").split()).strip()
-    if not s or s in {"--", "-", "ee", "na", "n/a", "none", "null"}:
-        return None, None, None
-
-    m_m = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*m(?![a-z])", s)
-    if m_m:
-        val_m = float(m_m.group(1))
-        if 0.0 <= val_m <= 5000.0:
-            return val_m / METERS_PER_MILE, "m", val_m
-        return None, None, None
-
-    m_mi = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*mi\b", s)
-    if m_mi:
-        val_mi = float(m_mi.group(1))
-        if 0.0 <= val_mi <= 50.0:
-            return val_mi, "mi", val_mi * METERS_PER_MILE
-        return None, None, None
-
-    m_flt = re.search(r"(?<![a-z0-9.])(\d+\.\d+)(?![a-z0-9.])", s)
-    if m_flt:
-        val_mi = float(m_flt.group(1))
-        if 0.0 <= val_mi <= 50.0:
-            return val_mi, "mi", val_mi * METERS_PER_MILE
-        return None, None, None
-
-    m_int = re.search(r"(?<![a-z0-9.])(\d{1,4})(?![a-z0-9.])", s)
-    if m_int:
-        num = float(m_int.group(1))
-        if allow_plain_meters and 0.0 <= num <= 2000.0:
-            return num / METERS_PER_MILE, "m", num
-        if 0.0 <= num <= 50.0:
-            return num, "mi", num * METERS_PER_MILE
-        return None, None, None
-
-    return None, None, None
-
-
-def parse_arrsta_dist(norm_txt):
-    """僅在出現明確進站距離格式（in X.Xmi / in XXm）時擷取距離，避免雜訊誤觸發"""
-    m_m = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*m(?![a-z])", norm_txt)
-    if m_m:
-        val_m = float(m_m.group(1))
-        if 0.0 < val_m <= 2000.0:
-            return val_m / METERS_PER_MILE, f"in {val_m:g}m"
-
-    m_mi = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*mi\b", norm_txt)
-    if m_mi:
-        val_mi = float(m_mi.group(1))
-        if 0.0 < val_mi <= 5.0:
-            return val_mi, f"in {val_mi:g}mi"
-
-    return None, None
-
-
-def norm_ocr(txt):
-    s = " ".join((txt or "").split()).strip()
-    return "--" if not s or s.lower() in {"ee", "--", "-"} else s
-
-
-def ocr_img(img, wl="", psm=7, inv=False):
-    scale = 3 if min(img.size) <= 45 else 2
-    g = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-    g = ImageOps.autocontrast(g, cutoff=2)
-    g = g.filter(ImageFilter.MedianFilter(size=3))
-    if inv:
-        g = ImageOps.invert(g).point(lambda x: 255 if x > 145 else 0)
-    else:
-        g = g.point(lambda x: 255 if x > 125 else 0)
-    cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={wl}" if wl else "")
-    return pytesseract.image_to_string(g, config=cfg).strip()
-
-
-def grab_ocr(sct, box, wl="", psm=7, inv=False):
-    return ocr_img(grab_rgb(sct, box), wl, psm, inv)
-
-
-def extract_expt_time(txt):
-    """偵測文字中是否包含 'Expt.'（或 'Expt'），若有則擷取其後方的 HH:MM 時間秒數"""
-    if not txt:
-        return None
-    m = re.search(r"\bexpt\.?[\s:：-]*(\d{1,2}:\d{2})\b", txt.strip(), flags=re.IGNORECASE)
-    if not m:
-        return None
-    return parse_sec(m.group(1))
-
-
-def parse_sec(s, has_s=False):
-    m = re.match(r"^(\d{1,2}):(\d{2}):(\d{2})$" if has_s else r"^(\d{1,2}):(\d{2})$", s.strip())
-    if not m:
-        return None
-    v = [int(x) for x in m.groups()]
-    h, mi, sec = v[0], v[1], (v[2] if has_s else 0)
-    return None if (h > 23 or mi > 59 or sec > 59) else h * 3600 + mi * 60 + sec
-
-
-def press_key(k, hold=0.06):
-    pydirectinput.keyDown(k)
-    time.sleep(hold)
-    pydirectinput.keyUp(k)
-
-
-def press_t3(interval=0.10, delay=DOOR_DELAY):
-    if delay > 0:
-        time.sleep(delay)
-    for i in range(3):
-        press_key("t")
-        if i < 2:
-            time.sleep(interval)
-
-
-def test_door_aws():
-    press_t3(delay=0.0)
-    time.sleep(0.12)
-    press_key("q", 0.06)
-
-
-def resolve_tier(norm_lim, yel_lim=None, sig_lim=None, low_lim=None):
-    for val, src in ((low_lim, "lower"), (sig_lim, "signal"), (yel_lim, "yellow"), (norm_lim, "limit")):
-        if val is not None:
-            return val, src
-    return None, "none"
+from .config import (
+    ACCEL_KEY,
+    ARR_CONFIRM_READS,
+    BRAKE_KEY,
+    CHANGE_STREAK_MIN,
+    KEY_WORKER_MAX_SEC,
+    LOOP_SLEEP,
+    MAX_LIMIT,
+    MAX_SPD_JUMP,
+    METERS_PER_MILE,
+    MIN_LIMIT,
+    PLAT_50_MI,
+    PLAT_60_MI,
+    PLAT_BRAKE_SPD,
+    PLAT_CLOSE_METERS,
+    PLAT_CLOSE_MI,
+    PLAT_NO_ACCEL_MI,
+    READ_INTERVAL,
+    REGIONS,
+    SIG_SAVE_INT,
+    SPD_CHANGING_WINDOW,
+    SPEED_CHANGE_COOLDOWN,
+    SPEED_HOLD_TIME,
+    SPEED_STEP_INTERVAL,
+    STABLE_READS,
+    STALL_READS,
+    STOP_CONFIRM_READS,
+    WIN_H,
+    WIN_W,
+    ZERO_READS,
+)
+from .controls import (
+    in_plat_zone,
+    press_key,
+    press_t3,
+    resolve_tier,
+    round_step,
+    test_door_aws,
+)
+from .ocr import (
+    count_dots,
+    extract_expt_time,
+    grab_dist_ocr,
+    grab_ocr,
+    grab_rgb,
+    has_bright,
+    has_color,
+    ocr_img,
+    parse_arrsta_dist,
+    parse_sec,
+    parse_signal_distance,
+)
 
 
 class BRMonitorApp:
@@ -490,6 +220,7 @@ class BRMonitorApp:
             if enabled:
                 for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
                     self.read_times.pop(k, None)
+
         def apply_btn():
             self.drv_btn.config(
                 text="自動駕駛: 開" if self.auto_drive else "自動駕駛: 關",
@@ -500,6 +231,7 @@ class BRMonitorApp:
                 self.alert_v.set(reason)
             else:
                 self.alert_v.set("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
+
         if not self.stop_ev.is_set():
             self.root.after(0, apply_btn)
 
@@ -527,10 +259,12 @@ class BRMonitorApp:
 
     def _ui(self, **kw):
         mapping = {"target": self.target_v, "curr": self.curr_v, "now": self.now_v, "spd": self.spd_v, "nxt": self.next_v, "sig": self.sig_v, "det": self.detail_v, "alt": self.alert_v}
+
         def apply():
             for k, v in kw.items():
                 if v is not None and k in mapping:
                     mapping[k].set(v)
+
         if not self.stop_ev.is_set():
             self.root.after(0, apply)
 
@@ -1021,9 +755,3 @@ class BRMonitorApp:
     def _close(self):
         self.stop_ev.set()
         self.root.destroy()
-
-
-if __name__ == "__main__":
-    r = tk.Tk()
-    BRMonitorApp(r)
-    r.mainloop()
