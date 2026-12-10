@@ -157,11 +157,17 @@ class TestPointerBackend(unittest.TestCase):
             self.assertFalse(sender.click(100, 100, (1920, 1046), hold=0.0))
             self.assertFalse(sender.scroll(100, 100, -1, (1920, 1046), step_delay=0.0))
 
-            # Clean close and no-op after close
+            # Clean close and no-op after close without triggering KWin focus/geometry queries
             focuser.get_target_geometry.return_value = geom
             sender.close()
             fake_ui.close.assert_called_once()
+            focuser.focused.reset_mock()
+            focuser.get_target_geometry.reset_mock()
+            self.assertFalse(sender.move(100, 100, (1920, 1046)))
             self.assertFalse(sender.click(100, 100, (1920, 1046), hold=0.0))
+            self.assertFalse(sender.scroll(100, 100, -1, (1920, 1046), step_delay=0.0))
+            focuser.focused.assert_not_called()
+            focuser.get_target_geometry.assert_not_called()
             # Idempotent second close
             sender.close()
             fake_ui.close.assert_called_once()
@@ -186,23 +192,46 @@ class TestPointerBackend(unittest.TestCase):
             self.assertIn("3", scroll_cmd)
 
     def test_win32_pointer_sender_click_and_scroll(self) -> None:
+        recorded_inputs = []
+
+        def fake_send_input(count, inp_ptr, cb_size):
+            self.assertEqual(count, 1)
+            mi = inp_ptr._obj.mi
+            recorded_inputs.append((inp_ptr._obj.type, mi.dx, mi.dy, mi.mouseData, mi.dwFlags, cb_size))
+            return 1
+
         fake_user32 = MagicMock()
         fake_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
+        fake_user32.SendInput.side_effect = fake_send_input
         geom = WindowGeometry(x=0, y=30, width=1920, height=1046, desktop_width=1920, desktop_height=1080)
         sender = Win32PointerSender(user32=fake_user32, geometry_provider=lambda: geom)
 
-        self.assertTrue(sender.click(960, 523, (1920, 1046), hold=0.0))
-        fake_user32.SetCursorPos.assert_called_with(960, 553)
-        self.assertEqual(fake_user32.mouse_event.call_count, 2)
+        expected_ax = round(0.5 * 65535)
+        expected_ay = round((553.0 / 1080.0) * 65535)
+        move_flags = 0x0001 | 0x8000 | 0x4000
 
-        fake_user32.reset_mock()
+        self.assertTrue(sender.click(960, 523, (1920, 1046), hold=0.0))
+        self.assertEqual(len(recorded_inputs), 3)
+        self.assertEqual(recorded_inputs[0][:5], (0, expected_ax, expected_ay, 0, move_flags))
+        self.assertEqual(recorded_inputs[1][:5], (0, 0, 0, 0, 0x0002))
+        self.assertEqual(recorded_inputs[2][:5], (0, 0, 0, 0, 0x0004))
+
+        recorded_inputs.clear()
         self.assertTrue(sender.scroll(960, 523, -2, (1920, 1046), step_delay=0.0))
-        fake_user32.SetCursorPos.assert_called_with(960, 553)
-        fake_user32.mouse_event.assert_called_once()
-        # MOUSEEVENTF_WHEEL = 0x0800, dwData = -2 * 120 = -240
-        args = fake_user32.mouse_event.call_args.args
-        self.assertEqual(args[0], 0x0800)
-        self.assertEqual(args[3], -240)
+        self.assertEqual(len(recorded_inputs), 2)
+        self.assertEqual(recorded_inputs[0][:5], (0, expected_ax, expected_ay, 0, move_flags))
+        # MOUSEEVENTF_WHEEL = 0x0800, mouseData = (-2 * 120) & 0xFFFFFFFF
+        self.assertEqual(recorded_inputs[1][:5], (0, 0, 0, (-240) & 0xFFFFFFFF, 0x0800))
+
+    def test_create_pointer_sender_auto_falls_back_to_null_on_headless_linux(self) -> None:
+        with (
+            patch("brautodrive.pointer_backend.sys.platform", "linux"),
+            patch("brautodrive.pointer_backend.EvdevPointerSender", side_effect=OSError("no uinput")),
+            patch("brautodrive.pointer_backend.shutil.which", return_value=None),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            sender = create_pointer_sender("auto")
+            self.assertIsInstance(sender, NullPointerSender)
 
     def test_singleton_get_and_close_pointer_sender(self) -> None:
         with patch.dict("os.environ", {"BRAUTODRIVE_POINTER": "null"}):

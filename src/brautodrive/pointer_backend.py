@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -175,7 +176,13 @@ class EvdevPointerSender(PointerSender):
         self._ui.write(self._ecodes.EV_ABS, self._ecodes.ABS_Y, ay)
         self._ui.syn()
 
+    def _is_closed(self) -> bool:
+        with self._lock:
+            return self._ui is None
+
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        if self._is_closed():
+            return False
         with self.target_window():
             coords = self._resolve_abs(frame_x, frame_y, frame_size)
             if coords is None:
@@ -198,6 +205,8 @@ class EvdevPointerSender(PointerSender):
         btn_key = button.lower()
         if btn_key not in self._button_map:
             raise ValueError(f"Unsupported button for EvdevPointerSender: {button!r}")
+        if self._is_closed():
+            return False
         btn_code = self._button_map[btn_key]
 
         with self.target_window():
@@ -227,6 +236,8 @@ class EvdevPointerSender(PointerSender):
         frame_size: tuple[int, int],
         step_delay: float = 0.03,
     ) -> bool:
+        if self._is_closed():
+            return False
         with self.target_window():
             coords = self._resolve_abs(frame_x, frame_y, frame_size)
             if coords is None:
@@ -352,11 +363,39 @@ class XdotoolPointerSender(PointerSender):
             return self._run_cmd(cmd)
 
 
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _Win32MouseInput(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _Win32InputUnion(ctypes.Union):
+    _fields_ = [("mi", _Win32MouseInput)]
+
+
+class _Win32Input(ctypes.Structure):
+    _anonymous_ = ("_union",)
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("_union", _Win32InputUnion),
+    ]
+
+
 class Win32PointerSender(PointerSender):
-    """Windows pointer sender using user32 SetCursorPos and mouse_event."""
+    """Windows pointer sender using user32 SendInput with INPUT/MOUSEINPUT."""
 
     name = "win32"
 
+    _INPUT_MOUSE = 0
+    _MOUSEEVENTF_MOVE = 0x0001
     _MOUSEEVENTF_LEFTDOWN = 0x0002
     _MOUSEEVENTF_LEFTUP = 0x0004
     _MOUSEEVENTF_RIGHTDOWN = 0x0008
@@ -364,6 +403,8 @@ class Win32PointerSender(PointerSender):
     _MOUSEEVENTF_MIDDLEDOWN = 0x0020
     _MOUSEEVENTF_MIDDLEUP = 0x0040
     _MOUSEEVENTF_WHEEL = 0x0800
+    _MOUSEEVENTF_VIRTUALDESK = 0x4000
+    _MOUSEEVENTF_ABSOLUTE = 0x8000
     _WHEEL_DELTA = 120
 
     _BUTTON_FLAGS = {
@@ -385,7 +426,7 @@ class Win32PointerSender(PointerSender):
         self._geometry_provider = geometry_provider
         self._lock = threading.Lock()
 
-    def _resolve_desktop(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
+    def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
         geom = self._geometry_provider() if self._geometry_provider is not None else None
         if geom is None:
             screen_w = float(self._user32.GetSystemMetrics(0) or frame_size[0] or 1920)
@@ -399,13 +440,31 @@ class Win32PointerSender(PointerSender):
                 desktop_height=screen_h,
             )
         dx, dy = map_frame_to_desktop(frame_x, frame_y, frame_size, geom)
-        return int(round(dx)), int(round(dy))
+        return map_desktop_to_abs(dx, dy, geom.desktop_width, geom.desktop_height, max_abs=65535)
+
+    def _send_mouse_input_locked(self, dx: int, dy: int, mouse_data: int, flags: int) -> bool:
+        inp = _Win32Input(
+            type=self._INPUT_MOUSE,
+            mi=_Win32MouseInput(
+                dx=int(dx),
+                dy=int(dy),
+                mouseData=int(mouse_data) & 0xFFFFFFFF,
+                dwFlags=int(flags),
+                time=0,
+                dwExtraInfo=0,
+            ),
+        )
+        sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        return int(sent) >= 1
+
+    def _move_locked(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        ax, ay = self._resolve_abs(frame_x, frame_y, frame_size)
+        move_flags = self._MOUSEEVENTF_MOVE | self._MOUSEEVENTF_ABSOLUTE | self._MOUSEEVENTF_VIRTUALDESK
+        return self._send_mouse_input_locked(ax, ay, 0, move_flags)
 
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
         with self._lock:
-            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
-            self._user32.SetCursorPos(dx, dy)
-            return True
+            return self._move_locked(frame_x, frame_y, frame_size)
 
     def click(
         self,
@@ -420,13 +479,13 @@ class Win32PointerSender(PointerSender):
             raise ValueError(f"Unsupported button for Win32PointerSender: {button!r}")
         down_flag, up_flag = flags
         with self._lock:
-            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
-            self._user32.SetCursorPos(dx, dy)
-            self._user32.mouse_event(down_flag, 0, 0, 0, 0)
+            if not self._move_locked(frame_x, frame_y, frame_size):
+                return False
+            if not self._send_mouse_input_locked(0, 0, 0, down_flag):
+                return False
             if hold > 0:
                 time.sleep(hold)
-            self._user32.mouse_event(up_flag, 0, 0, 0, 0)
-            return True
+            return self._send_mouse_input_locked(0, 0, 0, up_flag)
 
     def scroll(
         self,
@@ -438,12 +497,11 @@ class Win32PointerSender(PointerSender):
     ) -> bool:
         steps = int(delta)
         with self._lock:
-            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
-            self._user32.SetCursorPos(dx, dy)
+            if not self._move_locked(frame_x, frame_y, frame_size):
+                return False
             if steps == 0:
                 return True
-            self._user32.mouse_event(self._MOUSEEVENTF_WHEEL, 0, 0, steps * self._WHEEL_DELTA, 0)
-            return True
+            return self._send_mouse_input_locked(0, 0, steps * self._WHEEL_DELTA, self._MOUSEEVENTF_WHEEL)
 
 
 class NullPointerSender(PointerSender):
@@ -534,15 +592,17 @@ def create_pointer_sender(backend: Optional[str] = None) -> PointerSender:
         except Exception:
             return NullPointerSender()
 
-    # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool, then null
+    # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool if available, then null
     try:
         return EvdevPointerSender()
     except Exception:
         pass
-    try:
-        return XdotoolPointerSender()
-    except Exception:
-        return NullPointerSender()
+    if shutil.which("xdotool") and (os.environ.get("BRAUTODRIVE_X11_DISPLAY") or os.environ.get("DISPLAY")):
+        try:
+            return XdotoolPointerSender()
+        except Exception:
+            pass
+    return NullPointerSender()
 
 
 def get_pointer_sender() -> PointerSender:
