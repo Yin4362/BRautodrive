@@ -1,0 +1,561 @@
+"""Cross-platform pointer input backends (evdev/uinput, xdotool, Win32, null).
+
+Provides frame-coordinate-to-desktop-coordinate mapping and pointer actions
+(move, click, scroll) for clicking UI elements in the target game window.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import ctypes
+import os
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterator, Optional
+
+from brautodrive.input_backend import KWinWindowFocuser, WindowGeometry
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    if val < lo:
+        return lo
+    if val > hi:
+        return hi
+    return val
+
+
+def map_frame_to_desktop(
+    frame_x: float,
+    frame_y: float,
+    frame_size: tuple[int, int],
+    geom: WindowGeometry,
+) -> tuple[float, float]:
+    """Map captured frame pixel coordinates to virtual desktop pixel coordinates."""
+    fw, fh = frame_size
+    u = _clamp(float(frame_x) / float(fw), 0.0, 1.0) if fw > 0 else 0.0
+    v = _clamp(float(frame_y) / float(fh), 0.0, 1.0) if fh > 0 else 0.0
+
+    dx = geom.x + u * geom.width
+    dy = geom.y + v * geom.height
+
+    if geom.desktop_width > 0:
+        dx = _clamp(dx, 0.0, geom.desktop_width)
+    if geom.desktop_height > 0:
+        dy = _clamp(dy, 0.0, geom.desktop_height)
+    return dx, dy
+
+
+def map_desktop_to_abs(
+    desk_x: float,
+    desk_y: float,
+    desk_w: float,
+    desk_h: float,
+    max_abs: int = 65535,
+) -> tuple[int, int]:
+    """Map virtual desktop pixel coordinates to absolute uinput axis coordinates."""
+    if max_abs <= 0 or desk_w <= 0 or desk_h <= 0:
+        return 0, 0
+    nx = _clamp(float(desk_x) / float(desk_w), 0.0, 1.0)
+    ny = _clamp(float(desk_y) / float(desk_h), 0.0, 1.0)
+    ax = int(_clamp(round(nx * max_abs), 0, max_abs))
+    ay = int(_clamp(round(ny * max_abs), 0, max_abs))
+    return ax, ay
+
+
+class PointerSender:
+    """Base interface for sending pointer move, click, and scroll events."""
+
+    name = "base"
+
+    @contextmanager
+    def target_window(self) -> Iterator[None]:
+        """Optional batch context to ensure the target game window receives input."""
+        yield
+
+    def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        raise NotImplementedError
+
+    def click(
+        self,
+        frame_x: float,
+        frame_y: float,
+        frame_size: tuple[int, int],
+        button: str = "left",
+        hold: float = 0.04,
+    ) -> bool:
+        raise NotImplementedError
+
+    def scroll(
+        self,
+        frame_x: float,
+        frame_y: float,
+        delta: int,
+        frame_size: tuple[int, int],
+        step_delay: float = 0.03,
+    ) -> bool:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class EvdevPointerSender(PointerSender):
+    """Linux kernel-level virtual pointer via /dev/uinput (works on Wayland & Sober)."""
+
+    name = "evdev"
+
+    def __init__(
+        self,
+        auto_focus: Optional[bool] = None,
+        restore_focus: Optional[bool] = None,
+        focuser: Optional[KWinWindowFocuser] = None,
+        init_settle_sec: float = 0.6,
+        max_abs: int = 65535,
+    ) -> None:
+        from evdev import AbsInfo, UInput, ecodes
+
+        self._ecodes = ecodes
+        self._max_abs = int(max_abs)
+        self._button_map = {
+            "left": ecodes.BTN_LEFT,
+            "right": ecodes.BTN_RIGHT,
+            "middle": ecodes.BTN_MIDDLE,
+        }
+        self._lock = threading.Lock()
+        capabilities = {
+            ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE],
+            ecodes.EV_ABS: [
+                (ecodes.ABS_X, AbsInfo(0, 0, self._max_abs, 0, 0, 0)),
+                (ecodes.ABS_Y, AbsInfo(0, 0, self._max_abs, 0, 0, 0)),
+            ],
+            ecodes.EV_REL: [ecodes.REL_WHEEL],
+        }
+        self._ui = UInput(capabilities, name="BRautodrive Virtual Pointer")
+        if init_settle_sec > 0:
+            time.sleep(init_settle_sec)
+
+        if auto_focus is None:
+            auto_focus = os.environ.get("BRAUTODRIVE_AUTO_FOCUS", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        if restore_focus is None:
+            restore_focus = os.environ.get("BRAUTODRIVE_RESTORE_FOCUS", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        self.auto_focus = bool(auto_focus)
+        self._focuser = focuser if focuser is not None else KWinWindowFocuser(restore_focus=restore_focus)
+
+    @contextmanager
+    def target_window(self) -> Iterator[None]:
+        if self.auto_focus and self._focuser is not None:
+            with self._focuser.focused():
+                yield
+        else:
+            yield
+
+    def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> Optional[tuple[int, int]]:
+        if self._focuser is None:
+            return None
+        geom = self._focuser.get_target_geometry()
+        if geom is None:
+            return None
+        dx, dy = map_frame_to_desktop(frame_x, frame_y, frame_size, geom)
+        return map_desktop_to_abs(dx, dy, geom.desktop_width, geom.desktop_height, max_abs=self._max_abs)
+
+    def _write_abs_locked(self, ax: int, ay: int) -> None:
+        self._ui.write(self._ecodes.EV_ABS, self._ecodes.ABS_X, ax)
+        self._ui.write(self._ecodes.EV_ABS, self._ecodes.ABS_Y, ay)
+        self._ui.syn()
+
+    def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        with self.target_window():
+            coords = self._resolve_abs(frame_x, frame_y, frame_size)
+            if coords is None:
+                return False
+            ax, ay = coords
+            with self._lock:
+                if self._ui is None:
+                    return False
+                self._write_abs_locked(ax, ay)
+            return True
+
+    def click(
+        self,
+        frame_x: float,
+        frame_y: float,
+        frame_size: tuple[int, int],
+        button: str = "left",
+        hold: float = 0.04,
+    ) -> bool:
+        btn_key = button.lower()
+        if btn_key not in self._button_map:
+            raise ValueError(f"Unsupported button for EvdevPointerSender: {button!r}")
+        btn_code = self._button_map[btn_key]
+
+        with self.target_window():
+            coords = self._resolve_abs(frame_x, frame_y, frame_size)
+            if coords is None:
+                return False
+            ax, ay = coords
+            with self._lock:
+                if self._ui is None:
+                    return False
+                self._write_abs_locked(ax, ay)
+                if hold > 0:
+                    time.sleep(min(0.015, hold))
+                self._ui.write(self._ecodes.EV_KEY, btn_code, 1)
+                self._ui.syn()
+                if hold > 0:
+                    time.sleep(hold)
+                self._ui.write(self._ecodes.EV_KEY, btn_code, 0)
+                self._ui.syn()
+            return True
+
+    def scroll(
+        self,
+        frame_x: float,
+        frame_y: float,
+        delta: int,
+        frame_size: tuple[int, int],
+        step_delay: float = 0.03,
+    ) -> bool:
+        with self.target_window():
+            coords = self._resolve_abs(frame_x, frame_y, frame_size)
+            if coords is None:
+                return False
+            ax, ay = coords
+            steps = int(delta)
+            with self._lock:
+                if self._ui is None:
+                    return False
+                self._write_abs_locked(ax, ay)
+                if steps == 0:
+                    return True
+                direction = 1 if steps > 0 else -1
+                count = abs(steps)
+                for idx in range(count):
+                    self._ui.write(self._ecodes.EV_REL, self._ecodes.REL_WHEEL, direction)
+                    self._ui.syn()
+                    if step_delay > 0 and idx < count - 1:
+                        time.sleep(step_delay)
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ui is not None:
+                try:
+                    self._ui.close()
+                except Exception:
+                    pass
+                self._ui = None
+
+
+class XdotoolPointerSender(PointerSender):
+    """Linux X11 / nested Xephyr / gamescope pointer sender via xdotool."""
+
+    name = "xdotool"
+
+    _BUTTON_MAP = {
+        "left": "1",
+        "middle": "2",
+        "right": "3",
+    }
+
+    def __init__(self, display: Optional[str] = None, window_id: Optional[str] = None) -> None:
+        self.display = display or os.environ.get("BRAUTODRIVE_X11_DISPLAY")
+        self.window_id = window_id or os.environ.get("BRAUTODRIVE_X11_WINDOW")
+        self._lock = threading.Lock()
+
+    def _run_cmd(self, args: list[str]) -> bool:
+        env = os.environ.copy()
+        if self.display:
+            env["DISPLAY"] = self.display
+        try:
+            res = subprocess.run(
+                args,
+                env=env,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return res.returncode == 0
+        except OSError:
+            return False
+
+    @staticmethod
+    def _clamp_frame_coords(frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
+        fw, fh = frame_size
+        x = _clamp(float(frame_x), 0.0, float(fw)) if fw > 0 else max(0.0, float(frame_x))
+        y = _clamp(float(frame_y), 0.0, float(fh)) if fh > 0 else max(0.0, float(frame_y))
+        return int(round(x)), int(round(y))
+
+    def _move_locked(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        x, y = self._clamp_frame_coords(frame_x, frame_y, frame_size)
+        cmd = ["xdotool", "mousemove"]
+        if self.window_id:
+            cmd += ["--window", str(self.window_id)]
+        cmd += [str(x), str(y)]
+        return self._run_cmd(cmd)
+
+    def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        with self._lock:
+            return self._move_locked(frame_x, frame_y, frame_size)
+
+    def click(
+        self,
+        frame_x: float,
+        frame_y: float,
+        frame_size: tuple[int, int],
+        button: str = "left",
+        hold: float = 0.04,
+    ) -> bool:
+        btn = self._BUTTON_MAP.get(button.lower())
+        if btn is None:
+            raise ValueError(f"Unsupported button for XdotoolPointerSender: {button!r}")
+        with self._lock:
+            if not self._move_locked(frame_x, frame_y, frame_size):
+                return False
+            cmd = ["xdotool", "click"]
+            if self.window_id:
+                cmd += ["--window", str(self.window_id)]
+            cmd.append(btn)
+            return self._run_cmd(cmd)
+
+    def scroll(
+        self,
+        frame_x: float,
+        frame_y: float,
+        delta: int,
+        frame_size: tuple[int, int],
+        step_delay: float = 0.03,
+    ) -> bool:
+        steps = int(delta)
+        with self._lock:
+            if not self._move_locked(frame_x, frame_y, frame_size):
+                return False
+            if steps == 0:
+                return True
+            btn = "4" if steps > 0 else "5"
+            delay_ms = max(0, int(round(step_delay * 1000)))
+            cmd = ["xdotool", "click"]
+            if self.window_id:
+                cmd += ["--window", str(self.window_id)]
+            cmd += ["--repeat", str(abs(steps)), "--delay", str(delay_ms), btn]
+            return self._run_cmd(cmd)
+
+
+class Win32PointerSender(PointerSender):
+    """Windows pointer sender using user32 SetCursorPos and mouse_event."""
+
+    name = "win32"
+
+    _MOUSEEVENTF_LEFTDOWN = 0x0002
+    _MOUSEEVENTF_LEFTUP = 0x0004
+    _MOUSEEVENTF_RIGHTDOWN = 0x0008
+    _MOUSEEVENTF_RIGHTUP = 0x0010
+    _MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    _MOUSEEVENTF_MIDDLEUP = 0x0040
+    _MOUSEEVENTF_WHEEL = 0x0800
+    _WHEEL_DELTA = 120
+
+    _BUTTON_FLAGS = {
+        "left": (_MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP),
+        "right": (_MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP),
+        "middle": (_MOUSEEVENTF_MIDDLEDOWN, _MOUSEEVENTF_MIDDLEUP),
+    }
+
+    def __init__(
+        self,
+        user32: Optional[Any] = None,
+        geometry_provider: Optional[Callable[[], Optional[WindowGeometry]]] = None,
+    ) -> None:
+        if user32 is None:
+            if not hasattr(ctypes, "windll"):
+                raise RuntimeError("Win32PointerSender requires Windows user32")
+            user32 = ctypes.windll.user32
+        self._user32 = user32
+        self._geometry_provider = geometry_provider
+        self._lock = threading.Lock()
+
+    def _resolve_desktop(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
+        geom = self._geometry_provider() if self._geometry_provider is not None else None
+        if geom is None:
+            screen_w = float(self._user32.GetSystemMetrics(0) or frame_size[0] or 1920)
+            screen_h = float(self._user32.GetSystemMetrics(1) or frame_size[1] or 1080)
+            geom = WindowGeometry(
+                x=0.0,
+                y=0.0,
+                width=screen_w,
+                height=screen_h,
+                desktop_width=screen_w,
+                desktop_height=screen_h,
+            )
+        dx, dy = map_frame_to_desktop(frame_x, frame_y, frame_size, geom)
+        return int(round(dx)), int(round(dy))
+
+    def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        with self._lock:
+            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
+            self._user32.SetCursorPos(dx, dy)
+            return True
+
+    def click(
+        self,
+        frame_x: float,
+        frame_y: float,
+        frame_size: tuple[int, int],
+        button: str = "left",
+        hold: float = 0.04,
+    ) -> bool:
+        flags = self._BUTTON_FLAGS.get(button.lower())
+        if flags is None:
+            raise ValueError(f"Unsupported button for Win32PointerSender: {button!r}")
+        down_flag, up_flag = flags
+        with self._lock:
+            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
+            self._user32.SetCursorPos(dx, dy)
+            self._user32.mouse_event(down_flag, 0, 0, 0, 0)
+            if hold > 0:
+                time.sleep(hold)
+            self._user32.mouse_event(up_flag, 0, 0, 0, 0)
+            return True
+
+    def scroll(
+        self,
+        frame_x: float,
+        frame_y: float,
+        delta: int,
+        frame_size: tuple[int, int],
+        step_delay: float = 0.03,
+    ) -> bool:
+        steps = int(delta)
+        with self._lock:
+            dx, dy = self._resolve_desktop(frame_x, frame_y, frame_size)
+            self._user32.SetCursorPos(dx, dy)
+            if steps == 0:
+                return True
+            self._user32.mouse_event(self._MOUSEEVENTF_WHEEL, 0, 0, steps * self._WHEEL_DELTA, 0)
+            return True
+
+
+class NullPointerSender(PointerSender):
+    """Dry-run / test pointer sender that records actions without OS side effects."""
+
+    name = "null"
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, object]] = []
+        self._lock = threading.Lock()
+
+    def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        with self._lock:
+            self.events.append(
+                {
+                    "action": "move",
+                    "x": float(frame_x),
+                    "y": float(frame_y),
+                    "frame_size": tuple(frame_size),
+                }
+            )
+        return True
+
+    def click(
+        self,
+        frame_x: float,
+        frame_y: float,
+        frame_size: tuple[int, int],
+        button: str = "left",
+        hold: float = 0.04,
+    ) -> bool:
+        with self._lock:
+            self.events.append(
+                {
+                    "action": "click",
+                    "x": float(frame_x),
+                    "y": float(frame_y),
+                    "frame_size": tuple(frame_size),
+                    "button": button,
+                    "hold": hold,
+                }
+            )
+        return True
+
+    def scroll(
+        self,
+        frame_x: float,
+        frame_y: float,
+        delta: int,
+        frame_size: tuple[int, int],
+        step_delay: float = 0.03,
+    ) -> bool:
+        with self._lock:
+            self.events.append(
+                {
+                    "action": "scroll",
+                    "x": float(frame_x),
+                    "y": float(frame_y),
+                    "delta": int(delta),
+                    "frame_size": tuple(frame_size),
+                }
+            )
+        return True
+
+
+_GLOBAL_POINTER: Optional[PointerSender] = None
+_POINTER_LOCK = threading.Lock()
+
+
+def create_pointer_sender(backend: Optional[str] = None) -> PointerSender:
+    choice = (
+        backend
+        or os.environ.get("BRAUTODRIVE_POINTER")
+        or os.environ.get("BRAUTODRIVE_INPUT", "auto")
+    ).lower()
+    if choice == "null":
+        return NullPointerSender()
+    if choice == "xdotool":
+        return XdotoolPointerSender()
+    if choice == "evdev":
+        return EvdevPointerSender()
+    if choice in ("win32", "pydirectinput"):
+        return Win32PointerSender()
+
+    if sys.platform == "win32":
+        try:
+            return Win32PointerSender()
+        except Exception:
+            return NullPointerSender()
+
+    # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool, then null
+    try:
+        return EvdevPointerSender()
+    except Exception:
+        pass
+    try:
+        return XdotoolPointerSender()
+    except Exception:
+        return NullPointerSender()
+
+
+def get_pointer_sender() -> PointerSender:
+    global _GLOBAL_POINTER
+    with _POINTER_LOCK:
+        if _GLOBAL_POINTER is None:
+            _GLOBAL_POINTER = create_pointer_sender()
+        return _GLOBAL_POINTER
+
+
+def close_pointer_sender() -> None:
+    global _GLOBAL_POINTER
+    with _POINTER_LOCK:
+        if _GLOBAL_POINTER is not None:
+            _GLOBAL_POINTER.close()
+            _GLOBAL_POINTER = None

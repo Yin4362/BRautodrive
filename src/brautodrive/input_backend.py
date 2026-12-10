@@ -10,7 +10,9 @@ entire key sequence in one batch, and restore focus to the previous window.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
+import math
 import os
 import subprocess
 import sys
@@ -18,6 +20,18 @@ import tempfile
 import threading
 import time
 from typing import Iterator, Optional
+
+
+@dataclass(frozen=True)
+class WindowGeometry:
+    """Screen-space geometry of the target game window and virtual desktop."""
+
+    x: float
+    y: float
+    width: float
+    height: float
+    desktop_width: float
+    desktop_height: float
 
 
 def _default_target_window_classes() -> tuple[str, ...]:
@@ -58,6 +72,8 @@ class KWinWindowFocuser:
         self._switched = False
         self._available: Optional[bool] = None
         self._script_counter = 0
+        self._cached_geometry: Optional[WindowGeometry] = None
+        self._cached_geometry_ts: float = 0.0
 
     def is_available(self) -> bool:
         if self._available is not None:
@@ -261,6 +277,103 @@ for (let i = 0; i < wins.length; i++) {{
         if self.restore_delay_sec > 0:
             time.sleep(self.restore_delay_sec)
         self._run_kwin_js(js, wait_sec=0.01)
+
+    @staticmethod
+    def _parse_geometry_payload(raw: Optional[str]) -> Optional[WindowGeometry]:
+        """Parse ``x,y,width,height,desktop_width,desktop_height`` into ``WindowGeometry``."""
+        if not raw:
+            return None
+        parts = [p.strip() for p in raw.strip().split(",")]
+        if len(parts) != 6:
+            return None
+        try:
+            x, y, width, height, desk_w, desk_h = (float(p) for p in parts)
+        except ValueError:
+            return None
+        if not all(math.isfinite(v) for v in (x, y, width, height, desk_w, desk_h)):
+            return None
+        if width <= 0 or height <= 0 or desk_w <= 0 or desk_h <= 0:
+            return None
+        return WindowGeometry(
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+            desktop_width=desk_w,
+            desktop_height=desk_h,
+        )
+
+    def get_target_geometry(self, max_age_sec: float = 2.0) -> Optional[WindowGeometry]:
+        """Query the target window's client geometry and virtual desktop size via KWin 6."""
+        if not self.is_available():
+            return None
+        with self._lock:
+            now = time.monotonic()
+            if (
+                max_age_sec > 0
+                and self._cached_geometry is not None
+                and (now - self._cached_geometry_ts) <= max_age_sec
+            ):
+                return self._cached_geometry
+
+            nonce = f"BRGEOM_{os.getpid()}_{time.monotonic_ns()}"
+            targets_js = json.dumps(list(self.target_classes))
+            js = f"""
+const targets = {targets_js};
+function matchesTarget(w) {{
+    if (!w) return false;
+    const rc = (w.resourceClass || "").toLowerCase();
+    const cap = (w.caption || "").toLowerCase();
+    for (let i = 0; i < targets.length; i++) {{
+        if (rc === targets[i] || rc.includes(targets[i]) || cap === targets[i]) return true;
+    }}
+    return false;
+}}
+let target = null;
+const act = workspace.activeWindow;
+if (matchesTarget(act)) {{
+    target = act;
+}} else {{
+    const wins = workspace.windowList();
+    for (let i = 0; i < wins.length; i++) {{
+        const w = wins[i];
+        if (matchesTarget(w) && !w.skipTaskbar && w.normalWindow) {{
+            target = w;
+            break;
+        }}
+    }}
+    if (!target) {{
+        for (let i = 0; i < wins.length; i++) {{
+            if (matchesTarget(wins[i])) {{
+                target = wins[i];
+                break;
+            }}
+        }}
+    }}
+}}
+if (target) {{
+    let g = target.clientGeometry;
+    if (!g || g.width <= 0 || g.height <= 0) {{
+        g = target.frameGeometry;
+    }}
+    const vs = workspace.virtualScreenSize;
+    if (g && vs) {{
+        print("{nonce}:" + g.x + "," + g.y + "," + g.width + "," + g.height + "," + vs.width + "," + vs.height);
+    }} else {{
+        print("{nonce}:NO_GEOM");
+    }}
+}} else {{
+    print("{nonce}:NOT_FOUND");
+}}
+"""
+            if not self._run_kwin_js(js, wait_sec=0.015):
+                return None
+            payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.12)
+            geom = self._parse_geometry_payload(payload)
+            if geom is not None:
+                self._cached_geometry = geom
+                self._cached_geometry_ts = time.monotonic()
+            return geom
 
     @contextmanager
     def focused(self) -> Iterator[None]:
