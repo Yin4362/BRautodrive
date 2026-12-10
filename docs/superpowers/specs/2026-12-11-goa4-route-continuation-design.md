@@ -122,7 +122,7 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
       bbox: tuple[int, int, int, int]
       center: tuple[float, float]
       title: str                        # e.g. "Cuffley" or "Intercity (8 stops)"
-      service_types: tuple[str, ...]    # subset of ("E", "I", "S")
+      service_types: tuple[str, ...]    # subset of ("E", "I", "S", "R")
       coins_min: Optional[int]          # e.g. 506
       coins_max: Optional[int]          # e.g. 536 (or same as coins_min)
       mins_min: Optional[int]           # e.g. 50
@@ -130,12 +130,12 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
       stops: Optional[int]              # e.g. 8 (stopping pattern cards)
       raw_text: str
   ```
-- **Service badge detection (`E`, `I`, `S`)**:
-  - Inspect the top-left strip of the card (`x: 0..38%`, `y: 0..38%`) for circular colored badges:
+- **Service badge detection (`E`, `I`, `S`, `R`)**:
+  - Locate circular colored badge blobs in the top-left strip of the card (`x: 0..42%`, `y: 0..38%`):
     - Yellow/gold (`R >= 180, G >= 140, B <= 90`) → `"I"` (Intercity)
-    - Blue (`B >= 150, G >= 95, R <= 95`) → `"S"` (Semifast)
-    - Neutral grey/white badge (`R, G, B` close and `>= 130` in badge cluster) or OCR `"express"` → `"E"` (Express)
-  - For stopping pattern cards, also infer service type from title (`"express"` → `"E"`, `"intercity"` → `"I"`, `"semifast"` / `"semi-fast"` → `"S"`).
+    - Neutral grey/white (`R, G, B` close and `>= 130` in badge cluster) → `"E"` (ECS — Empty Coaching Stock)
+    - Blue (`B >= 150, G >= 95, R <= 95`) → `"S"` (Semifast) or `"R"` (Regional) — since `S` and `R` share the same blue badge color, crop & upscale the badge interior and run single-character OCR (`--psm 10`, whitelist `SR`) to distinguish `"S"` vs `"R"`.
+  - For stopping pattern cards, also infer service type directly from the title (`"ecs"` → `"E"`, `"intercity"` → `"I"`, `"semifast"` / `"semi-fast"` → `"S"`, `"regional"` → `"R"`).
 - **Text & numeric parsing**:
   - Regexes extract:
     - Coin range: `(\d{2,4})\s*[-–]\s*(\d{2,4})` or single `(\d{2,4})` on the bottom-left sub-crop.
@@ -152,7 +152,7 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
 @dataclass
 class GoA4Settings:
     policy: str = "coins_per_min"             # "coins_per_min" | "highest_coins" | "shortest" | "random"
-    service_types: list[str] = field(default_factory=list)         # e.g. ["I", "E"]; empty = all
+    service_types: list[str] = field(default_factory=list)         # e.g. ["I", "S", "R", "E"]; empty = all
     allowed_destinations: list[str] = field(default_factory=list)  # whitelist; e.g. ["Pencarn", "Cuffley"]
     excluded_destinations: list[str] = field(default_factory=list) # blacklist
     spread_mode: bool = False                 # prefer least-recently-visited destinations
@@ -256,7 +256,7 @@ class GoA4Action:
    - `NullPointerSender` recording and `create_pointer_sender("null")` factory.
 2. **`tests/test_goa4.py`**:
    - `goa4_vision`: synthetic frames for `ROUTE_COMPLETED`, `CHOOSE_DESTINATION`, `CHOOSE_PATTERN` (including duplicate `Intercity (7 stops)` entries), `CONFIRM_START`, and negative cases (Esc menu / blank map / normal HUD → `RouteScreen.NONE`).
-   - Card segmentation, `E`/`I`/`S` badge color classification, coin/duration/stops regex parsing.
+   - Card segmentation, `E`/`I`/`S`/`R` badge color + blue-badge `S` vs `R` OCR classification, coin/duration/stops regex parsing.
    - Policy & filter unit tests: `coins_per_min`, `highest_coins`, `shortest`, `random`, `service_types`, 2-destination shuttle (`allowed_destinations`), `excluded_destinations`, `spread_mode`, fuzzy destination matching, and `"relax"` vs `"stop"` fallback.
    - Full `GoA4Controller` state machine tests with `NullPointerSender`: full happy path, mid-flow entry, `active=False` (GoA2/GoA3) ATO pause without clicking, retry cap & backoff, and `WAIT_HUD_READY` → `resume_ato=True`.
    - `GoAMode.GOA4` parsing, `GoADepartureController` auto-door inheritance, and `CabTelemetry.goa4_state`.
