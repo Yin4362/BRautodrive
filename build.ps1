@@ -60,6 +60,7 @@ $pyiArgs = @(
     "--windowed",
     "--name", $AppName,
     "--paths", "src",
+    "--add-data", "profiles;profiles",
     "--hidden-import=PIL._tkinter_finder"
 )
 

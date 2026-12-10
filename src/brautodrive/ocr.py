@@ -6,9 +6,17 @@ import re
 from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageFilter, ImageOps
-import pytesseract
 
 from .config import METERS_PER_MILE
+from .ocr_engine import ocr_recognize
+
+
+def _is_blank_crop(img, min_range=22):
+    """Fast C-level extrema check to skip OCR on flat/blank regions (~0.03 ms)."""
+    if img is None or img.width < 2 or img.height < 2:
+        return True
+    lo, hi = img.convert("HSV").getchannel("V").getextrema()
+    return (hi - lo) < min_range
 
 
 def has_bright(img, th=110, ratio=0.01):
@@ -341,6 +349,8 @@ def has_stop_mark(img, dots=None):
 
 def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
     """多組前處理嘗試辨識距離/站點區域，優先回傳通過 validator 的字串"""
+    if _is_blank_crop(img):
+        return ""
     scale = 4
     base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
     base = ImageOps.autocontrast(base, cutoff=1)
@@ -356,13 +366,12 @@ def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
         base.point(lambda x: 255 if x > 80 else 0),
     ):
         variants.append((v_im, border > 0))
-    wl_cfg = f" -c tessedit_char_whitelist={whitelist}" if whitelist else ""
     first_nonempty = ""
     for g, need_border in variants:
         if need_border:
             g = ImageOps.expand(g, border=border, fill=255)
         for psm in (7, 6):
-            txt = pytesseract.image_to_string(g, config=f"--psm {psm}{wl_cfg}").strip()
+            txt = ocr_recognize(g, psm=psm, whitelist=whitelist)
             cleaned = " ".join(txt.split()).strip()
             if not cleaned:
                 continue
@@ -387,9 +396,13 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     s = " ".join(txt.lower().replace(",", ".").replace("。", ".").split()).strip()
     if not s or s in {"--", "-", "ee", "na", "n/a", "none", "null"}:
         return None, None, None
-    # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi')
+    # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi', 'ind.3lmi')
+    s = re.sub(r"in\s*[do]\.(\d)", r"in 0.\1", s)
     s = re.sub(r"in\s*[li|](\.\d+)", r"in 1\1", s)
     s = re.sub(r"in(?=\d)", "in ", s)
+    # Normalize 'l'/'|' misread for '1' inside decimal/number before distance units (e.g. '0.3lmi' -> '0.31mi')
+    s = re.sub(r"(?<=\d)[l|](?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b)))", "1", s)
+    s = re.sub(r"(?<=\.)[l|](?=\d|\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", "1", s)
     # Normalize 'o' misread for '0' adjacent to digits, decimal point, or distance units (e.g. 'Om' -> '0m', '1Om' -> '10m', 'O.02mi' -> '0.02mi')
     s = re.sub(r"(?<![a-z])o(?=\s*(?:\.\d|\d|m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", "0", s)
     s = re.sub(r"(?<=\d)o(?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))|\b)", "0", s)
@@ -495,6 +508,8 @@ def ocr_img(
     use_value=False,
     threshold=125,
 ):
+    if _is_blank_crop(img):
+        return ""
     sc = scale if scale is not None else (3 if min(img.size) <= 45 else 2)
     base = img.convert("HSV").getchannel("V") if use_value else ImageOps.grayscale(img)
     g = base.resize((img.width * sc, img.height * sc), Image.Resampling.LANCZOS)
@@ -507,17 +522,13 @@ def ocr_img(
         g = g.point(lambda x, th=threshold: 255 if x > th else 0)
     if border > 0:
         g = ImageOps.expand(g, border=border, fill=255)
-    cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={wl}" if wl else "")
-    return pytesseract.image_to_string(g, config=cfg).strip()
+    return ocr_recognize(g, psm=psm, whitelist=wl)
 
 
-def count_digit_groups(img):
-    """Count distinct horizontal ink groups of real digit height in a dark-bg speed crop.
-
-    Used to structurally reject dropped-digit OCR slips (e.g. '110' -> '10' when 3 groups exist).
-    """
+def _find_digit_spans(img):
+    """Return horizontal ``(x0, x1)`` spans of real digit-height ink groups in a dark-bg speed crop."""
     if img is None or img.width < 4 or img.height < 6:
-        return 0
+        return []
     v = img.convert("HSV").getchannel("V")
     w, h = v.size
     px = v.load()
@@ -525,15 +536,16 @@ def count_digit_groups(img):
     bg = vals[len(vals) // 3]
     hi = vals[-1]
     if hi - bg < 30:
-        return 0
+        return []
     th = bg + max(18, int((hi - bg) * 0.45))
     # Ignore 1px outer top/bottom border if tall enough, to avoid dial bezel edge specks
     y_lo = 1 if h >= 12 else 0
     y_hi = h - 1 if h >= 12 else h
     min_h = max(4, int((y_hi - y_lo) * 0.35))
 
-    groups = 0
+    spans = []
     in_grp = False
+    g_x0 = 0
     g_ymin = h
     g_ymax = -1
     for x in range(w):
@@ -541,6 +553,7 @@ def count_digit_groups(img):
         if col_ys:
             if not in_grp:
                 in_grp = True
+                g_x0 = x
                 g_ymin = col_ys[0]
                 g_ymax = col_ys[-1]
             else:
@@ -550,11 +563,19 @@ def count_digit_groups(img):
                     g_ymax = col_ys[-1]
         elif in_grp:
             if (g_ymax - g_ymin + 1) >= min_h:
-                groups += 1
+                spans.append((g_x0, x - 1))
             in_grp = False
     if in_grp and (g_ymax - g_ymin + 1) >= min_h:
-        groups += 1
-    return groups
+        spans.append((g_x0, w - 1))
+    return spans
+
+
+def count_digit_groups(img):
+    """Count distinct horizontal ink groups of real digit height in a dark-bg speed crop.
+
+    Used to structurally reject dropped-digit OCR slips (e.g. '110' -> '10' when 3 groups exist).
+    """
+    return len(_find_digit_spans(img))
 
 
 def _prep_soft_value(img, scale=6, border=24):
@@ -592,10 +613,13 @@ def ocr_speed_digits(
     digit groups (preventing '110' -> '10' and '15' -> '5').
     Returns ``(parsed_int_or_None, raw_text)``.
     """
+    if _is_blank_crop(img):
+        return None, ""
     first_raw = ""
     votes: dict[int, int] = {}
     raw_by_val: dict[int, str] = {}
-    min_digits = min(count_digit_groups(img), 3) if inv else 0
+    digit_spans = _find_digit_spans(img) if inv else []
+    min_digits = min(len(digit_spans), 3) if inv else 0
 
     def _record(raw: str):
         nonlocal first_raw
@@ -618,12 +642,12 @@ def ocr_speed_digits(
     # 1. Primary passes: soft anti-aliased HSV Value (ideal for Tesseract 5 LSTM)
     if inv:
         soft_im = _prep_soft_value(img, scale=6, border=max(20, border))
+        if soft_im is None and min_digits == 0:
+            return None, ""
         if soft_im is not None:
             soft_psms = (7, 8, 10) if min_digits == 1 else (7, 8)
             for psm in soft_psms:
-                raw = pytesseract.image_to_string(
-                    soft_im, config=f"--psm {psm} -c tessedit_char_whitelist=0123456789"
-                ).strip()
+                raw = ocr_recognize(soft_im, psm=psm, whitelist="0123456789")
                 val = _record(raw)
                 if val is not None and votes[val] >= 2:
                     return val, raw_by_val[val]
@@ -649,6 +673,25 @@ def ocr_speed_digits(
         val = _record(raw)
         if val is not None and votes[val] >= 2:
             return val, raw_by_val[val]
+
+    # 3. Per-digit segmented fallback for tightly-spaced multi-digit numbers (e.g. '111' -> '11')
+    if not votes and inv and 2 <= len(digit_spans) <= 3:
+        w, h = img.size
+        chars = []
+        for sx0, sx1 in digit_spans:
+            g_crop = img.crop((max(0, sx0 - 1), 0, min(w, sx1 + 2), h))
+            gs = _prep_soft_value(g_crop, scale=6, border=24)
+            if gs is None:
+                break
+            ch_raw = ocr_recognize(gs, psm=10, whitelist="0123456789")
+            m_d = re.search(r"(\d)", ch_raw)
+            if not m_d:
+                break
+            chars.append(m_d.group(1))
+        if len(chars) == len(digit_spans):
+            val = _record("".join(chars))
+            if val is not None:
+                return val, raw_by_val[val]
 
     if not votes and inv and border > 0 and min_digits <= 1:
         raw = ocr_img(
@@ -736,8 +779,9 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
       - ``doors_open``: 'Doors open' (boarding / loading progress bar)
       - ``close_doors``: '[T] Close doors' / 'loading complete'
       - ``door_closed``: 'Door Closed' / 'Doors closed'
+      - ``signal_bell``: '[T] Signal Bell' / 'Buzz to signal departure'
       - ``cancel_aws``: 'Cancel AWS'
-      - ``door_prompt``: any door-related prompt (including 'Press T')
+      - ``door_prompt``: any door/departure prompt (including 'Press T')
     """
     norm = " ".join((text or "").lower().split())
     open_doors = bool(re.search(r"\bopen\s+doors?\b", norm))
@@ -751,20 +795,27 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
         re.search(r"\bdoors?\s+closed\b", norm)
         or ("door" in norm and "closed" in norm)
     )
+    signal_bell = bool(
+        re.search(r"\bsignal\s+bell\b", norm)
+        or "buzz to signal departure" in norm
+        or ("buzz" in norm and ("signal" in norm or "departure" in norm))
+    )
     cancel_aws = bool("cancel aws" in norm or ("cancel" in norm and "aws" in norm))
     door_prompt = bool(
         open_doors
         or doors_open
         or close_doors
         or door_closed
+        or signal_bell
         or "door" in norm
-        or ("press" in norm and "t" in norm)
+        or bool(re.search(r"\bpress\s+\[?t\]?\b", norm))
     )
     return {
         "open_doors": open_doors,
         "doors_open": doors_open,
         "close_doors": close_doors,
         "door_closed": door_closed,
+        "signal_bell": signal_bell,
         "cancel_aws": cancel_aws,
         "door_prompt": door_prompt,
     }

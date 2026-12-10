@@ -51,6 +51,7 @@ python -m PyInstaller ^
     --windowed ^
     --name "%APP_NAME%" ^
     --paths src ^
+    --add-data "profiles;profiles" ^
     --hidden-import=PIL._tkinter_finder ^
     !EXTRA_ARGS! ^
     "%ENTRY_SCRIPT%"

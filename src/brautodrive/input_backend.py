@@ -10,6 +10,7 @@ entire key sequence in one batch, and restore focus to the previous window.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import os
 import subprocess
 import sys
@@ -116,35 +117,9 @@ class KWinWindowFocuser:
             return False
 
     def _focus_target_and_capture_prev(self) -> Optional[str]:
-        """Activate target window if not already active.
-
-        Returns the previous window's internalId via a tiny temp file? No, KWin JS
-        has no file I/O; instead we store the saved activeWindow in KWin's global
-        object (or pass it via a tiny state variable? Each script has its own
-        context, so we read the printed marker from journalctl only if needed, OR
-        much faster & cleaner: run a single persistent KWin helper script? Even
-        simpler: call a tiny D-Bus callback or keep a persistent KWin script?
-        Wait: in KWin 6, ``workspace.windowList()`` + ``workspace.activeWindow``
-        can be driven via a single script that listens? No, D-Bus shortcut/signal
-        or storing previous window's internalId via a one-shot D-Bus call to our
-        own process is instant and needs zero journalctl!).
-        """
-        # We use KWin's built-in `callDBus` if we want return values, OR we can
-        # query KWin's active window + activate target in a single JS script that
-        # calls back to a lightweight local D-Bus method, OR use a single
-        # persistent script? Let's check: journalctl has ~5-15ms latency and zero
-        # GLib mainloop requirement! Even better: we can use a tiny `dbus`
-        # signal? Actually, KWin JS `print()` + `journalctl` isn't needed if we
-        # just check whether Sober is active and restore via a tiny KWin JS
-        # snippet using a known window stack... wait: KWin doesn't expose
-        # `previousWindow` across separate scripts unless saved. Let's use
-        # `journalctl` ONLY to read the single `BRAUTODRIVE_PREV:` line if
-        # `restore_focus` is True, or even better: `kwin_wayland` stdout?
-        # Wait: `dbus-python` `callDBus` from KWin JS is asynchronous and needs
-        # a mainloop. Let's use a 1-line `journalctl -n 20` parse — fast (~10ms)
-        # and completely thread-safe with a unique nonce!
+        """Activate target window if not already active and return the previous window's internalId."""
         nonce = f"BRPREV_{os.getpid()}_{time.monotonic_ns()}"
-        targets_js = "[" + ", ".join(f'"{t}"' for t in self.target_classes) + "]"
+        targets_js = json.dumps(list(self.target_classes))
         js = f"""
 const targets = {targets_js};
 function matchesTarget(w) {{
@@ -238,21 +213,25 @@ for (let i = 0; i < wins.length; i++) {{
             return
         with self._lock:
             self._depth += 1
-            if self._depth == 1:
-                self._switched = False
-                self._saved_prev_id = self._focus_target_and_capture_prev()
+            entered_outer = self._depth == 1
         try:
+            if entered_outer:
+                with self._lock:
+                    self._switched = False
+                    self._saved_prev_id = self._focus_target_and_capture_prev()
             yield
         finally:
+            prev_id = None
+            switched = False
             with self._lock:
-                self._depth -= 1
+                self._depth = max(0, self._depth - 1)
                 if self._depth == 0:
                     prev_id = self._saved_prev_id
                     switched = self._switched
                     self._saved_prev_id = None
                     self._switched = False
-                    if switched and self.restore_focus and prev_id:
-                        self._restore_window(prev_id)
+            if switched and self.restore_focus and prev_id:
+                self._restore_window(prev_id)
 
 
 class KeySender:

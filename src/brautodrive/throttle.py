@@ -118,10 +118,12 @@ class AdvancedThrottleController:
 
     def sync_from_gauge(self, gauge_pos: Optional[float]) -> None:
         """Update tracked handle position from visual HUD gauge when idle."""
-        if gauge_pos is None or self.busy:
+        if gauge_pos is None:
             return
         pos = _clamp(gauge_pos, -1.0, 1.0)
         with self._lock:
+            if self.busy:
+                return
             if pos >= 0.05:
                 self.power_pos = self._quantize_power(pos)
                 self.brake_pos = 0.0
@@ -138,9 +140,11 @@ class AdvancedThrottleController:
         brake_pos: Optional[float],
     ) -> None:
         """Update independent power and brake handle positions from two-handle HUD gauges."""
-        if (power_pos is None and brake_pos is None) or self.busy:
+        if power_pos is None and brake_pos is None:
             return
         with self._lock:
+            if self.busy:
+                return
             if power_pos is not None:
                 p = _clamp(power_pos, 0.0, 1.0)
                 self.power_pos = 0.0 if p < 0.05 else self._quantize_power(p)
@@ -215,28 +219,33 @@ class AdvancedThrottleController:
         self.last_decision = dec
         return dec.handle
 
-    def _tap(self, key: str, count: int, delay_ms: int, stop_ev: Optional[threading.Event]) -> None:
+    def _tap(self, key: str, count: int, delay_ms: int, stop_ev: Optional[threading.Event]) -> int:
         hold_s = max(0.03, delay_ms / 1000.0)
         gap_s = max(0.03, delay_ms / 1000.0)
+        sent = 0
         for i in range(count):
             if stop_ev is not None and stop_ev.is_set():
                 break
             self.sender.press_key(key, hold=hold_s)
+            sent += 1
             if i < count - 1:
                 time.sleep(gap_s)
+        return sent
 
-    def _hold(self, key: str, duration_s: float, stop_ev: Optional[threading.Event]) -> None:
+    def _hold(self, key: str, duration_s: float, stop_ev: Optional[threading.Event]) -> float:
         if duration_s <= 0.015:
-            return
+            return 0.0
+        start_t = time.monotonic()
         self.sender.key_down(key)
         try:
-            end_t = time.monotonic() + duration_s
+            end_t = start_t + duration_s
             while time.monotonic() < end_t:
                 if stop_ev is not None and stop_ev.is_set():
                     break
                 time.sleep(min(0.02, max(0.0, end_t - time.monotonic())))
         finally:
             self.sender.key_up(key)
+        return max(0.0, time.monotonic() - start_t)
 
     def _move_power_segment(
         self, curr_p: float, target_p: float, stop_ev: Optional[threading.Event]
@@ -253,14 +262,19 @@ class AdvancedThrottleController:
             tgt_n = round(target_p * p.power_notches)
             steps = abs(tgt_n - curr_n)
             if steps > 0:
-                self._tap(key, steps, p.power_delay_ms, stop_ev)
+                sent = self._tap(key, steps, p.power_delay_ms, stop_ev)
+                direction = 1 if tgt_n > curr_n else -1
+                return _clamp((curr_n + direction * sent) / p.power_notches, 0.0, 1.0)
             return tgt_n / p.power_notches
 
         # Unnotched continuous power
-        dur = abs(delta) * (p.power_full_range_ms / 1000.0)
-        if target_p in (0.0, 1.0):
-            dur += 0.08  # Small oversend to resync at endpoints
-        self._hold(key, dur, stop_ev)
+        full_s = max(0.05, p.power_full_range_ms / 1000.0)
+        dur = abs(delta) * full_s
+        oversend = 0.08 if target_p in (0.0, 1.0) else 0.0
+        held = self._hold(key, dur + oversend, stop_ev)
+        if stop_ev is not None and stop_ev.is_set() and held < dur:
+            frac = min(1.0, held / max(0.001, dur))
+            return _clamp(curr_p + delta * frac, 0.0, 1.0)
         return target_p
 
     def _move_brake_segment(
@@ -283,14 +297,19 @@ class AdvancedThrottleController:
             tgt_n = round(target_b * p.brake_notches)
             steps = abs(tgt_n - curr_n)
             if steps > 0:
-                self._tap(key, steps, p.brake_delay_ms, stop_ev)
+                sent = self._tap(key, steps, p.brake_delay_ms, stop_ev)
+                direction = 1 if tgt_n > curr_n else -1
+                return _clamp((curr_n + direction * sent) / p.brake_notches, 0.0, 1.0)
             return tgt_n / p.brake_notches
 
         # Unnotched continuous brake
-        dur = abs(delta) * (p.brake_full_range_ms / 1000.0)
-        if target_b in (0.0, 1.0):
-            dur += 0.08  # Small oversend to resync at endpoints
-        self._hold(key, dur, stop_ev)
+        full_s = max(0.05, p.brake_full_range_ms / 1000.0)
+        dur = abs(delta) * full_s
+        oversend = 0.08 if target_b in (0.0, 1.0) else 0.0
+        held = self._hold(key, dur + oversend, stop_ev)
+        if stop_ev is not None and stop_ev.is_set() and held < dur:
+            frac = min(1.0, held / max(0.001, dur))
+            return _clamp(curr_b + delta * frac, 0.0, 1.0)
         return target_b
 
     def apply_target_position(

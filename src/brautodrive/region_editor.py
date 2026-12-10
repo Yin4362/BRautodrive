@@ -354,7 +354,7 @@ def evaluate_region_preview(key: str, crop_img: Image.Image, profile: RegionProf
             raw = ocr_dist_variants(
                 crop_img,
                 validator=lambda t: parse_signal_distance(t, allow_plain_meters=True)[0] is not None,
-                whitelist="0123456789.inmlesydftOoYDMILES",
+                whitelist="0123456789.inmlesydftcCoOYDMILES",
             )
             mi, unit, meters = parse_signal_distance(raw, allow_plain_meters=True)
             parsed = f"{meters:g} m" if unit == "m" and meters is not None else (f"{mi:g} mi" if mi is not None else "--")
@@ -430,6 +430,7 @@ class RegionEditorWindow:
         self._space_held: bool = False
         self._syncing_spinboxes: bool = False
         self._ocr_seq: int = 0
+        self._ocr_after_id: Optional[str] = None
         self._closed: bool = False
 
         self._build_ui()
@@ -868,8 +869,9 @@ class RegionEditorWindow:
         self.status_var.set(f"已複製為：{name}（尚未儲存）")
 
     def _delete_profile(self) -> None:
-        name = self.current_profile_name
+        name = self.working_profile.name
         if name not in self.profiles:
+            messagebox.showinfo("尚未儲存", f"設定檔「{name}」尚未儲存，無需刪除。", parent=self.win)
             return
         if len(self.profiles) <= 1:
             messagebox.showwarning("無法刪除", "至少必須保留一個區域設定檔。", parent=self.win)
@@ -925,6 +927,7 @@ class RegionEditorWindow:
             ocr_scale=ocr_scale,
             ocr_border=ocr_border,
             ocr_median_filter=bool(self.median_var.get()),
+            two_handle_hud_shift_x=int(getattr(self.working_profile, "two_handle_hud_shift_x", 0)),
         )
         try:
             self.profiles, self.default_profile_name = upsert_region_profile(
@@ -982,6 +985,9 @@ class RegionEditorWindow:
             src = self.working_profile.reference_size
         dst = (self.image.width, self.image.height)
         self.working_profile.regions = scale_regions_to_size(self.working_profile.regions, src, dst)
+        if self.working_profile.two_handle_hud_shift_x:
+            sx = dst[0] / max(1, src[0])
+            self.working_profile.two_handle_hud_shift_x = int(round(self.working_profile.two_handle_hud_shift_x * sx))
         self.working_profile.reference_size = dst
         self.ref_w_var.set(str(dst[0]))
         self.ref_h_var.set(str(dst[1]))
@@ -1140,7 +1146,7 @@ class RegionEditorWindow:
         self.working_profile.ocr_median_filter = bool(self.median_var.get())
         self.dirty = True
         if self.auto_ocr_var.get():
-            self._run_ocr_preview()
+            self._schedule_ocr_preview()
 
     # ------------------------------------------------------------------
     # Canvas rendering (viewport-cropped for smooth 800%+ zoom)
@@ -1430,9 +1436,20 @@ class RegionEditorWindow:
         self.crop_preview_lbl.configure(image=self._crop_photo, text="", height=0)
 
         if self.auto_ocr_var.get():
-            self._run_ocr_preview()
+            self._schedule_ocr_preview()
+
+    def _schedule_ocr_preview(self, delay_ms: int = 120) -> None:
+        if self._ocr_after_id is not None:
+            try:
+                self.win.after_cancel(self._ocr_after_id)
+            except tk.TclError:
+                pass
+            self._ocr_after_id = None
+        if not self._closed:
+            self._ocr_after_id = self.win.after(delay_ms, self._run_ocr_preview)
 
     def _run_ocr_preview(self) -> None:
+        self._ocr_after_id = None
         crop = self._get_selected_crop()
         if crop is None:
             self.ocr_result_var.set("OCR: (無可測試區域)")

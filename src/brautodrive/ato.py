@@ -14,7 +14,7 @@ Implements the railway ATO control architecture documented in
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Optional
 
@@ -61,10 +61,12 @@ class ATOParams:
     kd: float = 0.18              # derivative-on-measurement damping on a_hat
     i_clamp: float = 0.35         # integral anti-windup clamp (m/s^2)
 
-    # Pontryagin coasting band near cruise target (m/s)
-    coast_under_mps: float = 0.75 # ~1.7 mph under target -> coast
+    # Pontryagin coasting band & grace-margin hysteresis near cruise target
+    coast_under_mps: float = 0.75 # ~1.7 mph under target -> coast (legacy/fallback)
     coast_over_mps: float = 0.45  # ~1.0 mph over target -> coast
     overspeed_brake_margin_mph: float = 5.0  # Ignore small overspeed <= target + 5 mph (coast, no brake)
+    cruise_grace_mph: float = 3.5            # Ride overspeed grace up to limit + 3.5 mph before coasting
+    coast_reengage_drop_mph: float = 4.5     # Hysteresis drop (mph) before re-engaging power from coast
 
     # Acceleration estimator smoothing
     accel_alpha: float = 0.35
@@ -430,6 +432,7 @@ class ATOController:
         self._integral: float = 0.0
         self._plat_entered_t: Optional[float] = None
         self._plat_dist_m: float = 0.0
+        self._coast_latch: bool = False
         self.last_decision: Optional[ATODecision] = None
 
     def reset(self) -> None:
@@ -440,6 +443,7 @@ class ATOController:
         self._integral = 0.0
         self._plat_entered_t = None
         self._plat_dist_m = 0.0
+        self._coast_latch = False
         self.last_decision = None
 
     def _update_accel_estimate(self, v_mps: float, now_t: float) -> float:
@@ -516,34 +520,11 @@ class ATOController:
         )
         eff_max_tract = self.tract_curve.effective_max_tract(float(now_speed_mph), p.a_max_tract)
         eff_params = (
-            ATOParams(
+            replace(
+                p,
                 a_service=eff_service,
                 a_max_brake=eff_max_brake,
                 a_max_tract=eff_max_tract,
-                j_max=p.j_max,
-                t_delay=p.t_delay,
-                stop_margin_m=p.stop_margin_m,
-                stop_mark_margin_m=p.stop_mark_margin_m,
-                speed_buffer_mph=p.speed_buffer_mph,
-                plat_entry_speed_mph=p.plat_entry_speed_mph,
-                plat_in_start_mph=p.plat_in_start_mph,
-                plat_creep_min_mph=p.plat_creep_min_mph,
-                plat_creep_decay_mph_per_s=p.plat_creep_decay_mph_per_s,
-                plat_creep_decay_mph_per_m=p.plat_creep_decay_mph_per_m,
-                a_signal_approach=p.a_signal_approach,
-                davis_a=p.davis_a,
-                davis_b=p.davis_b,
-                davis_c=p.davis_c,
-                kp=p.kp,
-                ki=p.ki,
-                kd=p.kd,
-                i_clamp=p.i_clamp,
-                coast_under_mps=p.coast_under_mps,
-                coast_over_mps=p.coast_over_mps,
-                overspeed_brake_margin_mph=p.overspeed_brake_margin_mph,
-                accel_alpha=p.accel_alpha,
-                accel_stale_sec=p.accel_stale_sec,
-                hold_brake_pos=p.hold_brake_pos,
             )
             if (self.brake_curve.total_samples > 0 or self.tract_curve.total_samples > 0)
             else p
@@ -562,7 +543,7 @@ class ATOController:
                         handle=u,
                         v_ref_mph=0.0,
                         v_env_mph=0.0,
-                        a_cmd=u * p.a_max_brake,
+                        a_cmd=u * eff_max_brake,
                         a_hat=a_hat,
                         regime=reg,
                     )
@@ -585,7 +566,7 @@ class ATOController:
                     handle=u,
                     v_ref_mph=v_tgt_mph,
                     v_env_mph=v_env_creep_mph,
-                    a_cmd=u * (p.a_max_tract if u >= 0 else p.a_max_brake),
+                    a_cmd=u * (eff_max_tract if u >= 0 else eff_max_brake),
                     a_hat=a_hat,
                     regime=reg,
                 )
@@ -601,18 +582,25 @@ class ATOController:
                 handle=u,
                 v_ref_mph=4.0,
                 v_env_mph=None,
-                a_cmd=u * (p.a_max_tract if u >= 0 else p.a_max_brake),
+                a_cmd=u * (eff_max_tract if u >= 0 else eff_max_brake),
                 a_hat=a_hat,
                 regime=reg,
             )
             self.last_decision = dec
             return dec
 
-        # Standstill hold at platform / red signal / explicit force_stop at 0 speed
+        # Standstill hold at platform / red signal / explicit force_stop at 0 speed.
+        # If the brake is already applied at least as hard as hold_brake_pos (e.g. B5/6 vs B3/6),
+        # keep the current brake notch instead of repeatedly fighting to partially release while stopped.
         if (force_stop or at_plat) and now_speed_mph <= 0.5:
             self._integral = 0.0
+            hold_u = (
+                actual_handle
+                if (actual_handle is not None and actual_handle <= p.hold_brake_pos)
+                else p.hold_brake_pos
+            )
             dec = ATODecision(
-                handle=p.hold_brake_pos,
+                handle=hold_u,
                 v_ref_mph=0.0,
                 v_env_mph=0.0,
                 a_cmd=-p.a_service,
@@ -622,16 +610,17 @@ class ATOController:
             self.last_decision = dec
             return dec
 
-        # Determine nearest active stopping distance (red signal or station/stop-mark stop)
+        # Determine nearest effective stopping point (red signal or station/stop-mark stop)
         active_stop_m: Optional[float] = None
         margin_m = p.stop_mark_margin_m if stop_mark else p.stop_margin_m
         if red_dist_m is not None and red_dist_m >= 0.0:
             active_stop_m = red_dist_m
             margin_m = max(p.stop_margin_m, 18.0)  # Extra safety margin before a red signal (EOA)
         if stop_dist_m is not None and stop_dist_m >= 0.0:
-            if active_stop_m is None or stop_dist_m < active_stop_m:
+            stop_margin = p.stop_mark_margin_m if (stop_mark or at_plat) else p.stop_margin_m
+            if active_stop_m is None or (stop_dist_m - stop_margin) < (active_stop_m - margin_m):
                 active_stop_m = stop_dist_m
-                margin_m = p.stop_mark_margin_m if (stop_mark or at_plat) else p.stop_margin_m
+                margin_m = stop_margin
 
         v_env_mps: Optional[float] = None
         a_ff_brake: float = 0.0
@@ -655,7 +644,7 @@ class ATOController:
                 handle=u,
                 v_ref_mph=0.0,
                 v_env_mph=0.0,
-                a_cmd=u * p.a_max_brake,
+                a_cmd=u * eff_max_brake,
                 a_hat=a_hat,
                 regime="brake",
             )
@@ -743,6 +732,27 @@ class ATOController:
             and (v_mps >= v_env_mps - 1.5)
         )
 
+        # Open-line cruising grace target: ride the overspeed grace window up to
+        # limit + cruise_grace_mph (capped safely below overspeed_brake_margin_mph),
+        # then latch into coast until speed bleeds down by coast_reengage_drop_mph.
+        open_line_cruise = (
+            not on_brake_curve
+            and not force_stop
+            and not at_plat
+            and not no_accel
+            and stop_dist_m is None
+            and red_dist_m is None
+            and eff_limit_mph is not None
+            and eff_limit_mph >= 15.0
+            and (v_env_mps is None or (v_ceil_mps is not None and v_ceil_mps <= v_env_mps))
+        )
+        if open_line_cruise and p.cruise_grace_mph > 0.0:
+            eff_grace = min(p.cruise_grace_mph, max(0.0, p.overspeed_brake_margin_mph - 1.0))
+            v_cruise_upper_mps = (eff_limit_mph + eff_grace) * MPH_TO_MPS
+            if v_env_mps is not None:
+                v_cruise_upper_mps = min(v_cruise_upper_mps, v_env_mps)
+            v_ref_mps = max(v_ref_mps, v_cruise_upper_mps)
+
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
         # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit);
@@ -756,14 +766,26 @@ class ATOController:
             and now_speed_mph <= (eff_limit_mph + p.overspeed_brake_margin_mph)
         )
 
-        # Pontryagin coasting regime: near cruise setpoint or within small overspeed tolerance
+        # Schmitt-trigger coasting latch: prevents 1-mph chatter (e.g. 98->coast->97->P4->98).
+        if on_brake_curve or force_stop or at_plat:
+            self._coast_latch = False
+        elif err_v <= 0.0 and within_overspeed_tol:
+            self._coast_latch = True
+        elif self._coast_latch:
+            reengage_drop_mps = max(p.coast_under_mps, p.coast_reengage_drop_mph * MPH_TO_MPS)
+            if not within_overspeed_tol or err_v > reengage_drop_mps:
+                self._coast_latch = False
+
+        # Pontryagin coasting regime: latched glide, small overspeed, or (non-cruise) deadband
         if (
             not on_brake_curve
             and not force_stop
             and (
-                (err_v <= 0.0 and within_overspeed_tol)
+                self._coast_latch
+                or (err_v <= 0.0 and within_overspeed_tol)
                 or (
-                    (-p.coast_over_mps <= err_v <= p.coast_under_mps)
+                    not open_line_cruise
+                    and (-p.coast_over_mps <= err_v <= p.coast_under_mps)
                     and not (err_v < -0.2 and spd_change_dir > 0)
                 )
             )

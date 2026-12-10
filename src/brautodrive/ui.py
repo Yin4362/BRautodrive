@@ -11,7 +11,6 @@ from .ato import resolve_stop_mark_control, speed_reduction_envelope_mph
 from .capture import create_capturer
 from .config import (
     ACCEL_KEY,
-    ADV_CONTROL_INTERVAL,
     ARR_CONFIRM_READS,
     BRAKE_KEY,
     CHANGE_STREAK_MIN,
@@ -21,19 +20,16 @@ from .config import (
     MAX_SPD_JUMP,
     METERS_PER_MILE,
     MIN_LIMIT,
-    OVERSPEED_BRAKE_MARGIN_MPH,
     PLAT_50_MI,
     PLAT_60_MI,
     PLAT_BRAKE_SPD,
     PLAT_CLOSE_METERS,
     PLAT_CLOSE_MI,
     PLAT_NO_ACCEL_MI,
-    READ_INTERVAL,
     SIG_SAVE_INT,
     SPD_CHANGING_WINDOW,
     SPEED_CHANGE_COOLDOWN,
     SPEED_HOLD_TIME,
-    SPEED_LIMIT_READ_INTERVAL,
     SPEED_STEP_INTERVAL,
     STABLE_READS,
     STALL_READS,
@@ -57,12 +53,11 @@ from .ocr import (
     count_dots,
     extract_expt_time,
     get_uk_time_hms,
-    grab_dist_ocr,
-    grab_ocr,
     grab_rgb,
     has_bright,
     has_color,
     has_stop_mark,
+    ocr_dist_variants,
     ocr_img,
     ocr_speed_digits,
     parse_arrsta_dist,
@@ -73,6 +68,7 @@ from .ocr import (
     read_two_handle_brake_bar,
     read_two_handle_power_bar,
 )
+from .ocr_engine import RegionOCRCache
 from .profiles import (
     TrainProfile,
     load_region_profiles,
@@ -128,6 +124,8 @@ class BRMonitorApp:
         self.doors_open = False
         self.close_doors_ready = False
         self.close_doors_trig = False
+        self.signal_bell_ready = False
+        self.signal_bell_trig = False
         self._stop_wait_since = 0.0
         self._creep_active = False
         self._creep_pulse_start = 0.0
@@ -136,11 +134,13 @@ class BRMonitorApp:
         self._last_stop_mark_m = None
         self._last_stop_mark_t = 0.0
         self._stop_mark_nodist_since = 0.0
-        self._dist_nonsense_streak = 0
+        self._spd_jump_cand = None
+        self._spd_jump_streak = 0
+        self._last_idle_alert_key = None
         self.spd_change_dir = self.zero_streak = self.cand_cnt = self.same_spd_cnt = self.arr_streak = self.spd_change_streak = 0
         self.last_act_t = self.last_sig_save_t = self.last_spd_change_t = self.key_busy_since = 0.0
         self.read_times = {}
-        self.view_mode = "current"
+        self._ocr_cache = RegionOCRCache()
 
         # Load region & train profiles
         self.region_profiles, default_reg = load_region_profiles()
@@ -573,7 +573,11 @@ class BRMonitorApp:
         for t in self.train_profiles:
             if t.name == sel_name:
                 self._save_learned_brake_curve()
-                self.train_profile = t
+                with self.lock:
+                    self.train_profile = t
+                    self._ocr_cache.clear()
+                    self._spd_jump_cand = None
+                    self._spd_jump_streak = 0
                 self.adv_ctrl.set_profile(t)
                 self.adv_ctrl.reset_state()
                 self._log_status(
@@ -585,7 +589,9 @@ class BRMonitorApp:
     def _on_region_selected(self, _event=None):
         name = self.reg_var.get()
         if name in self.region_profiles:
-            self.region_profile = self.region_profiles[name]
+            with self.lock:
+                self.region_profile = self.region_profiles[name]
+                self._ocr_cache.clear()
             self._log_status(f"已切換畫面區域設定：{name}")
 
     def _get_latest_frame(self):
@@ -617,7 +623,9 @@ class BRMonitorApp:
             self.reg_cb["values"] = list(profiles.keys())
             if active_name in profiles:
                 self.reg_var.set(active_name)
-                self.region_profile = profiles[active_name]
+                with self.lock:
+                    self.region_profile = profiles[active_name]
+                    self._ocr_cache.clear()
                 self._log_status(f"已套用畫面區域設定：{active_name}")
 
         self._region_editor = RegionEditorWindow(
@@ -665,8 +673,10 @@ class BRMonitorApp:
                 messagebox.showerror("錯誤", "請輸入列車名稱", parent=dlg)
                 return
             try:
+                tid = slugify_train_id(name)
+                existing = next((t for t in self.train_profiles if t.id == tid), None)
                 prof = TrainProfile(
-                    id=slugify_train_id(name),
+                    id=tid,
                     name=name,
                     control_mode=mode_v.get(),
                     power_notches=max(1, int(vars_map["power_notches"].get())),
@@ -675,6 +685,17 @@ class BRMonitorApp:
                     notched_brakes=bool(nb_v.get()),
                     power_full_range_ms=max(100, int(vars_map["power_full_range_ms"].get())),
                     brake_full_range_ms=max(100, int(vars_map["brake_full_range_ms"].get())),
+                    power_delay_ms=existing.power_delay_ms if existing else 50,
+                    brake_delay_ms=existing.brake_delay_ms if existing else 50,
+                    power_up_key=existing.power_up_key if existing else "w",
+                    power_down_key=existing.power_down_key if existing else "s",
+                    brake_apply_key=existing.brake_apply_key if existing else "a",
+                    brake_release_key=existing.brake_release_key if existing else "d",
+                    eb_key=existing.eb_key if existing else "e",
+                    a_max_tract=existing.a_max_tract if existing else None,
+                    a_max_brake=existing.a_max_brake if existing else None,
+                    brake_curve=existing.brake_curve if existing else None,
+                    tract_curve=existing.tract_curve if existing else None,
                 )
             except ValueError:
                 messagebox.showerror("錯誤", "檔數與毫秒值必須為整數", parent=dlg)
@@ -683,7 +704,9 @@ class BRMonitorApp:
             self.train_profiles = upsert_train_profile(prof)
             self.train_cb["values"] = [t.name for t in self.train_profiles]
             self.train_var.set(prof.name)
-            self.train_profile = prof
+            with self.lock:
+                self.train_profile = prof
+                self._ocr_cache.clear()
             self.adv_ctrl.set_profile(prof)
             self.adv_ctrl.reset_state()
             self._log_status(f"已儲存列車設定至 profiles/trains.json：{prof.name}")
@@ -778,7 +801,10 @@ class BRMonitorApp:
                 self._log_status("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
 
         if not self.stop_ev.is_set():
-            self.root.after(0, apply_btn)
+            try:
+                self.root.after(0, apply_btn)
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _toggle_drive(self):
         self._set_auto_drive(not self.auto_drive)
@@ -803,6 +829,8 @@ class BRMonitorApp:
             self.doors_open = False
             self.close_doors_ready = False
             self.close_doors_trig = False
+            self.signal_bell_ready = False
+            self.signal_bell_trig = False
             self.mon_btn.config(text="繼續偵測", bg="#d97706")
             self.badge.config(text="已暫停 (AWS/關門:關)", bg="#78350f", fg="#fef3c7")
             self.detail_v.set("偵測已暫停（AWS 與自動關門已同步關閉）")
@@ -827,6 +855,7 @@ class BRMonitorApp:
             open_doors_ready=self.open_doors_ready,
             doors_open=self.doors_open,
             close_doors_ready=self.close_doors_ready,
+            signal_bell_ready=self.signal_bell_ready,
             door_prompt_seen=self.door_prompt_seen,
             aws_trig=self.aws_trig,
             yellow_limit=self.last_yel_lim,
@@ -924,7 +953,10 @@ class BRMonitorApp:
                 self._render_status_badges(badges)
 
         if not self.stop_ev.is_set():
-            self.root.after(0, apply)
+            try:
+                self.root.after(0, apply)
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _poll(self, key, now, fn, default=None, interval=None):
         eff_int = self.app_settings.read_interval if interval is None else interval
@@ -950,16 +982,36 @@ class BRMonitorApp:
             regs = self._active_regions()
             img = grab_rgb(sct, regs["now_speed"], frame=frame)
             kw = self._ocr_kwargs()
-            val, raw = ocr_speed_digits(
+            inv = rp.ocr_border > 0
+            val, raw = self._ocr_cache.get_or_compute(
+                ("now_speed", inv, kw["scale"], kw["border"], kw["median_filter"]),
                 img,
-                inv=(rp.ocr_border > 0),
-                min_val=0,
-                max_val=MAX_LIMIT,
-                multiples_of_5=False,
-                **kw,
+                lambda im: ocr_speed_digits(
+                    im,
+                    inv=inv,
+                    min_val=0,
+                    max_val=MAX_LIMIT,
+                    multiples_of_5=False,
+                    **kw,
+                ),
+                now=now,
             )
             if val is not None and self.prev_spd is not None and abs(val - self.prev_spd) > MAX_SPD_JUMP:
-                val = None
+                # Reject single-frame OCR jump glitches, but unlock after 2 consistent
+                # readings so prev_spd can never permanently deadlock (e.g. stuck at 1 mph).
+                if self._spd_jump_cand is not None and abs(val - self._spd_jump_cand) <= 10:
+                    self._spd_jump_streak += 1
+                else:
+                    self._spd_jump_cand = val
+                    self._spd_jump_streak = 1
+                if self._spd_jump_streak < 2:
+                    val = None
+                else:
+                    self._spd_jump_cand = None
+                    self._spd_jump_streak = 0
+            else:
+                self._spd_jump_cand = None
+                self._spd_jump_streak = 0
             if val == 0:
                 self.zero_streak = self.zero_streak + 1 if has_bright(img) else 0
                 spd = 0 if (self.zero_streak >= ZERO_READS or (self.prev_spd is not None and self.prev_spd <= 5)) else self.prev_spd
@@ -992,7 +1044,13 @@ class BRMonitorApp:
 
     def _read_arrsta(self, sct, now, frame=None, is_pass=False):
         def _do():
-            raw = grab_dist_ocr(sct, self._active_regions()["arrsta"], frame=frame)
+            a_img = grab_rgb(sct, self._active_regions()["arrsta"], frame=frame)
+            raw = self._ocr_cache.get_or_compute(
+                ("arrsta",),
+                a_img,
+                ocr_dist_variants,
+                now=now,
+            )
             norm = " ".join(raw.lower().replace(",", ".").replace(";", ".").replace(":", ".").split())
             at_plat = bool(re.search(r"\b(?:at\s*platform|platform)\b", norm))
             arr_mi, dist_lbl = parse_arrsta_dist(norm)
@@ -1053,7 +1111,6 @@ class BRMonitorApp:
             has_green = g_dots >= 1
             eff_y = y_dots if y_dots > 0 else (l_dots if (not has_red and not has_green and 1 <= l_dots <= 2) else 0)
         has_clear_sig = (not has_red) and ((y_dots >= 1) or (g_dots >= 1) or (l_dots >= 1 and not stop_mark))
-        r_ratio = (dist_mi / spd) if (has_red and dist_mi is not None and spd and spd > 0) else None
 
         if spd == 0 and self.zero_streak >= ZERO_READS and has_red:
             self.red_stopped_hold = True
@@ -1112,13 +1169,19 @@ class BRMonitorApp:
             rp = self.region_profile
             s_img = grab_rgb(sct, self._active_regions()["speed_limit"], frame=frame)
             kw = self._ocr_kwargs()
-            raw_n, _ = ocr_speed_digits(
+            inv = rp.ocr_border > 0
+            raw_n, _ = self._ocr_cache.get_or_compute(
+                ("speed_limit", inv, kw["scale"], kw["border"], kw["median_filter"]),
                 s_img,
-                inv=(rp.ocr_border > 0),
-                min_val=MIN_LIMIT,
-                max_val=MAX_LIMIT,
-                multiples_of_5=True,
-                **kw,
+                lambda im: ocr_speed_digits(
+                    im,
+                    inv=inv,
+                    min_val=MIN_LIMIT,
+                    max_val=MAX_LIMIT,
+                    multiples_of_5=True,
+                    **kw,
+                ),
+                now=now,
             )
             is_yel = has_color(s_img, "yellow")
             ocr_lim = raw_n if (raw_n is not None and MIN_LIMIT <= raw_n <= MAX_LIMIT) else None
@@ -1136,11 +1199,14 @@ class BRMonitorApp:
             is_yel = False
 
         # Record yellow speed limit in memory as the future target speed until we enter it.
+        # Only adopt a yellow future limit when it is a reduction (or when no current limit is known),
+        # so an upcoming higher speed limit does not cause premature acceleration in a lower zone.
         yel_lim = None
         if ocr_lim is not None:
             if is_yel:
-                yel_lim = self.last_yel_lim = ocr_lim
-                self._last_yel_seen_t = now
+                if self.last_white_lim is None or ocr_lim < self.last_white_lim:
+                    yel_lim = self.last_yel_lim = ocr_lim
+                    self._last_yel_seen_t = now
             else:
                 self.last_white_lim = ocr_lim
                 if self.last_yel_lim is not None:
@@ -1188,12 +1254,6 @@ class BRMonitorApp:
                 disp = f"{target} (黃)"
             elif ocr_lim is not None and not is_yel and cands and ocr_lim < max(cands):
                 target, src, disp = ocr_lim, "limit", f"{ocr_lim}"
-            elif self.view_mode == "yellow":
-                cy = yel_lim if yel_lim is not None else self.last_yel_lim
-                target, src, disp = (cy, "yellow", f"{cy} (黃)") if cy is not None else (None, "none", "--")
-            elif self.view_mode == "signal":
-                cs = sig_cap if sig_cap is not None else self.saved_sig_lim
-                target, src, disp = (cs, "signal", f"{cs}") if cs is not None else (None, "none", "--")
             elif self.auto_limit and target is not None:
                 if src == "lower":
                     is_y = (yel_lim is not None or self.last_yel_lim is not None) and (target == (yel_lim if yel_lim is not None else self.last_yel_lim))
@@ -1217,9 +1277,7 @@ class BRMonitorApp:
             "low_tag": eff_low_tag,
             "force_45": force_45,
             "has_red": has_red,
-            "red_zero": False,
             "red_hold": self.red_stopped_hold and has_red,
-            "r_ratio": r_ratio,
         }
 
     def _run_advanced_step(
@@ -1230,7 +1288,6 @@ class BRMonitorApp:
         arr_act,
         at_plat,
         no_accel,
-        stop_zone_active,
         is_stopped,
         arr_mi=None,
         dist_mi=None,
@@ -1271,7 +1328,7 @@ class BRMonitorApp:
         # Platform creep curve inside ATOController caps and decays target speed when at_plat=True.
         eff_target = lim["target"]
 
-        if force_stop:
+        if no_accel or force_stop:
             eff_no_accel = True
 
         desired = self.adv_ctrl.compute_desired_position(
@@ -1314,6 +1371,9 @@ class BRMonitorApp:
         last_stop_mark = False
         last_sig_ink = False
         last_dist_mi = None
+        last_dist_t = 0.0
+        dist_drop_cand_m = None
+        dist_drop_streak = 0
         last_sig_disp = "Signal: --"
         last_arr_state = (False, False, "Next Stop: --", None, None, False, None)
         last_c_hms = None
@@ -1327,558 +1387,636 @@ class BRMonitorApp:
             return
 
         try:
-            with capturer as sct:
-                with self.lock:
-                    self._capturer = sct
-                while not self.stop_ev.is_set():
-                    if not self.monitoring:
-                        time.sleep(0.15)
+            sct = capturer
+            with self.lock:
+                self._capturer = sct
+            while not self.stop_ev.is_set():
+                if not self.monitoring:
+                    time.sleep(0.15)
+                    continue
+                try:
+                    now = time.monotonic()
+                    frame = sct.grab_frame()
+                    if frame is None:
+                        time.sleep(LOOP_SLEEP)
                         continue
-                    try:
-                        now = time.monotonic()
-                        frame = sct.grab_frame()
-                        if frame is None:
-                            time.sleep(LOOP_SLEEP)
-                            continue
-                        with self.lock:
-                            self._latest_frame = frame
+                    with self.lock:
+                        self._latest_frame = frame
                         rp = self.region_profile
-                        regs = self._active_regions()
-                        okw = self._ocr_kwargs()
-                        inv_txt = rp.ocr_border > 0
+                        tp = self.train_profile
+                    regs = rp.regions_for_control_mode(tp.control_mode)
+                    okw = self._ocr_kwargs()
+                    inv_txt = rp.ocr_border > 0
 
-                        # 若 key_busy 超過上限時間仍未釋放，強制解鎖避免後續指令無法觸發
+                    # 若 key_busy 超過上限時間仍未釋放，強制解鎖避免後續指令無法觸發
+                    with self.lock:
+                        if self.key_busy and self.key_busy_since > 0 and (now - self.key_busy_since) > KEY_WORKER_MAX_SEC:
+                            self.key_busy = False
+                            self.key_busy_since = 0.0
+                            self.last_act_t = now
+
+                    if tp.control_mode == "two_handle":
+                        brake_box = regs.get("brake_gauge") or regs.get("throttle_gauge")
+                        power_box = regs.get("power_gauge")
+                        b_pos = (
+                            read_two_handle_brake_bar(
+                                grab_rgb(sct, brake_box, frame=frame),
+                                brake_notches=tp.brake_notches,
+                            )
+                            if brake_box is not None
+                            else None
+                        )
+                        p_pos = (
+                            read_two_handle_power_bar(grab_rgb(sct, power_box, frame=frame))
+                            if power_box is not None
+                            else None
+                        )
+                        if p_pos is not None or b_pos is not None:
+                            self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos)
+                            if self.throttle_mode == "advanced":
+                                self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                    elif "throttle_gauge" in regs:
+                        g_pos = read_throttle_bar(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
+                        if g_pos is not None:
+                            self.adv_ctrl.sync_from_gauge(g_pos)
+                            if self.throttle_mode == "advanced":
+                                self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+
+                    if self.remindUI:
+                        def _read_remind():
+                            r_img = grab_rgb(sct, regs["remindUI"], frame=frame)
+                            return self._ocr_cache.get_or_compute(
+                                ("remindUI", okw["scale"], okw["border"], okw["median_filter"]),
+                                r_img,
+                                lambda im: ocr_img(im, psm=6, inv=True, **okw),
+                                now=now,
+                            )
+
+                        remind_raw = self._poll("remindUI", now, _read_remind)
+                        if remind_raw is not None:
+                            rflags = classify_remind_ui(remind_raw)
+                            if rflags["door_prompt"]:
+                                self.door_prompt_seen = True
+                                if self._creep_active:
+                                    self._creep_active = False
+                                    self._creep_cooldown_until = now + 2.0
+                                    self._ui(alt=f"已偵測到車門提示（{remind_raw}），停止微調前進")
+
+                            if rflags["open_doors"]:
+                                self.open_doors_ready = True
+                                self.doors_open = False
+                                self.close_doors_ready = False
+                                if self.door_on and not self.open_doors_trig:
+                                    self.open_doors_trig = True
+                                    self.plat_t_done = True
+                                    threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
+                                    self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門")
+                            else:
+                                self.open_doors_ready = False
+                                self.open_doors_trig = False
+
+                            if rflags["doors_open"]:
+                                if not self.doors_open:
+                                    self.doors_open = True
+                                    self.open_doors_ready = False
+                                    self.close_doors_ready = False
+                                    self.close_doors_trig = False
+                                    self._ui(alt=f"remindUI 偵測到 Doors open（上客中：{remind_raw}）")
+                            elif self.doors_open and not rflags["close_doors"]:
+                                self.doors_open = False
+
+                            if rflags["close_doors"]:
+                                self.open_doors_ready = False
+                                self.doors_open = False
+                                if not self.close_doors_ready:
+                                    self.close_doors_ready = True
+                                    self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
+                                if self.door_on and not self.close_doors_trig and not self._has_depart:
+                                    self.close_doors_trig = True
+                                    self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                    threading.Thread(target=press_t3, daemon=True).start()
+                                    self._ui(alt="上客完成（Close doors），按 T 鍵關門")
+                            else:
+                                self.close_doors_trig = False
+
+                            if rflags["signal_bell"]:
+                                self.open_doors_ready = False
+                                self.doors_open = False
+                                self.close_doors_ready = False
+                                self.signal_bell_ready = True
+                                if self.door_on and not self.signal_bell_trig:
+                                    self.signal_bell_trig = True
+                                    self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                    threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
+                                    self._ui(alt=f"remindUI 偵測到 Signal Bell（{remind_raw}），已按 T 鍵鳴鈴發車")
+                            else:
+                                self.signal_bell_ready = False
+                                self.signal_bell_trig = False
+
+                            if rflags["cancel_aws"]:
+                                if not self.aws_trig:
+                                    self.aws_trig = True
+                                    threading.Thread(target=press_key, args=("q", 0.06), daemon=True).start()
+                                    self._ui(alt=f"偵測到 Cancel AWS（{remind_raw}），已按 Q 鍵")
+                            else:
+                                self.aws_trig = False
+
+                            if rflags["door_closed"]:
+                                self.open_doors_ready = False
+                                self.open_doors_trig = False
+                                self.doors_open = False
+                                self.close_doors_ready = False
+                                self.close_doors_trig = False
+                                self.signal_bell_ready = False
+                                self.signal_bell_trig = False
+                                if not self.door_closed_trig:
+                                    self.door_closed_trig = True
+                                    self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                    self.last_yel_lim = None
+                                    self._last_stop_mark_m = None
+                                    self._last_stop_mark_t = 0.0
+                                    self._stop_mark_nodist_since = 0.0
+                                    self._reset_targets(True, False)
+                                    with self.lock:
+                                        self.door_closed_fast_start = True
+                                        for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
+                                            self.read_times.pop(k, None)
+                                    if not self.auto_drive:
+                                        self._set_auto_drive(True, f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
+                                    else:
+                                        self._ui(alt=f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
+                            else:
+                                self.door_closed_trig = False
+
+                    door_closed_now = self.door_closed_fast_start
+                    if door_closed_now:
+                        self.door_closed_fast_start = False
+
+                    just_started = self.drive_just_enabled
+                    if just_started:
+                        self.drive_just_enabled = False
+
+                    if door_closed_now or just_started:
                         with self.lock:
-                            if self.key_busy and self.key_busy_since > 0 and (now - self.key_busy_since) > KEY_WORKER_MAX_SEC:
-                                self.key_busy = False
-                                self.key_busy_since = 0.0
-                                self.last_act_t = now
+                            for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
+                                self.read_times.pop(k, None)
 
-                        if self.train_profile.control_mode == "two_handle":
-                            brake_box = regs.get("brake_gauge") or regs.get("throttle_gauge")
-                            power_box = regs.get("power_gauge")
-                            b_pos = (
-                                read_two_handle_brake_bar(
-                                    grab_rgb(sct, brake_box, frame=frame),
-                                    brake_notches=self.train_profile.brake_notches,
-                                )
-                                if brake_box is not None
-                                else None
-                            )
-                            p_pos = (
-                                read_two_handle_power_bar(grab_rgb(sct, power_box, frame=frame))
-                                if power_box is not None
-                                else None
-                            )
-                            if p_pos is not None or b_pos is not None:
-                                self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos)
-                                if self.throttle_mode == "advanced":
-                                    self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
-                        elif "throttle_gauge" in regs:
-                            g_pos = read_throttle_bar(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
-                            if g_pos is not None:
-                                self.adv_ctrl.sync_from_gauge(g_pos)
-                                if self.throttle_mode == "advanced":
-                                    self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                    spd_ok, spd, spd_changing, spd_moving_down, now_disp = self._read_speed(sct, now, frame=frame)
 
-                        if self.remindUI:
-                            remind_raw = self._poll(
-                                "remindUI",
-                                now,
-                                lambda: grab_ocr(sct, regs["remindUI"], psm=6, inv=True, frame=frame, **okw),
-                            )
-                            if remind_raw is not None:
-                                rflags = classify_remind_ui(remind_raw)
-                                if rflags["door_prompt"]:
-                                    self.door_prompt_seen = True
-                                    if self._creep_active:
-                                        self._creep_active = False
-                                        self._creep_cooldown_until = now + 2.0
-                                        self._ui(alt=f"已偵測到車門提示（{remind_raw}），停止微調前進")
+                    zero_spd_now = bool(self.auto_drive and spd == 0)
+                    fast_accel_trigger = bool(door_closed_now or just_started or zero_spd_now)
 
-                                if rflags["open_doors"]:
-                                    self.open_doors_ready = True
-                                    self.doors_open = False
-                                    self.close_doors_ready = False
-                                    if self.door_on and not self.open_doors_trig:
-                                        self.open_doors_trig = True
-                                        self.plat_t_done = True
-                                        threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
-                                        self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門")
-                                else:
-                                    self.open_doors_ready = False
-                                    self.open_doors_trig = False
-
-                                if rflags["doors_open"]:
-                                    if not self.doors_open:
-                                        self.doors_open = True
-                                        self.open_doors_ready = False
-                                        self.close_doors_ready = False
-                                        self.close_doors_trig = False
-                                        self._ui(alt=f"remindUI 偵測到 Doors open（上客中：{remind_raw}）")
-                                elif self.doors_open and not rflags["close_doors"]:
-                                    self.doors_open = False
-
-                                if rflags["close_doors"]:
-                                    self.open_doors_ready = False
-                                    self.doors_open = False
-                                    if not self.close_doors_ready:
-                                        self.close_doors_ready = True
-                                        self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
-                                    if self.door_on and not self.close_doors_trig and not self._has_depart:
-                                        self.close_doors_trig = True
-                                        self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                        threading.Thread(target=press_t3, daemon=True).start()
-                                        self._ui(alt="上客完成（Close doors），按 T 鍵關門")
-                                else:
-                                    self.close_doors_trig = False
-
-                                if rflags["cancel_aws"]:
-                                    if not self.aws_trig:
-                                        self.aws_trig = True
-                                        threading.Thread(target=press_key, args=("q", 0.06), daemon=True).start()
-                                        self._ui(alt=f"偵測到 Cancel AWS（{remind_raw}），已按 Q 鍵")
-                                else:
-                                    self.aws_trig = False
-
-                                if rflags["door_closed"]:
-                                    self.open_doors_ready = False
-                                    self.open_doors_trig = False
-                                    self.doors_open = False
-                                    self.close_doors_ready = False
-                                    self.close_doors_trig = False
-                                    if not self.door_closed_trig:
-                                        self.door_closed_trig = True
-                                        self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                        self.last_yel_lim = None
-                                        self._last_stop_mark_m = None
-                                        self._last_stop_mark_t = 0.0
-                                        self._stop_mark_nodist_since = 0.0
-                                        self._reset_targets(True, False)
-                                        with self.lock:
-                                            self.door_closed_fast_start = True
-                                            for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
-                                                self.read_times.pop(k, None)
-                                        if not self.auto_drive:
-                                            self._set_auto_drive(True, f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
-                                        else:
-                                            self._ui(alt=f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
-                                else:
-                                    self.door_closed_trig = False
-
-                        door_closed_now = self.door_closed_fast_start
-                        if door_closed_now:
-                            self.door_closed_fast_start = False
-
-                        just_started = self.drive_just_enabled
-                        if just_started:
-                            self.drive_just_enabled = False
-
-                        if door_closed_now or just_started:
-                            with self.lock:
-                                for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
-                                    self.read_times.pop(k, None)
-
-                        spd_ok, spd, spd_changing, spd_moving_down, now_disp = self._read_speed(sct, now, frame=frame)
-
-                        zero_spd_now = bool(self.auto_drive and spd == 0)
-                        fast_accel_trigger = bool(door_closed_now or just_started or zero_spd_now)
-
-                        dep_raw = self._poll(
-                            "depart",
-                            now,
-                            lambda: grab_ocr(sct, regs["depart"], inv=inv_txt, frame=frame, **okw),
+                    def _read_depart():
+                        d_img = grab_rgb(sct, regs["depart"], frame=frame)
+                        return self._ocr_cache.get_or_compute(
+                            ("depart", inv_txt, okw["scale"], okw["border"], okw["median_filter"]),
+                            d_img,
+                            lambda im: ocr_img(im, inv=inv_txt, **okw),
+                            now=now,
                         )
-                        if dep_raw is not None:
-                            dep_low = dep_raw.lower()
-                            self._has_depart = "depart" in dep_low
-                            self._is_pass_station = bool(re.search(r"\bpass\b", dep_low))
-                        has_depart = self._has_depart
-                        is_pass_station = self._is_pass_station
 
-                        arr_ok, a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi = self._read_arrsta(
-                            sct, now, frame=frame, is_pass=is_pass_station
-                        )
-                        if arr_ok:
-                            last_arr_state = (a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi)
-                        arr_act, at_plat, nxt_disp, plat_cap, plat_tag, no_accel, arr_mi = last_arr_state
+                    dep_raw = self._poll("depart", now, _read_depart)
+                    if dep_raw is not None:
+                        dep_low = dep_raw.lower()
+                        self._has_depart = "depart" in dep_low
+                        self._is_pass_station = bool(re.search(r"\bpass\b", dep_low))
+                    has_depart = self._has_depart
+                    is_pass_station = self._is_pass_station
 
-                        def _read_signal_box():
-                            sig_img = grab_rgb(sct, regs["signal"], frame=frame)
-                            dots = count_dots(sig_img, min_area=rp.min_dot_area)
-                            return dots, has_stop_mark(sig_img, dots=dots), has_bright(sig_img, th=95, ratio=0.02)
+                    arr_ok, a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi = self._read_arrsta(
+                        sct, now, frame=frame, is_pass=is_pass_station
+                    )
+                    if arr_ok:
+                        last_arr_state = (a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi)
+                    arr_act, at_plat, nxt_disp, plat_cap, plat_tag, no_accel, arr_mi = last_arr_state
 
-                        sig_read = self._poll("signal", now, _read_signal_box)
-                        if sig_read is not None:
-                            last_dots, last_stop_mark, last_sig_ink = sig_read
-                        y_dots, r_dots, l_dots, g_dots = last_dots
-                        stop_mark = last_stop_mark
+                    def _read_signal_box():
+                        sig_img = grab_rgb(sct, regs["signal"], frame=frame)
+                        dots = count_dots(sig_img, min_area=rp.min_dot_area)
+                        return dots, has_stop_mark(sig_img, dots=dots), has_bright(sig_img, th=95, ratio=0.02)
 
-                        has_red_sig = bool(not stop_mark and r_dots >= 1)
-                        allow_plain_m = bool(arr_act or at_plat or stop_mark or has_red_sig or self._creep_active)
-                        dist_read = self._poll(
-                            "distance",
-                            now,
-                            lambda: grab_dist_ocr(
-                                sct,
-                                regs["distance"],
-                                frame=frame,
+                    sig_read = self._poll("signal", now, _read_signal_box)
+                    if sig_read is not None:
+                        last_dots, last_stop_mark, last_sig_ink = sig_read
+                    y_dots, r_dots, l_dots, g_dots = last_dots
+                    stop_mark = last_stop_mark
+
+                    has_red_sig = bool(not stop_mark and r_dots >= 1)
+                    allow_plain_m = bool(arr_act or at_plat or stop_mark or has_red_sig or self._creep_active)
+                    def _read_distance():
+                        dst_img = grab_rgb(sct, regs["distance"], frame=frame)
+                        return self._ocr_cache.get_or_compute(
+                            ("distance", allow_plain_m),
+                            dst_img,
+                            lambda im: ocr_dist_variants(
+                                im,
                                 validator=lambda t: parse_signal_distance(t, allow_plain_meters=allow_plain_m)[0] is not None,
                                 whitelist="0123456789.inmlesydftcCoOYDMILES",
                             ),
+                            now=now,
                         )
-                        if dist_read is not None:
-                            p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=allow_plain_m)
-                            if p_mi is None and (at_plat or stop_mark or has_red_sig or self._creep_active):
-                                self._dist_nonsense_streak += 1
-                                far_prev = (
-                                    not self._creep_active
-                                    and last_dist_mi is not None
-                                    and last_dist_mi > 0.03
-                                )
-                                if not far_prev or self._dist_nonsense_streak >= 2:
-                                    # Nonsense / unparseable distance OCR near stop mark, red signal, or while creeping -> 0 cm
-                                    last_dist_mi = 0.0
-                                    last_sig_disp = f"Signal: 0 cm [{dist_read[:14]}]" if dist_read else "Signal: 0 cm"
+
+                    dist_read = self._poll("distance", now, _read_distance)
+                    if dist_read is not None:
+                        p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=allow_plain_m)
+                        if p_mi is None and (at_plat or stop_mark or has_red_sig or self._creep_active):
+                            far_prev = (
+                                not self._creep_active
+                                and last_dist_mi is not None
+                                and last_dist_mi > 0.03
+                            )
+                            if not far_prev:
+                                # Nonsense / unparseable distance OCR when already close (<= 48m) or creeping -> 0 cm
+                                last_dist_mi = 0.0
+                                last_dist_t = now
+                                last_sig_disp = f"Signal: 0 cm [{dist_read[:14]}]" if dist_read else "Signal: 0 cm"
+                            # If last_dist_mi > 0.03 mi (> 48m), keep previous distance instead of
+                            # teleporting 100m+ to 0 cm on a transient OCR miss.
+                        elif p_mi is None:
+                            # Hold recent valid distance briefly (1.5s) across single-frame OCR slips
+                            # (e.g. 'ind.3lmi') so signal envelopes don't flap P5/5 <-> B6/6.
+                            if last_dist_mi is not None and (now - last_dist_t) <= 1.5:
+                                pass
                             else:
-                                self._dist_nonsense_streak = 0
+                                last_dist_mi = None
+                                dist_drop_cand_m = None
+                                dist_drop_streak = 0
+                                last_sig_disp = f"Signal: -- [{dist_read[:14]}]" if dist_read else "Signal: --"
+                        else:
+                            cur_m = p_mi * METERS_PER_MILE
+                            accept_dist = True
+                            # Reject impossible single-frame downward distance teleport (e.g. 114m -> 7m in 0.25s)
+                            # unless confirmed by 2 consecutive consistent readings.
+                            if last_dist_mi is not None and last_dist_t > 0.0:
+                                prev_m = last_dist_mi * METERS_PER_MILE
+                                dt_d = max(0.05, now - last_dist_t)
+                                spd_mps = (float(spd) if spd is not None else 60.0) * 0.44704
+                                max_drop_m = max(35.0, (spd_mps + 10.0) * dt_d + 25.0)
+                                if (prev_m - cur_m) > max_drop_m:
+                                    if dist_drop_cand_m is not None and abs(cur_m - dist_drop_cand_m) <= 15.0:
+                                        dist_drop_streak += 1
+                                    else:
+                                        dist_drop_cand_m = cur_m
+                                        dist_drop_streak = 1
+                                    if dist_drop_streak < 2:
+                                        accept_dist = False
+                                    else:
+                                        dist_drop_cand_m = None
+                                        dist_drop_streak = 0
+                                else:
+                                    dist_drop_cand_m = None
+                                    dist_drop_streak = 0
+                            if accept_dist:
                                 last_dist_mi = p_mi
+                                last_dist_t = now
                                 if p_unit == "m" and p_m is not None:
                                     last_sig_disp = f"Signal: {p_m:g} m"
                                 elif p_unit == "mi" and p_mi is not None:
                                     last_sig_disp = f"Signal: {p_mi:g} mi"
-                                elif dist_read:
-                                    last_sig_disp = f"Signal: -- [{dist_read[:14]}]"
-                                else:
-                                    last_sig_disp = "Signal: --"
-                        dist_mi = last_dist_mi
-                        sig_disp = last_sig_disp
+                    dist_mi = last_dist_mi
+                    sig_disp = last_sig_disp
 
-                        # Contextual fallback for unusual stop mark designs: when approaching/at a stopping
-                        # platform with no colour-light aspect (r/g/y == 0; white l_dots allowed), treat as stop mark.
-                        no_aspect_dots = (y_dots == 0 and r_dots == 0 and g_dots == 0)
-                        if (
-                            not stop_mark
-                            and not is_pass_station
-                            and no_aspect_dots
-                            and last_sig_ink
-                            and (
-                                (
-                                    (at_plat or (arr_act and arr_mi is not None and arr_mi <= 0.25))
-                                    and dist_mi is not None
-                                    and dist_mi <= 0.30
-                                )
-                                or (
-                                    at_plat
-                                    and self._last_stop_mark_m is not None
-                                    and (now - self._last_stop_mark_t) <= 6.0
-                                )
+                    # Contextual fallback for unusual stop mark designs: when approaching/at a stopping
+                    # platform with no colour-light aspect (r/g/y == 0; white l_dots allowed), treat as stop mark.
+                    no_aspect_dots = (y_dots == 0 and r_dots == 0 and g_dots == 0)
+                    if (
+                        not stop_mark
+                        and not is_pass_station
+                        and no_aspect_dots
+                        and last_sig_ink
+                        and (
+                            (
+                                (at_plat or (arr_act and arr_mi is not None and arr_mi <= 0.25))
+                                and dist_mi is not None
+                                and dist_mi <= 0.30
                             )
-                        ):
-                            stop_mark = True
+                            or (
+                                at_plat
+                                and self._last_stop_mark_m is not None
+                                and (now - self._last_stop_mark_t) <= 6.0
+                            )
+                        )
+                    ):
+                        stop_mark = True
 
-                        if stop_mark and dist_mi is not None:
-                            cand_m = dist_mi * METERS_PER_MILE
-                            # Reject impossible single-frame upward distance jump while already close to a stop mark
-                            if (
-                                self._last_stop_mark_m is not None
-                                and self._last_stop_mark_m <= 60.0
-                                and (now - self._last_stop_mark_t) <= 2.5
-                                and cand_m > self._last_stop_mark_m + 40.0
-                            ):
-                                dist_mi = None
-                                if self._stop_mark_nodist_since == 0.0:
-                                    self._stop_mark_nodist_since = now
-                            else:
-                                self._last_stop_mark_m = cand_m
-                                self._last_stop_mark_t = now
-                                self._stop_mark_nodist_since = 0.0
-                        elif stop_mark and dist_mi is None:
+                    if stop_mark and dist_mi is not None:
+                        cand_m = dist_mi * METERS_PER_MILE
+                        # Reject impossible single-frame upward distance jump while already close to a stop mark
+                        if (
+                            self._last_stop_mark_m is not None
+                            and self._last_stop_mark_m <= 60.0
+                            and (now - self._last_stop_mark_t) <= 2.5
+                            and cand_m > self._last_stop_mark_m + 40.0
+                        ):
+                            dist_mi = None
                             if self._stop_mark_nodist_since == 0.0:
                                 self._stop_mark_nodist_since = now
                         else:
+                            self._last_stop_mark_m = cand_m
+                            self._last_stop_mark_t = now
                             self._stop_mark_nodist_since = 0.0
-                            if spd is not None and spd > 6 and not arr_act and not at_plat:
-                                self._last_stop_mark_m = None
+                    elif stop_mark and dist_mi is None:
+                        if self._stop_mark_nodist_since == 0.0:
+                            self._stop_mark_nodist_since = now
+                    else:
+                        self._stop_mark_nodist_since = 0.0
+                        if spd is not None and spd > 6 and not arr_act and not at_plat:
+                            self._last_stop_mark_m = None
 
-                        lim = self._resolve_limit(
-                            sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots,
-                            plat_cap, plat_tag, frame=frame, stop_mark=stop_mark,
-                        )
-                        self._live_flags = {
-                            "has_red": bool(lim["has_red"]),
-                            "red_hold": bool(lim["red_hold"]),
-                            "stop_mark": bool(stop_mark),
-                            "at_plat": bool(at_plat),
-                            "arr_act": bool(arr_act),
-                            "arr_mi": arr_mi,
-                            "sig_cap": lim["sig_cap"],
-                        }
-                        self._ui(
-                            now=now_disp if spd_ok else None,
-                            spd=lim["disp"],
-                            nxt=nxt_disp if arr_ok else None,
-                            sig=sig_disp if dist_read is not None else None,
-                            badges=compute_status_badges(self._build_status_snapshot()),
-                        )
+                    lim = self._resolve_limit(
+                        sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots,
+                        plat_cap, plat_tag, frame=frame, stop_mark=stop_mark,
+                    )
+                    self._live_flags = {
+                        "has_red": bool(lim["has_red"]),
+                        "red_hold": bool(lim["red_hold"]),
+                        "stop_mark": bool(stop_mark),
+                        "at_plat": bool(at_plat),
+                        "arr_act": bool(arr_act),
+                        "arr_mi": arr_mi,
+                        "sig_cap": lim["sig_cap"],
+                    }
+                    self._ui(
+                        now=now_disp if spd_ok else None,
+                        spd=lim["disp"],
+                        nxt=nxt_disp if arr_ok else None,
+                        sig=sig_disp if dist_read is not None else None,
+                        badges=compute_status_badges(self._build_status_snapshot()),
+                    )
 
-                        red_started = arr_started = plat_started = False
-                        if zero_spd_now and lim["has_red"]:
-                            self._ui(alt="現時速度為 0 且偵測到紅燈訊號，暫停起步")
-                        elif zero_spd_now and lim["target"] is None:
-                            self._ui(alt="現時速度為 0，正在辨識目標限速中...")
-                        elif lim["red_hold"] and spd == 0 and not self.auto_drive:
-                            self._ui(alt="紅燈停定狀態（比照停站機制），等待訊號轉為黃色、白色或綠色...")
+                    arr_started = plat_started = False
+                    idle_key = None
+                    idle_msg = None
+                    if zero_spd_now and lim["has_red"]:
+                        idle_key = "zero_red"
+                        idle_msg = "現時速度為 0 且偵測到紅燈訊號，暫停起步"
+                    elif zero_spd_now and lim["target"] is None:
+                        idle_key = "zero_nolim"
+                        idle_msg = "現時速度為 0，正在辨識目標限速中..."
+                    elif lim["red_hold"] and spd == 0 and not self.auto_drive:
+                        idle_key = "red_hold"
+                        idle_msg = "紅燈停定狀態（比照停站機制），等待訊號轉為黃色、白色或綠色..."
+                    if idle_key != self._last_idle_alert_key:
+                        self._last_idle_alert_key = idle_key
+                        if idle_msg is not None:
+                            self._ui(alt=idle_msg)
 
-                        stop_zone_active = (not fast_accel_trigger and arr_act) or (self.auto_limit and lim["has_red"] and not fast_accel_trigger)
-                        is_stopped = (spd == 0) and (self.zero_streak >= STOP_CONFIRM_READS) and (self.spd_change_dir == 0)
+                    stop_zone_active = (not fast_accel_trigger and arr_act) or (self.auto_limit and lim["has_red"] and not fast_accel_trigger)
+                    is_stopped = (spd == 0) and (self.zero_streak >= STOP_CONFIRM_READS) and (self.spd_change_dir == 0)
 
-                        if self.auto_limit and not lim["red_hold"] and stop_zone_active and spd is not None:
-                            if is_stopped:
-                                self.plat_braked = False
-                                self.red_braked = False
-                                if at_plat and not self.plat_t_done:
-                                    self.plat_t_done = True
-                                    threading.Thread(target=press_key, args=("t", 0.04), daemon=True).start()
-                                    self._ui(alt="At platform 且確認車輛已停定，已立即按 T 鍵開門")
-                            elif spd > 0 and self.throttle_mode == "arcade":
-                                # Arcade mode heuristic braking: only brake for station when stop mark / platform is close
-                                near_station_brake = stop_mark or at_plat or (arr_mi is not None and arr_mi <= 0.12)
-                                if arr_act and not near_station_brake and not lim["has_red"]:
-                                    continue_arcade_stop = False
-                                else:
-                                    continue_arcade_stop = True
-                                if continue_arcade_stop:
-                                    ratio = dist_mi / spd if (dist_mi is not None and spd > 0) else None
-                                    r_hit = in_plat_zone(ratio)
-                                    c_hit = (
-                                        (dist_mi is not None and dist_mi < PLAT_CLOSE_MI and (stop_mark or lim["has_red"] or at_plat))
-                                        or (stop_mark and dist_mi is None and self._stop_mark_nodist_since > 0.0 and (now - self._stop_mark_nodist_since) >= 0.5)
-                                    )
-                                    o_hit = (spd > PLAT_BRAKE_SPD) and (stop_mark or at_plat or lim["has_red"])
-                                    braked_flag = self.plat_braked if arr_act else self.red_braked
-                                    src_lbl = "ArrSta" if arr_act else "紅燈訊號"
-                                    if (r_hit or c_hit or o_hit) and not braked_flag:
-                                        if c_hit:
-                                            if dist_mi is not None:
-                                                dm = dist_mi * METERS_PER_MILE
-                                                rsn, tag = f"{src_lbl} 生效且距離 {dm:.0f}m < {PLAT_CLOSE_METERS:.0f}m（現速 {spd}）", f"stop_close_m:{spd}:{dm:.0f}"
-                                            else:
-                                                rsn, tag = f"停車標距離消失（已接近停車點，現速 {spd}）", f"stop_mark_nodist:{spd}"
-                                        elif r_hit:
-                                            rsn, tag = f"{src_lbl} 生效且距離/現速={ratio:.4f}（3~3.5 或 0.003~0.0035）", f"stop_ratio_0:{spd}:{ratio:.4f}"
-                                        else:
-                                            rsn, tag = f"{src_lbl} 生效且現速 {spd} > {PLAT_BRAKE_SPD}", f"stop_over45_0:{spd}"
-                                        if arr_act:
-                                            self.plat_braked = self.plat_decel = True
-                                        if lim["has_red"]:
-                                            self.red_braked = True
-                                        with self.lock:
-                                            self.last_sig_key = tag
-                                        rk, cnt = self._start_keys(BRAKE_KEY, 0, spd)
-                                        self._ui(spd="0", alt=f"{rsn}，開始按 {BRAKE_KEY.upper()} 鍵 {cnt} 次將速度減至 0（約 {rk}mph）")
-                                        plat_started = True
-
-                        # Reset door/creep state once train is clearly moving away from a station
-                        if spd is not None and spd > 6:
-                            self.door_prompt_seen = False
-                            self.open_doors_ready = False
-                            self.open_doors_trig = False
-                            self.doors_open = False
-                            self.close_doors_ready = False
-                            self.close_doors_trig = False
-                            self._stop_wait_since = 0.0
-                            self._creep_active = False
-                            self._creep_pulses = 0
-
-                        # Self-correction creep targeting OCR stop mark / signal position
-                        near_stop = at_plat or stop_mark or (arr_act and arr_mi is not None and arr_mi <= 0.06)
-                        at_zero_dist = dist_mi is not None and dist_mi <= 0.0
-                        if self.auto_drive and not lim["has_red"]:
-                            if self._creep_active:
-                                if self.door_prompt_seen or at_zero_dist or (now - self._creep_pulse_start) >= 2.0 or (spd is not None and spd >= 6):
-                                    self._creep_active = False
-                                    self._creep_cooldown_until = now + 1.8
-                                    self._stop_wait_since = 0.0
-                                    if self.throttle_mode == "arcade" and not self.key_busy and spd is not None and spd > 0:
-                                        self._start_keys(BRAKE_KEY, 0, spd)
-                            elif is_stopped and near_stop and (dist_mi is not None and dist_mi > 0.0) and not self.door_prompt_seen and self._creep_pulses < 3 and now >= self._creep_cooldown_until:
-                                if self._stop_wait_since == 0.0:
-                                    self._stop_wait_since = now
-                                elif (now - self._stop_wait_since) >= 1.5:
-                                    self._creep_active = True
-                                    self._creep_pulse_start = now
-                                    self._creep_pulses += 1
-                                    self._stop_wait_since = 0.0
-                                    self._ui(alt=f"未偵測到車門提示，緩慢微調前進對齊停車標（第 {self._creep_pulses}/3 次）...")
-                                    if self.throttle_mode == "arcade" and not self.key_busy:
-                                        self._start_keys(ACCEL_KEY, 5, 0)
-                            elif not is_stopped:
-                                self._stop_wait_since = 0.0
-                        else:
-                            self._creep_active = False
-                            self._stop_wait_since = 0.0
-
-                        if self.throttle_mode == "advanced":
-                            allow_drv = self.auto_drive and (self.auto_limit or self.view_mode != "current")
-                            if allow_drv:
-                                self._run_advanced_step(
-                                    now,
-                                    spd,
-                                    lim,
-                                    arr_act,
-                                    at_plat,
-                                    no_accel,
-                                    stop_zone_active,
-                                    is_stopped,
-                                    arr_mi=arr_mi,
-                                    dist_mi=dist_mi,
-                                    stop_mark=stop_mark,
-                                    creep_forward=self._creep_active,
+                    if self.auto_limit and not lim["red_hold"] and stop_zone_active and spd is not None:
+                        if is_stopped:
+                            self.plat_braked = False
+                            self.red_braked = False
+                            if at_plat and not self.plat_t_done:
+                                self.plat_t_done = True
+                                threading.Thread(target=press_key, args=("t", 0.04), daemon=True).start()
+                                self._ui(alt="At platform 且確認車輛已停定，已立即按 T 鍵開門")
+                        elif spd > 0 and self.throttle_mode == "arcade":
+                            # Arcade mode heuristic braking: only brake for station when stop mark / platform is close
+                            near_station_brake = stop_mark or at_plat or (arr_mi is not None and arr_mi <= 0.12)
+                            if arr_act and not near_station_brake and not lim["has_red"]:
+                                continue_arcade_stop = False
+                            else:
+                                continue_arcade_stop = True
+                            if continue_arcade_stop:
+                                ratio = dist_mi / spd if (dist_mi is not None and spd > 0) else None
+                                r_hit = in_plat_zone(ratio)
+                                c_hit = (
+                                    (dist_mi is not None and dist_mi < PLAT_CLOSE_MI and (stop_mark or lim["has_red"] or at_plat))
+                                    or (stop_mark and dist_mi is None and self._stop_mark_nodist_since > 0.0 and (now - self._stop_mark_nodist_since) >= 0.5)
                                 )
-                        else:
-                            if not red_started and not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > (lim["target"] + self.app_settings.overspeed_brake_margin_mph):
-                                fkey = f"{lim['low_tag']}:{lim['target']}"
-                                with self.lock:
-                                    can_run = not self.key_busy and (fkey != self.last_arr_key or (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN * 1.5) and (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN
-                                    if can_run:
-                                        self.last_arr_key = fkey
-                                if can_run:
-                                    rk, cnt = self._start_keys(BRAKE_KEY, lim["target"], spd)
-                                    self._ui(spd=f"{lim['target']}", alt=f"進站新限速（{lim['low_tag']}）生效，現速 {spd} > {lim['target']}，按 {BRAKE_KEY.upper()} 鍵 {cnt} 次降至 {lim['target']}（約 {rk}mph）")
-                                    arr_started = True
-                            elif not lim["red_zero"] and (plat_cap is None or lim["target"] is None or (spd is not None and spd <= lim["target"])):
-                                self.last_arr_key = None
-
-                            tgt, src = lim["target"], lim["src"]
-                            allow_drv = self.auto_drive and (self.auto_limit or self.view_mode != "current")
-                            blocking_stop = (lim["red_hold"] and not fast_accel_trigger) or (at_plat and self.plat_braked and not fast_accel_trigger)
-                            allow_spd_adj = not (red_started or arr_started or plat_started or blocking_stop or spd_moving_down)
-                            if allow_spd_adj and allow_drv and tgt is not None and spd is not None:
-                                has_low = src == "lower"
-                                has_sig = lim["sig_cap"] is not None or src == "signal"
-                                valid = (MIN_LIMIT <= tgt <= MAX_LIMIT) or (tgt == 0 and (has_sig or lim["red_zero"]))
-                                if valid and spd != tgt and not (spd < tgt and lim["red_zero"]):
-                                    min_r = 1 if (fast_accel_trigger or has_low or lim["force_45"]) else STABLE_READS
-                                    act_k = act_lbl = None
-                                    with self.lock:
-                                        if zero_spd_now or (self.cfg_target is not None and self.cfg_target != tgt):
-                                            self.cfg_target = None
-                                            self.limit_init_adj = False
-                                        if tgt == self.cand_lim:
-                                            self.cand_cnt += 1
+                                o_hit = (spd > PLAT_BRAKE_SPD) and (stop_mark or at_plat or lim["has_red"])
+                                braked_flag = self.plat_braked if arr_act else self.red_braked
+                                src_lbl = "ArrSta" if arr_act else "紅燈訊號"
+                                if (r_hit or c_hit or o_hit) and not braked_flag:
+                                    if c_hit:
+                                        if dist_mi is not None:
+                                            dm = dist_mi * METERS_PER_MILE
+                                            rsn, tag = f"{src_lbl} 生效且距離 {dm:.0f}m < {PLAT_CLOSE_METERS:.0f}m（現速 {spd}）", f"stop_close_m:{spd}:{dm:.0f}"
                                         else:
-                                            self.cand_lim, self.cand_cnt, self.cfg_target, self.limit_init_adj = tgt, 1, None, False
-                                        stalled_under = (not spd_changing) and (spd < tgt) and (self.same_spd_cnt >= STALL_READS)
-                                        if stalled_under:
-                                            self.cfg_target = None
-                                            self.limit_init_adj = False
-                                        ramping_under = spd_changing and spd <= tgt
-                                        if ramping_under:
-                                            self.cfg_target = tgt
-                                        handled = (not zero_spd_now) and self.cfg_target == tgt and spd <= tgt
-                                        rk, pc = round_step(tgt - spd)
-                                        near_tgt_skip = (not zero_spd_now) and abs(rk - tgt) <= 1
-                                        cooldown_ok = fast_accel_trigger or ((now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN)
-                                        if not near_tgt_skip and not ((not zero_spd_now and self.key_busy) or ramping_under or handled) and self.cand_cnt >= min_r and cooldown_ok:
-                                            close_stop_mark = stop_mark and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 45.0)
-                                            if (tgt == 0 and spd > 0) or (tgt > 0 and spd > tgt + self.app_settings.overspeed_brake_margin_mph):
-                                                act_k = BRAKE_KEY
-                                            elif spd < tgt and not self.limit_init_adj and (door_closed_now or (not close_stop_mark and (fast_accel_trigger or (not arr_act and not no_accel)))) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
-                                                act_k = ACCEL_KEY
-                                            if act_k:
-                                                self.last_sig_key = f"{src}:{tgt}->{spd}"
-                                                stall_tag = "現速維持不動且低於限速，" if (act_k == ACCEL_KEY and stalled_under) else ""
-                                                note = (
-                                                    f"{lim['sig_tag']}，" if lim["force_45"]
-                                                    else f"進站限速（{lim['low_tag']}）生效，" if has_low
-                                                    else f"{lim['sig_tag'] or '訊號限速生效'}，" if src == "signal"
-                                                    else "黃色限速生效，" if src == "yellow" else stall_tag
-                                                )
-                                                diff = tgt - spd
-                                                act_lbl = f"{note}現速 {spd} -> 限速 {tgt}（差值 {diff:+d}，計算值 {rk}mph），按 {'S 鍵減回' if act_k == BRAKE_KEY else 'W 鍵加回'} {pc} 次"
-                                    if act_k:
-                                        self._start_keys(act_k, tgt, spd, SPEED_STEP_INTERVAL)
-                                        self._ui(alt=f"自動駕駛：{act_lbl}")
+                                            rsn, tag = f"停車標距離消失（已接近停車點，現速 {spd}）", f"stop_mark_nodist:{spd}"
+                                    elif r_hit:
+                                        rsn, tag = f"{src_lbl} 生效且距離/現速={ratio:.4f}（3~3.5 或 0.003~0.0035）", f"stop_ratio_0:{spd}:{ratio:.4f}"
+                                    else:
+                                        rsn, tag = f"{src_lbl} 生效且現速 {spd} > {PLAT_BRAKE_SPD}", f"stop_over45_0:{spd}"
+                                    if arr_act:
+                                        self.plat_braked = self.plat_decel = True
+                                    if lim["has_red"]:
+                                        self.red_braked = True
+                                    with self.lock:
+                                        self.last_sig_key = tag
+                                    rk, cnt = self._start_keys(BRAKE_KEY, 0, spd)
+                                    self._ui(spd="0", alt=f"{rsn}，開始按 {BRAKE_KEY.upper()} 鍵 {cnt} 次將速度減至 0（約 {rk}mph）")
+                                    plat_started = True
 
-                        # British Railway in-game clock is real-world UK time (Europe/London, GMT/BST).
-                        # Use system UK time directly; fall back to OCR only if tzdata is unavailable.
-                        uk_hms = get_uk_time_hms()
-                        if uk_hms is not None:
-                            c_hms = last_c_hms = uk_hms
-                        else:
-                            def _read_current_hms():
-                                c_img = grab_rgb(sct, regs["current_hms"], frame=frame)
+                    # Reset door/creep state once train is clearly moving away from a station
+                    if spd is not None and spd > 6:
+                        self.door_prompt_seen = False
+                        self.open_doors_ready = False
+                        self.open_doors_trig = False
+                        self.doors_open = False
+                        self.close_doors_ready = False
+                        self.close_doors_trig = False
+                        self.signal_bell_ready = False
+                        self.signal_bell_trig = False
+                        self._stop_wait_since = 0.0
+                        self._creep_active = False
+                        self._creep_pulses = 0
+
+                    # Self-correction creep targeting OCR stop mark / signal position
+                    near_stop = at_plat or stop_mark or (arr_act and arr_mi is not None and arr_mi <= 0.06)
+                    at_zero_dist = dist_mi is not None and dist_mi <= 0.0
+                    if self.auto_drive and not lim["has_red"]:
+                        if self._creep_active:
+                            if self.door_prompt_seen or at_zero_dist or (now - self._creep_pulse_start) >= 2.0 or (spd is not None and spd >= 6):
+                                self._creep_active = False
+                                self._creep_cooldown_until = now + 1.8
+                                self._stop_wait_since = 0.0
+                                if self.throttle_mode == "arcade" and not self.key_busy and spd is not None and spd > 0:
+                                    self._start_keys(BRAKE_KEY, 0, spd)
+                        elif is_stopped and near_stop and (dist_mi is not None and dist_mi > 0.0) and not self.door_prompt_seen and self._creep_pulses < 3 and now >= self._creep_cooldown_until:
+                            if self._stop_wait_since == 0.0:
+                                self._stop_wait_since = now
+                            elif (now - self._stop_wait_since) >= 1.5:
+                                self._creep_active = True
+                                self._creep_pulse_start = now
+                                self._creep_pulses += 1
+                                self._stop_wait_since = 0.0
+                                self._ui(alt=f"未偵測到車門提示，緩慢微調前進對齊停車標（第 {self._creep_pulses}/3 次）...")
+                                if self.throttle_mode == "arcade" and not self.key_busy:
+                                    self._start_keys(ACCEL_KEY, 5, 0)
+                        elif not is_stopped:
+                            self._stop_wait_since = 0.0
+                    else:
+                        self._creep_active = False
+                        self._stop_wait_since = 0.0
+
+                    if self.throttle_mode == "advanced":
+                        allow_drv = self.auto_drive and self.auto_limit
+                        if allow_drv:
+                            self._run_advanced_step(
+                                now,
+                                spd,
+                                lim,
+                                arr_act,
+                                at_plat,
+                                no_accel,
+                                is_stopped,
+                                arr_mi=arr_mi,
+                                dist_mi=dist_mi,
+                                stop_mark=stop_mark,
+                                creep_forward=self._creep_active,
+                            )
+                    else:
+                        if not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > (lim["target"] + self.app_settings.overspeed_brake_margin_mph):
+                            fkey = f"{lim['low_tag']}:{lim['target']}"
+                            with self.lock:
+                                can_run = not self.key_busy and (fkey != self.last_arr_key or (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN * 1.5) and (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN
+                                if can_run:
+                                    self.last_arr_key = fkey
+                            if can_run:
+                                rk, cnt = self._start_keys(BRAKE_KEY, lim["target"], spd)
+                                self._ui(spd=f"{lim['target']}", alt=f"進站新限速（{lim['low_tag']}）生效，現速 {spd} > {lim['target']}，按 {BRAKE_KEY.upper()} 鍵 {cnt} 次降至 {lim['target']}（約 {rk}mph）")
+                                arr_started = True
+                        elif plat_cap is None or lim["target"] is None or (spd is not None and spd <= lim["target"]):
+                            self.last_arr_key = None
+
+                        tgt, src = lim["target"], lim["src"]
+                        allow_drv = self.auto_drive and self.auto_limit
+                        blocking_stop = (lim["red_hold"] and not fast_accel_trigger) or (at_plat and self.plat_braked and not fast_accel_trigger)
+                        allow_spd_adj = not (arr_started or plat_started or blocking_stop or spd_moving_down)
+                        if allow_spd_adj and allow_drv and tgt is not None and spd is not None:
+                            has_low = src == "lower"
+                            has_sig = lim["sig_cap"] is not None or src == "signal"
+                            valid = (MIN_LIMIT <= tgt <= MAX_LIMIT) or (tgt == 0 and has_sig)
+                            if valid and spd != tgt:
+                                min_r = 1 if (fast_accel_trigger or has_low or lim["force_45"]) else STABLE_READS
+                                act_k = act_lbl = None
+                                with self.lock:
+                                    if zero_spd_now or (self.cfg_target is not None and self.cfg_target != tgt):
+                                        self.cfg_target = None
+                                        self.limit_init_adj = False
+                                    if tgt == self.cand_lim:
+                                        self.cand_cnt += 1
+                                    else:
+                                        self.cand_lim, self.cand_cnt, self.cfg_target, self.limit_init_adj = tgt, 1, None, False
+                                    stalled_under = (not spd_changing) and (spd < tgt) and (self.same_spd_cnt >= STALL_READS)
+                                    if stalled_under:
+                                        self.cfg_target = None
+                                        self.limit_init_adj = False
+                                    ramping_under = spd_changing and spd <= tgt
+                                    if ramping_under:
+                                        self.cfg_target = tgt
+                                    handled = (not zero_spd_now) and self.cfg_target == tgt and spd <= tgt
+                                    rk, pc = round_step(tgt - spd)
+                                    near_tgt_skip = (not zero_spd_now) and abs(tgt - spd) <= 1
+                                    cooldown_ok = fast_accel_trigger or ((now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN)
+                                    if not near_tgt_skip and not ((not zero_spd_now and self.key_busy) or ramping_under or handled) and self.cand_cnt >= min_r and cooldown_ok:
+                                        close_stop_mark = stop_mark and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 45.0)
+                                        if (tgt == 0 and spd > 0) or (tgt > 0 and spd > tgt + self.app_settings.overspeed_brake_margin_mph):
+                                            act_k = BRAKE_KEY
+                                        elif spd < tgt and not self.limit_init_adj and (door_closed_now or (not close_stop_mark and (fast_accel_trigger or (not arr_act and not no_accel)))) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
+                                            act_k = ACCEL_KEY
+                                        if act_k:
+                                            self.last_sig_key = f"{src}:{tgt}->{spd}"
+                                            stall_tag = "現速維持不動且低於限速，" if (act_k == ACCEL_KEY and stalled_under) else ""
+                                            note = (
+                                                f"{lim['sig_tag']}，" if lim["force_45"]
+                                                else f"進站限速（{lim['low_tag']}）生效，" if has_low
+                                                else f"{lim['sig_tag'] or '訊號限速生效'}，" if src == "signal"
+                                                else "黃色限速生效，" if src == "yellow" else stall_tag
+                                            )
+                                            diff = tgt - spd
+                                            act_lbl = f"{note}現速 {spd} -> 限速 {tgt}（差值 {diff:+d}，計算值 {rk}mph），按 {'S 鍵減回' if act_k == BRAKE_KEY else 'W 鍵加回'} {pc} 次"
+                                if act_k:
+                                    self._start_keys(act_k, tgt, spd, SPEED_STEP_INTERVAL)
+                                    self._ui(alt=f"自動駕駛：{act_lbl}")
+
+                    # British Railway in-game clock is real-world UK time (Europe/London, GMT/BST).
+                    # Use system UK time directly; fall back to OCR only if tzdata is unavailable.
+                    uk_hms = get_uk_time_hms()
+                    if uk_hms is not None:
+                        c_hms = last_c_hms = uk_hms
+                    else:
+                        def _read_current_hms():
+                            c_img = grab_rgb(sct, regs["current_hms"], frame=frame)
+                            for sc in (2, 3):
+                                raw_c = ocr_img(c_img, "0123456789:", inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
+                                m_cur = re.search(r"(?<!\d)(\d{2}:\d{2}:\d{2})(?!\d)", raw_c)
+                                if m_cur and parse_sec(m_cur.group(1), True) is not None:
+                                    return m_cur.group(1)
+                            return None
+
+                        cur_hms = self._poll("current_hms", now, _read_current_hms)
+                        if cur_hms is not None:
+                            last_c_hms = cur_hms
+                        c_hms = last_c_hms
+
+                    if has_depart:
+                        def _read_target():
+                            ex_img = grab_rgb(sct, regs["expt_depart"], frame=frame)
+                            tgt_img = grab_rgb(sct, regs["target_hm"], frame=frame)
+                            for sc in (3, 4):
+                                ex_txt = ocr_img(ex_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
+                                ex_sec = extract_expt_time(ex_txt)
+                                if ex_sec is not None:
+                                    return ex_sec, True
+                            for th in (125, 150):
                                 for sc in (2, 3):
-                                    raw_c = ocr_img(c_img, "0123456789:", inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
-                                    m_cur = re.search(r"(?<!\d)(\d{2}:\d{2}:\d{2})(?!\d)", raw_c)
-                                    if m_cur and parse_sec(m_cur.group(1), True) is not None:
-                                        return m_cur.group(1)
-                                return None
-
-                            cur_hms = self._poll("current_hms", now, _read_current_hms)
-                            if cur_hms is not None:
-                                last_c_hms = cur_hms
-                            c_hms = last_c_hms
-
-                        if has_depart:
-                            def _read_target():
-                                ex_img = grab_rgb(sct, regs["expt_depart"], frame=frame)
-                                tgt_img = grab_rgb(sct, regs["target_hm"], frame=frame)
-                                for sc in (3, 4):
-                                    ex_txt = ocr_img(ex_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
-                                    ex_sec = extract_expt_time(ex_txt)
+                                    tgt_txt = ocr_img(tgt_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
+                                    ex_sec = extract_expt_time(tgt_txt)
                                     if ex_sec is not None:
                                         return ex_sec, True
-                                for th in (125, 150):
-                                    for sc in (2, 3):
-                                        tgt_txt = ocr_img(tgt_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
-                                        ex_sec = extract_expt_time(tgt_txt)
-                                        if ex_sec is not None:
-                                            return ex_sec, True
-                                        t_s = parse_hm_with_half(tgt_txt)
-                                        if t_s is not None:
-                                            return t_s, False
-                                # Whitelist fallback for tricky digits like "11:11" or "11:58"
-                                for th in (145, 125):
-                                    tgt_wl = ocr_img(tgt_img, "0123456789:", inv=inv_txt, scale=3, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
-                                    t_s = parse_hm_with_half(tgt_wl)
+                                    t_s = parse_hm_with_half(tgt_txt)
                                     if t_s is not None:
                                         return t_s, False
-                                return None, False
+                            # Whitelist fallback for tricky digits like "11:11" or "11:58"
+                            for th in (145, 125):
+                                tgt_wl = ocr_img(tgt_img, "0123456789:", inv=inv_txt, scale=3, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
+                                t_s = parse_hm_with_half(tgt_wl)
+                                if t_s is not None:
+                                    return t_s, False
+                            return None, False
 
-                            tgt_read = self._poll("target_hm", now, _read_target)
-                            if tgt_read is not None:
-                                self._last_tgt_read = tgt_read
-                            t_sec, use_ex = getattr(self, "_last_tgt_read", (None, False))
-                            c_sec = parse_sec(c_hms, True) if c_hms else None
+                        tgt_read = self._poll("target_hm", now, _read_target)
+                        if tgt_read is not None:
+                            self._last_tgt_read = tgt_read
+                        t_sec, use_ex = getattr(self, "_last_tgt_read", (None, False))
+                        c_sec = parse_sec(c_hms, True) if c_hms else None
 
-                            if t_sec is not None and c_sec is not None:
-                                hh, mm, ss = t_sec // 3600, (t_sec % 3600) // 60, t_sec % 60
-                                n_tgt = f"{hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{hh:02d}:{mm:02d}"
-                                diff_s = c_sec - t_sec + (86400 if c_sec - t_sec < -43200 else 0)
-                                closed = self.notified_hm == n_tgt
-                                if self.door_on and diff_s >= 1 and not closed and not self.doors_open:
-                                    self.notified_hm = n_tgt
-                                    self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                    self.close_doors_ready = False
-                                    threading.Thread(target=press_t3, daemon=True).start()
-                                    self._ui(target=n_tgt, curr=c_hms, det=f"時間已同步，延遲 0.5 秒後按 T 鍵 3 次（目標 {n_tgt}，來源 {'Expt.' if use_ex else 'target_hm'}），持續偵測 Current 時間", alt=f"上次按 T：{n_tgt}（於 {c_hms}，延遲 0.5 秒）")
-                                else:
-                                    det = f"已完成關門（目標 {n_tgt}），持續偵測 Current 時間（{c_hms}）" if closed else (f"已偵測到 Expt.，出發時間已替換為 {n_tgt}" if use_ex else f"已偵測到 Depart，目標 {n_tgt}，持續偵測 Current 時間")
-                                    self._ui(target=n_tgt, curr=c_hms, det=det)
+                        if t_sec is not None and c_sec is not None:
+                            hh, mm, ss = t_sec // 3600, (t_sec % 3600) // 60, t_sec % 60
+                            n_tgt = f"{hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{hh:02d}:{mm:02d}"
+                            raw_diff = c_sec - t_sec
+                            if raw_diff < -43200:
+                                diff_s = raw_diff + 86400
+                            elif raw_diff > 43200:
+                                diff_s = raw_diff - 86400
                             else:
-                                self._ui(curr=c_hms, det="已偵測到 Depart，持續偵測 Current 時間與等待清晰目標時間...")
+                                diff_s = raw_diff
+                            closed = self.notified_hm == n_tgt
+                            if self.door_on and diff_s >= 1 and not closed and not self.doors_open:
+                                self.notified_hm = n_tgt
+                                self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                self.close_doors_ready = False
+                                threading.Thread(target=press_t3, daemon=True).start()
+                                self._ui(target=n_tgt, curr=c_hms, det=f"時間已同步，延遲 0.5 秒後按 T 鍵 3 次（目標 {n_tgt}，來源 {'Expt.' if use_ex else 'target_hm'}），持續偵測 Current 時間", alt=f"上次按 T：{n_tgt}（於 {c_hms}，延遲 0.5 秒）")
+                            else:
+                                det = f"已完成關門（目標 {n_tgt}），持續偵測 Current 時間（{c_hms}）" if closed else (f"已偵測到 Expt.，出發時間已替換為 {n_tgt}" if use_ex else f"已偵測到 Depart，目標 {n_tgt}，持續偵測 Current 時間")
+                                self._ui(target=n_tgt, curr=c_hms, det=det)
                         else:
-                            self.notified_hm = None
-                            self._ui(
-                                target="--:--",
-                                curr=c_hms,
-                                det=f"等待畫面出現 Depart...（持續偵測 Current 時間：{c_hms}）" if c_hms else "等待畫面出現 Depart...",
-                            )
-                    except Exception as e:
-                        self._ui(det=f"讀取錯誤：{e}", alt=f"讀取錯誤：{e}", alt_level="error")
-                    time.sleep(LOOP_SLEEP)
+                            self._ui(curr=c_hms, det="已偵測到 Depart，持續偵測 Current 時間與等待清晰目標時間...")
+                    else:
+                        self.notified_hm = None
+                        self._ui(
+                            target="--:--",
+                            curr=c_hms,
+                            det=f"等待畫面出現 Depart...（持續偵測 Current 時間：{c_hms}）" if c_hms else "等待畫面出現 Depart...",
+                        )
+                except Exception as e:
+                    self._ui(det=f"讀取錯誤：{e}", alt=f"讀取錯誤：{e}", alt_level="error")
+                time.sleep(LOOP_SLEEP)
         finally:
             capturer.close()
 

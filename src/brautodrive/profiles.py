@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 import re
+import shutil
 import sys
 from typing import Optional
 
@@ -146,6 +147,17 @@ def _profiles_dir() -> str:
         return cwd_candidate
     user_dir = os.path.expanduser("~/.config/brautodrive/profiles")
     os.makedirs(user_dir, exist_ok=True)
+    if hasattr(sys, "_MEIPASS"):
+        bundled = os.path.join(sys._MEIPASS, "profiles")
+        if os.path.isdir(bundled):
+            for fname in os.listdir(bundled):
+                src = os.path.join(bundled, fname)
+                dst = os.path.join(user_dir, fname)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    try:
+                        shutil.copy2(src, dst)
+                    except OSError:
+                        pass
     return user_dir
 
 
@@ -190,7 +202,9 @@ def save_train_profiles(
 ) -> str:
     """Persist train profiles back to `profiles/trains.json`."""
     p = path or trains_json_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    parent = os.path.dirname(p)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     payload = {
         "default_train": default_train or (trains[0].id if trains else "class_800"),
         "trains": [t.to_dict() for t in trains],
@@ -291,7 +305,9 @@ def save_region_profiles(
 ) -> str:
     """Persist region profiles back to `profiles/regions.json`."""
     p = path or regions_json_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    parent = os.path.dirname(p)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     prev_linux, prev_win32 = _read_region_defaults(p)
     fallback = next(iter(profiles)) if profiles else "sober_1080p_windowed"
 

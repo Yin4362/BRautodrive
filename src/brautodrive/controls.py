@@ -8,11 +8,10 @@ from .input_backend import get_key_sender
 
 def round_step(delta):
     diff = abs(delta)
-    if diff > 1 or diff < 1:
-        rk = max(1, int(diff // STEP_MPH) * STEP_MPH)
-        return rk, max(1, int(diff // STEP_MPH))
-    rk = max(STEP_MPH, int(round(diff / STEP_MPH) * STEP_MPH))
-    return rk, max(1, rk // STEP_MPH)
+    if diff <= 0:
+        return 0, 0
+    steps = max(1, int(round(diff / STEP_MPH)))
+    return steps * STEP_MPH, steps
 
 
 def in_plat_zone(ratio):

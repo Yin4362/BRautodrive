@@ -112,7 +112,9 @@ class PipeWireCapturer(FrameCapturer):
         if not token:
             return
         try:
-            os.makedirs(os.path.dirname(self.restore_token_path), exist_ok=True)
+            parent = os.path.dirname(self.restore_token_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
             with open(self.restore_token_path, "w", encoding="utf-8") as f:
                 f.write(token)
         except OSError:
@@ -222,6 +224,7 @@ class PipeWireCapturer(FrameCapturer):
         loop.run()
 
         if state["error"]:
+            self.close()
             raise RuntimeError(state["error"])
 
         node_id = state["node_id"]
@@ -276,6 +279,9 @@ class PipeWireCapturer(FrameCapturer):
 
     def close(self) -> None:
         self._stop_ev.set()
+        if self._pull_thread is not None and self._pull_thread.is_alive():
+            self._pull_thread.join(timeout=1.0)
+        self._pull_thread = None
         if self._pipeline is not None:
             try:
                 from gi.repository import Gst

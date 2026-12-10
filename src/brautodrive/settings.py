@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from typing import Optional
 
@@ -57,6 +58,8 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     # Cruise, Overspeed & PID
     SettingSpec("cruise", "speed_buffer_mph", "限速安全緩衝 (speed_buffer_mph)", "mph", 0.0, 10.0, "ATO 目標速低於路線限速的餘量"),
     SettingSpec("cruise", "overspeed_brake_margin_mph", "超速滑行容許值", "mph", 0.0, 15.0, "超速在此範圍內僅滑行不主動煞車"),
+    SettingSpec("cruise", "cruise_grace_mph", "巡航寬限上緣 (cruise_grace_mph)", "mph", 0.0, 5.0, "巡航加速至限速上方此寬限後切入滑行（須小於超速容許值）"),
+    SettingSpec("cruise", "coast_reengage_drop_mph", "滑行再加速遲滯 (coast_reengage_drop_mph)", "mph", 0.5, 10.0, "切入滑行後須掉速超過此值才重新加電，避免頻繁切換"),
     SettingSpec("cruise", "coast_under_mps", "滑行下死區 (coast_under_mps)", "m/s", 0.0, 3.0, "低於目標速在此範圍內維持滑行"),
     SettingSpec("cruise", "coast_over_mps", "滑行上死區 (coast_over_mps)", "m/s", 0.0, 3.0, "高於目標速在此範圍內維持滑行"),
     SettingSpec("cruise", "kp", "比例增益 (Kp)", "1/s", 0.05, 2.00, "速度誤差比例項"),
@@ -97,6 +100,8 @@ class AppSettings:
     # Cruise, Overspeed & PID
     speed_buffer_mph: float = ATOParams.speed_buffer_mph
     overspeed_brake_margin_mph: float = OVERSPEED_BRAKE_MARGIN_MPH
+    cruise_grace_mph: float = ATOParams.cruise_grace_mph
+    coast_reengage_drop_mph: float = ATOParams.coast_reengage_drop_mph
     coast_under_mps: float = ATOParams.coast_under_mps
     coast_over_mps: float = ATOParams.coast_over_mps
     kp: float = ATOParams.kp
@@ -117,6 +122,8 @@ class AppSettings:
             if key in data:
                 try:
                     val = float(data[key])
+                    if not math.isfinite(val):
+                        val = getattr(defaults, key)
                 except (TypeError, ValueError):
                     val = getattr(defaults, key)
                 val = max(spec.min_val, min(spec.max_val, val))
@@ -150,6 +157,8 @@ class AppSettings:
             coast_under_mps=self.coast_under_mps,
             coast_over_mps=self.coast_over_mps,
             overspeed_brake_margin_mph=self.overspeed_brake_margin_mph,
+            cruise_grace_mph=self.cruise_grace_mph,
+            coast_reengage_drop_mph=self.coast_reengage_drop_mph,
             hold_brake_pos=self.hold_brake_pos,
         )
 
@@ -188,7 +197,9 @@ def load_app_settings(path: Optional[str] = None) -> AppSettings:
 def save_app_settings(settings: AppSettings, path: Optional[str] = None) -> str:
     """Persist settings to ``profiles/settings.json`` and return the written path."""
     p = path or settings_json_path()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
+    parent = os.path.dirname(p)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(p, "w", encoding="utf-8") as f:
         json.dump(settings.to_dict(), f, indent=2, ensure_ascii=False)
         f.write("\n")

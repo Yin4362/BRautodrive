@@ -148,9 +148,30 @@ class TestATOPhysics(unittest.TestCase):
 
     def test_accel_and_cruise_speed_holding_no_overshoot(self) -> None:
         res = self._simulate_run(init_mph=0.0, limit_mph=75.0, duration_s=90.0)
-        self.assertLessEqual(res["max_mph"], 75.5, f"Oversped limit: {res}")
-        self.assertTrue(71.5 <= res["final_mph"] <= 75.0, f"Failed to hold cruise speed: {res}")
+        # Rides the +3.5 mph grace margin without exceeding the +5 mph overspeed limit
+        self.assertLessEqual(res["max_mph"], 80.0, f"Oversped grace margin: {res}")
+        self.assertTrue(73.0 <= res["final_mph"] <= 79.5, f"Failed to hold cruise speed: {res}")
         self.assertIn("tract", res["regimes"])
+        self.assertIn("coast", res["regimes"])
+
+    def test_coast_hysteresis_prevents_chatter(self) -> None:
+        ato = ATOController()
+        # Power up past 98 -> 103 (below 103.5 upper trigger): stays in power
+        for idx, spd in enumerate((98, 100, 102, 103), start=1):
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=100, now_t=float(idx))
+            self.assertGreater(dec.handle, 0.0, f"Should keep powering at {spd} mph: {dec}")
+        # Reach 104 (>= 103.5): latches into coast
+        dec_top = ato.step(now_speed_mph=104, target_speed_mph=100, now_t=5.0)
+        self.assertEqual(dec_top.handle, 0.0)
+        self.assertEqual(dec_top.regime, "coast")
+        # Bleeds down 103 -> 100 -> 99: STAYS in coast (no 1-mph chatter!)
+        for idx, spd in enumerate((103, 101, 100, 99), start=6):
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=100, now_t=float(idx))
+            self.assertEqual(dec.handle, 0.0, f"Should stay coasting at {spd} mph: {dec}")
+            self.assertEqual(dec.regime, "coast")
+        # Drops below 99.0 (103.5 - 4.5) -> 98: smoothly re-engages power
+        dec_re = ato.step(now_speed_mph=98, target_speed_mph=100, now_t=10.0)
+        self.assertGreater(dec_re.handle, 0.0, f"Should re-engage power at 98 mph: {dec_re}")
 
     def test_precision_station_stop_from_90mph(self) -> None:
         res = self._simulate_run(init_mph=90.0, limit_mph=90.0, duration_s=110.0, stop_dist_m=1800.0)
@@ -176,17 +197,22 @@ class TestATOPhysics(unittest.TestCase):
 
     def test_small_overspeed_within_5mph_coasts_without_braking(self) -> None:
         ato = ATOController()
-        # Overspeed <= 5 mph above target (76..80 vs 75) -> ignore / coast, no brake
-        for idx, spd in enumerate((76, 78, 80), start=1):
+        # Overspeed between cruise grace (78.5) and +5 mph tolerance (80) -> coast, no brake
+        for idx, spd in enumerate((79, 80), start=1):
             dec = ato.step(now_speed_mph=spd, target_speed_mph=75, now_t=float(idx))
             self.assertEqual(dec.handle, 0.0, f"Should coast at {spd} mph (limit 75): {dec}")
             self.assertEqual(dec.regime, "coast")
+        # Once latched in coast, stays coasting even as speed drops to 76..78
+        for idx, spd in enumerate((78, 76), start=3):
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=75, now_t=float(idx))
+            self.assertEqual(dec.handle, 0.0, f"Should stay coasting at {spd} mph: {dec}")
+            self.assertEqual(dec.regime, "coast")
         # Overspeed > 5 mph above target (81 vs 75) -> apply brakes
-        dec_over = ato.step(now_speed_mph=81, target_speed_mph=75, now_t=4.0)
+        dec_over = ato.step(now_speed_mph=81, target_speed_mph=75, now_t=5.0)
         self.assertLess(dec_over.handle, 0.0, f"Should brake at 81 mph (limit 75): {dec_over}")
         self.assertEqual(dec_over.regime, "brake")
         # Active stopping curve (red signal / stop mark) still brakes normally
-        dec_stop = ato.step(now_speed_mph=20, target_speed_mph=25, now_t=5.0, stop_dist_m=30.0, stop_mark=True)
+        dec_stop = ato.step(now_speed_mph=20, target_speed_mph=25, now_t=6.0, stop_dist_m=30.0, stop_mark=True)
         self.assertLess(dec_stop.handle, 0.0)
 
     def test_brake_curve_recorder_learns_and_serializes(self) -> None:
@@ -850,6 +876,19 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertTrue(f_closed["door_closed"])
         self.assertFalse(f_closed["close_doors"])
         self.assertFalse(f_closed["doors_open"])
+        self.assertFalse(f_closed["signal_bell"])
+
+        f_bell = classify_remind_ui("T Signal Bell\nBuzz to signal departure")
+        self.assertTrue(f_bell["signal_bell"])
+        self.assertTrue(f_bell["door_prompt"])
+        self.assertFalse(f_bell["open_doors"])
+        self.assertFalse(f_bell["doors_open"])
+        self.assertFalse(f_bell["close_doors"])
+        self.assertFalse(f_bell["door_closed"])
+        self.assertFalse(f_bell["cancel_aws"])
+
+        # Partial OCR fallback on subtitle only
+        self.assertTrue(classify_remind_ui("Buzz to signal departure")["signal_bell"])
 
         # Synthetic dark rounded pill OCR round-trip
         try:
@@ -869,6 +908,13 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         d.text((38, 56), "loading complete", fill=(240, 240, 245), font=font_sm)
         raw_close = ocr_img(im_close, psm=6, inv=True, scale=4, border=16, median_filter=False)
         self.assertTrue(classify_remind_ui(raw_close)["close_doors"], f"raw={raw_close!r}")
+
+        im_bell = Image.new("RGB", (220, 92), (32, 33, 42))
+        db = ImageDraw.Draw(im_bell)
+        db.text((74, 22), "Signal Bell", fill=(245, 245, 248), font=font)
+        db.text((16, 62), "Buzz to signal departure", fill=(240, 240, 245), font=font_sm)
+        raw_bell = ocr_img(im_bell, psm=6, inv=True, scale=4, border=16, median_filter=False)
+        self.assertTrue(classify_remind_ui(raw_bell)["signal_bell"], f"raw={raw_bell!r}")
 
     def test_at_platform_with_distant_stop_mark_does_not_brake_early(self) -> None:
         ato = ATOController()
@@ -948,6 +994,70 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         dec_nodist = ato.step(now_speed_mph=7, target_speed_mph=100, now_t=3.0, force_stop=True, red_dist_m=None)
         self.assertLess(dec_nodist.handle, 0.0)
         self.assertEqual(dec_nodist.v_ref_mph, 0.0)
+
+    def test_regression_fixes_round_step_remind_margin_and_abort(self) -> None:
+        import math
+        import threading
+        from brautodrive.controls import round_step
+        from brautodrive.ocr import classify_remind_ui
+        from brautodrive.settings import AppSettings
+
+        # 1. round_step rounds to nearest 5-mph step instead of flooring everything != 1
+        self.assertEqual(round_step(0), (0, 0))
+        self.assertEqual(round_step(1), (5, 1))
+        self.assertEqual(round_step(4), (5, 1))
+        self.assertEqual(round_step(9), (10, 2))
+        self.assertEqual(round_step(-45), (45, 9))
+
+        # 2. classify_remind_ui does not false-positive on arbitrary 'press ... t'
+        self.assertFalse(classify_remind_ui("Press button to continue")["door_prompt"])
+        self.assertTrue(classify_remind_ui("Press [T] to open")["door_prompt"])
+
+        # 3. Red signal with larger margin (25m - 18m = 7m) beats stop mark (20m - 1.5m = 18.5m)
+        ato = ATOController()
+        dec_both = ato.step(
+            now_speed_mph=20,
+            target_speed_mph=40,
+            now_t=1.0,
+            red_dist_m=25.0,
+            stop_dist_m=20.0,
+            stop_mark=True,
+        )
+        dec_red_only = ato.step(
+            now_speed_mph=20,
+            target_speed_mph=40,
+            now_t=1.5,
+            red_dist_m=25.0,
+        )
+        self.assertAlmostEqual(dec_both.v_env_mph, dec_red_only.v_env_mph, places=2)
+
+        # 4. Aborting a notched throttle move records only the notches actually sent
+        stop_ev = threading.Event()
+        sent_keys: list[str] = []
+
+        class _AbortAfterTwoSender(KeySender):
+            def press_key(self, key: str, hold: float = 0.06) -> None:
+                sent_keys.append(key)
+                if len(sent_keys) >= 2:
+                    stop_ev.set()
+
+        prof = TrainProfile(
+            id="test_abort",
+            name="Test Abort",
+            power_notches=4,
+            notched_power=True,
+            power_delay_ms=1,
+        )
+        ctrl = AdvancedThrottleController(prof, sender=_AbortAfterTwoSender())
+        ctrl.apply_target_position(1.0, stop_ev=stop_ev)
+        self.assertEqual(len(sent_keys), 2)
+        self.assertAlmostEqual(ctrl.power_pos, 0.5, places=3)
+
+        # 5. AppSettings.from_dict rejects NaN/Inf cleanly back to defaults
+        s = AppSettings.from_dict({"a_service": float("nan"), "kp": math.inf})
+        defaults = AppSettings()
+        self.assertEqual(s.a_service, defaults.a_service)
+        self.assertEqual(s.kp, defaults.kp)
 
 
 if __name__ == "__main__":

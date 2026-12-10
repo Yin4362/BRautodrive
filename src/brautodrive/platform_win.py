@@ -5,8 +5,6 @@ import os
 import subprocess
 import sys
 
-import pytesseract
-
 _SUBPROCESS_PATCHED = False
 
 
@@ -68,5 +66,16 @@ def find_tesseract():
 
 
 def configure_tesseract():
-    """Set pytesseract's executable path using find_tesseract()."""
-    pytesseract.pytesseract.tesseract_cmd = find_tesseract()
+    """Set pytesseract's executable path using find_tesseract() and reset in-process engine."""
+    try:
+        import pytesseract
+
+        pytesseract.pytesseract.tesseract_cmd = find_tesseract()
+    except ImportError:
+        pass
+    try:
+        from .ocr_engine import reset_ocr_engine
+
+        reset_ocr_engine()
+    except Exception:
+        pass

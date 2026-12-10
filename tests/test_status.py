@@ -84,6 +84,11 @@ class TestComputeStatusBadges(unittest.TestCase):
         )
         self.assertEqual([b.key for b in b_close], ["close_doors"])
 
+        b_bell = compute_status_badges(
+            StatusSnapshot(signal_bell_ready=True, door_prompt_seen=True)
+        )
+        self.assertEqual([b.key for b in b_bell], ["signal_bell"])
+
     def test_ato_regime_hidden_in_arcade_mode(self) -> None:
         snap = StatusSnapshot(
             auto_drive=True,
