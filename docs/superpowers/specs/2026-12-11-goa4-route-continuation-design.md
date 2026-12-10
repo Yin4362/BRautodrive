@@ -15,10 +15,11 @@ When a British Railway route ends at its terminus, the train HUD disappears and 
 3. Starting the next route requires manual clicks through `Choose Next Route` → `Choose Destination` → `Choose Stopping Pattern` → `Start Route`.
 
 **Goals for Phase 1:**
+- Add `GoAMode.GOA4 = "GoA4"` as a first-class automation level alongside `GoA2` and `GoA3` in `cab_display`, `settings.py`, `popout.py`, and `ui.py`.
 - Detect `Route Completed` and route-selection screens reliably without false positives on Esc menu or in-game Map.
-- Always pause ATO and reset route/door state as soon as `Route Completed` or a route-selection screen is detected (even if GoA4 auto-continuation is disabled).
-- When GoA4 is enabled, automatically select and start the next route according to user-configurable filters and scoring policy, then wait for the train HUD to reappear and resume ATO.
-- Keep all GoA4 logic cleanly decoupled from `ui.py` (no Tkinter layout changes) to stay compatible with the upcoming UI refactor.
+- Always pause ATO and reset route/door state as soon as `Route Completed` or a route-selection screen is detected (even in `GoA2` / `GoA3`).
+- When in `GoA4`, automatically select and start the next route according to user-configurable filters and scoring policy, then wait for the train HUD to reappear and resume ATO.
+- Expose GoA4 route filter & policy controls in a dedicated tab of the existing Settings dialog.
 
 ---
 
@@ -31,8 +32,9 @@ Phase 1 introduces three focused modules plus a settings dataclass and a single 
 | `src/brautodrive/pointer_backend.py` | Cross-platform mouse click & scroll (`PointerSender` interface + Wayland/KWin `EvdevPointerSender`, X11 `XdotoolPointerSender`, Windows `Win32PointerSender`, test `NullPointerSender`). | `input_backend.KWinWindowFocuser`, `evdev` (Linux), `ctypes` (Win32) |
 | `src/brautodrive/goa4_vision.py` | Pure, stateless full-frame screen detection, button localization, left-sidebar card segmentation, service-badge color detection, and targeted OCR parsing. | `PIL`, `numpy`, `ocr_engine` |
 | `src/brautodrive/goa4.py` | Route filtering, scoring policy, session visit-history tracking, and the `GoA4Controller` state machine. | `goa4_vision`, `pointer_backend`, `settings.GoA4Settings` |
-| `src/brautodrive/settings.py` | Add `GoA4Settings` dataclass persisted under `"goa4"` in `profiles/settings.json`. | stdlib |
-| `src/brautodrive/ui.py` | Minimal single hook in `_loop()` computing `hud_visible`, calling `goa4.step(frame, hud_visible, now)`, and applying returned `GoA4Action` flags. | `goa4` |
+| `src/brautodrive/settings.py` | Add `"GoA4"` to `VALID_GOA_MODES` and add `GoA4Settings` dataclass persisted under `"goa4"` in `profiles/settings.json`. | stdlib |
+| `src/brautodrive/cab_display/` | Add `GoAMode.GOA4` and `goa4_state` to `CabTelemetry`; use `VALID_GOA_MODES` in `popout.py`; display `AUTO (GoA4)` / GoA4 state in `e233_tims.py` and `etcs_dmi.py`. | `settings` |
+| `src/brautodrive/ui.py` | Hook `goa4.step(frame, hud_visible, now, active=(goa_mode == GoAMode.GOA4))` in `_loop()`, log `GoA4` mode switch, and add a **GoA4 路線** tab in the Settings notebook. | `goa4`, `cab_display` |
 
 ### 2.1 Pointer Input Backend (`pointer_backend.py`)
 
@@ -149,7 +151,6 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
 ```python
 @dataclass
 class GoA4Settings:
-    enabled: bool = False
     policy: str = "coins_per_min"             # "coins_per_min" | "highest_coins" | "shortest" | "random"
     service_types: list[str] = field(default_factory=list)         # e.g. ["I", "E"]; empty = all
     allowed_destinations: list[str] = field(default_factory=list)  # whitelist; e.g. ["Pencarn", "Cuffley"]
@@ -220,7 +221,7 @@ WAIT_HUD_READY     ──(hud_visible == True)───────▶ IDLE (emi
 
 ### 5.2 Loop Integration (`ui.py`)
 
-`GoA4Controller.step(frame, hud_visible, now) -> GoA4Action`:
+`GoA4Controller.step(frame, hud_visible, now, *, active: bool = False) -> GoA4Action`:
 
 ```python
 @dataclass
@@ -233,11 +234,12 @@ class GoA4Action:
 ```
 
 - **When `ROUTE_COMPLETED` or any route-selection screen is detected**:
-  - Always returns `pause_ato=True, reset_route_state=True` (even when `settings.enabled == False`), immediately stopping throttle commands like `P5/5` on the map screen.
-- **When `settings.enabled == True`**:
+  - Always returns `pause_ato=True, reset_route_state=True` (even when `active == False`, i.e. in `GoA2` / `GoA3`), immediately stopping throttle commands like `P5/5` on the map screen.
+- **When `active == True` (`goa_mode == GoAMode.GOA4`)**:
   - Executes the click/scroll actions through `PointerSender`, respecting `click_cooldown_sec` between inputs.
   - Records the chosen destination in session history (`visit_counts`, `visit_order`) once `CONFIRM_START` clicks `Start Route`.
   - When `WAIT_HUD_READY` sees `hud_visible == True` for 2 consecutive ticks, transitions to `IDLE` and returns `resume_ato=True` so `BRMonitorApp` re-enables ATO and lets existing `remindUI` / `depart` logic take over.
+  - Publishes `goa4_state` into `CabTelemetry` so `E233TIMSPanel` and `ETCSDMIPanel` reflect the active GoA4 status.
 
 ### 5.3 Safety & Error Handling
 - **Forbidden buttons**: `Despawn` and `Cancel and Despawn` are never valid click targets — every click is either a verified green action pill or a segmented card inside the left sidebar list.
@@ -256,5 +258,6 @@ class GoA4Action:
    - `goa4_vision`: synthetic frames for `ROUTE_COMPLETED`, `CHOOSE_DESTINATION`, `CHOOSE_PATTERN` (including duplicate `Intercity (7 stops)` entries), `CONFIRM_START`, and negative cases (Esc menu / blank map / normal HUD → `RouteScreen.NONE`).
    - Card segmentation, `E`/`I`/`S` badge color classification, coin/duration/stops regex parsing.
    - Policy & filter unit tests: `coins_per_min`, `highest_coins`, `shortest`, `random`, `service_types`, 2-destination shuttle (`allowed_destinations`), `excluded_destinations`, `spread_mode`, fuzzy destination matching, and `"relax"` vs `"stop"` fallback.
-   - Full `GoA4Controller` state machine tests with `NullPointerSender`: full happy path, mid-flow entry, `enabled=False` ATO pause without clicking, retry cap & backoff, and `WAIT_HUD_READY` → `resume_ato=True`.
+   - Full `GoA4Controller` state machine tests with `NullPointerSender`: full happy path, mid-flow entry, `active=False` (GoA2/GoA3) ATO pause without clicking, retry cap & backoff, and `WAIT_HUD_READY` → `resume_ato=True`.
+   - `GoAMode.GOA4` parsing, `GoADepartureController` auto-door inheritance, and `CabTelemetry.goa4_state`.
 3. **Real-screenshot smoke check**: verify `goa4_vision.detect_screen()` directly on the 5 captured British Railway screenshots to confirm real button coordinates, card counts, and parsed destination/pattern data.
