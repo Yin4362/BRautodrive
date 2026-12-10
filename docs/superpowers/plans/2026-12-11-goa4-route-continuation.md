@@ -12,7 +12,7 @@
 
 - Test runner: `PYTHONPATH=src .venv/bin/python -m unittest <test_module> -v`
 - Never click `Despawn` or `Cancel and Despawn` — all clicks must target a verified green action pill (`Choose Next Route` / `Start Route`) or a segmented left-sidebar card.
-- Valid service type codes: `"E"` (ECS / Empty, grey), `"I"` (Intercity, yellow), `"S"` (Semifast, blue), `"R"` (Regional, blue — distinguished from `"S"` via single-character badge OCR and/or stopping-pattern title), `"SH"` (Shuttle, purple `S`).
+- Valid canonical service types: `"ECS"` (grey `E` badge), `"Intercity"` (yellow `I` badge), `"Semifast"` (blue `S` badge), `"Regional"` (blue `R` badge — distinguished from blue `S` Semifast via single-character badge OCR and/or stopping-pattern title), `"Shuttle"` (purple `S` badge).
 - Power-up keys: `"o"` (Start Engines), `"p"` (Pantograph), `"9"` (Battery).
 - `Route Completed` / route-selection screens MUST pause ATO even in `GoA2` and `GoA3` (without performing mouse clicks).
 - Esc menu and in-game Map also hide the train HUD and MUST NOT trigger `Route Completed` or clicks.
@@ -37,7 +37,7 @@
   - `CabTelemetry.goa4_state: str = "idle"`
   - `VALID_GOA_MODES = ("GoA2", "GoA3", "GoA4")`
   - `VALID_GOA4_POLICIES = ("coins_per_min", "highest_coins", "shortest", "random")`
-  - `VALID_SERVICE_TYPES = ("E", "I", "S", "R", "SH")`
+  - `VALID_SERVICE_TYPES = ("ECS", "Intercity", "Semifast", "Regional", "Shuttle")`
   - `VALID_FILTER_FALLBACKS = ("relax", "stop")`
   - `GoA4Settings` dataclass with `from_dict(data)` and `to_dict()`
   - `AppSettings.goa4: GoA4Settings`
@@ -67,7 +67,7 @@ Append to `tests/test_settings.py`:
             "goa_mode": "GoA4",
             "goa4": {
                 "policy": "highest_coins",
-                "service_types": ["I", "SH", "invalid", "r"],
+                "service_types": ["Intercity", "Shuttle", "invalid", "regional"],
                 "allowed_destinations": ["Pencarn", "Cuffley"],
                 "excluded_destinations": ["Brynmouth"],
                 "spread_mode": True,
@@ -82,7 +82,7 @@ Append to `tests/test_settings.py`:
         s = AppSettings.from_dict(raw)
         self.assertEqual(s.goa_mode, "GoA4")
         self.assertEqual(s.goa4.policy, "highest_coins")
-        self.assertEqual(s.goa4.service_types, ["I", "SH", "R"])
+        self.assertEqual(s.goa4.service_types, ["Intercity", "Shuttle", "Regional"])
         self.assertEqual(s.goa4.allowed_destinations, ["Pencarn", "Cuffley"])
         self.assertEqual(s.goa4.excluded_destinations, ["Brynmouth"])
         self.assertTrue(s.goa4.spread_mode)
@@ -307,7 +307,7 @@ git commit -m "feat: add cross-platform PointerSender backend and KWin window ge
 - [ ] **Step 1: Write failing unit tests in `tests/test_goa4.py` for vision & parsers**
 
 Test cases:
-- `parse_card_text` for destination cards (`Cuffley`, `506 - 536`, `50 - 65 mins`, badges `("I", "S")`), single-value cards (`Stonebrook Town`, `552`, `67 mins`), stopping-pattern cards (`Intercity (8 stops)`, `506`, `50 mins`), Regional (`Regional (12 stops)` → `"R"`), Shuttle (`Shuttle (4 stops)` → `"SH"`), ECS (`Empty (1 stop)` → `"E"`).
+- `parse_card_text` for destination cards (`Cuffley`, `506 - 536`, `50 - 65 mins`, badges `("Intercity", "Semifast")`), single-value cards (`Stonebrook Town`, `552`, `67 mins`), stopping-pattern cards (`Intercity (8 stops)`, `506`, `50 mins`), Regional (`Regional (12 stops)` → `"Regional"`), Shuttle (`Shuttle (4 stops)` → `"Shuttle"`), ECS (`Empty (1 stop)` → `"ECS"`).
 - `parse_consist_stats_text` on Class 43 (`125 mph`, `0.7 m/s²`, `1.0 m/s²`, `126 m`, `6`, `Diesel`, `INTERCITY`, `SEMIFAST`), Class 230 (`60 mph`, `0.8 m/s²`, `1.1 m/s²`, `54 m`, `3`, `Electric (Battery)`, `REGIONAL`, `SHUTTLE`), and empty consist (`0 mph`, `0` coaches → returns `None`).
 - Synthetic image detection tests for `ROUTE_COMPLETED` (green pill over red pill in center), `CONFIRM_START` (green pill at bottom center), negative test (plain dark frame / Esc-like frame → `RouteScreen.NONE`).
 
@@ -324,7 +324,7 @@ Implement:
 - `detect_screen(frame)`:
   1. Check center zone `(0.25, 0.15, 0.75, 0.85)` for green pill stacked above red pill → OCR verify `"route completed"` / `"choose next"` → `ROUTE_COMPLETED`.
   2. Check bottom zone `(0.30, 0.90, 0.70, 1.00)` for green pill → OCR verify `"start route"` → `CONFIRM_START`.
-  3. Check left sidebar header `(0.00, 0.08, 0.20, 0.24)` via OCR for `"choose destination"` or `"choose stopping"` → segment vertical cards in `(0.004, header_y, 0.16, 0.88)` → classify circular badges (yellow=`I`, grey=`E`, purple=`SH`, blue=`S`/`R` via single-char OCR `--psm 10` whitelist `SR`) → parse card title/coins/mins/stops.
+  3. Check left sidebar header `(0.00, 0.08, 0.20, 0.24)` via OCR for `"choose destination"` or `"choose stopping"` → segment vertical cards in `(0.004, header_y, 0.16, 0.88)` → classify circular badges (yellow `I`=`"Intercity"`, grey `E`=`"ECS"`, purple `S`=`"Shuttle"`, blue `S`/`R`=`"Semifast"`/`"Regional"` via single-char OCR `--psm 10` whitelist `SR`) → parse card title/coins/mins/stops.
   4. Otherwise return `ScreenDetection(RouteScreen.NONE, ...)`.
 - `detect_consist_stats(frame)`:
   - Crop right panel `(0.85, 0.08, 1.00, 0.42)` → OCR → if `"consist stats"` present, parse via `parse_consist_stats_text()`.
@@ -362,7 +362,7 @@ git commit -m "feat: add goa4_vision screen detector, card segmenter, and Consis
 
 Test cases:
 - `coins_per_min`, `highest_coins`, `shortest`, `random` scoring.
-- `service_types` filter (`["I"]`, `["R"]`, `["SH"]`, `["E"]`).
+- `service_types` filter (`["Intercity"]`, `["Regional"]`, `["Shuttle"]`, `["ECS"]`).
 - 2-destination shuttle (`allowed_destinations=["Pencarn", "Cuffley"]`) including fuzzy match (`"Cuffiey"` matches `"Cuffley"`).
 - `excluded_destinations` blacklist.
 - `spread_mode=True` picks least-visited / least-recently-visited destination.
@@ -420,7 +420,7 @@ git commit -m "feat: add GoA4 route filter/policy engine and state machine contr
 
 Add clean controls inside `_open_settings_dialog()`:
 - Policy combobox (`coins_per_min`, `highest_coins`, `shortest`, `random`)
-- Service type checkboxes (`E (ECS)`, `I (Intercity)`, `S (Semifast)`, `R (Regional)`, `SH (Shuttle)`)
+- Service type checkboxes (`ECS (E)`, `Intercity (I)`, `Semifast (S)`, `Regional (R)`, `Shuttle (S)`)
 - `allowed_destinations` entry (comma-separated, e.g. `Pencarn, Cuffley`)
 - `excluded_destinations` entry (comma-separated)
 - `spread_mode` checkbox (point-to-point spread)
