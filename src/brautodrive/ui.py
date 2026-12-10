@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from .ato import speed_reduction_envelope_mph
+from .ato import resolve_stop_mark_control, speed_reduction_envelope_mph
 from .capture import create_capturer
 from .config import (
     ACCEL_KEY,
@@ -75,6 +75,7 @@ from .profiles import (
     slugify_train_id,
     upsert_train_profile,
 )
+from .region_editor import RegionEditorWindow
 from .throttle import AdvancedThrottleController
 
 UI_FONT = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
@@ -133,6 +134,9 @@ class BRMonitorApp:
         self.throttle_mode = "arcade"  # "arcade" or "advanced"
         self.adv_ctrl = AdvancedThrottleController(self.train_profile)
         self.last_adv_t = 0.0
+        self._latest_frame = None
+        self._capturer = None
+        self._region_editor = None
 
         self._build_ui()
         root.bind("<F11>", lambda _: self._set_fs(not self.fullscreen))
@@ -227,13 +231,25 @@ class BRMonitorApp:
         self.handle_v = tk.StringVar(value="Handle: --")
         tk.Label(pbar, textvariable=self.handle_v, font=(MONO_FONT, 9, "bold"), bg=card, fg="#c084fc").pack(side=tk.LEFT, padx=(10, 0))
 
+        tk.Button(
+            pbar,
+            text="編輯區域",
+            font=(UI_FONT, 8, "bold"),
+            bg="#475569",
+            fg="#fff",
+            relief=tk.FLAT,
+            padx=6,
+            pady=2,
+            command=self._open_region_editor,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+
         self.reg_var = tk.StringVar(value=self.region_profile.name)
         self.reg_cb = ttk.Combobox(
             pbar,
             textvariable=self.reg_var,
             values=list(self.region_profiles.keys()),
             state="readonly",
-            width=18,
+            width=16,
         )
         self.reg_cb.pack(side=tk.RIGHT)
         self.reg_cb.bind("<<ComboboxSelected>>", self._on_region_selected)
@@ -301,6 +317,45 @@ class BRMonitorApp:
         if name in self.region_profiles:
             self.region_profile = self.region_profiles[name]
             self.alert_v.set(f"已切換畫面區域設定：{name}")
+
+    def _get_latest_frame(self):
+        with self.lock:
+            cap = self._capturer
+            frame = self._latest_frame
+        if cap is not None:
+            try:
+                fresh = cap.grab_frame()
+                if fresh is not None:
+                    return fresh.copy()
+            except Exception:
+                pass
+        return frame.copy() if frame is not None else None
+
+    def _open_region_editor(self):
+        if self._region_editor is not None:
+            try:
+                if self._region_editor.win.winfo_exists():
+                    self._region_editor.win.lift()
+                    self._region_editor.win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._region_editor = None
+
+        def on_saved(profiles, active_name):
+            self.region_profiles = profiles
+            self.reg_cb["values"] = list(profiles.keys())
+            if active_name in profiles:
+                self.reg_var.set(active_name)
+                self.region_profile = profiles[active_name]
+                self.alert_v.set(f"已套用畫面區域設定：{active_name}")
+
+        self._region_editor = RegionEditorWindow(
+            self.root,
+            frame_provider=self._get_latest_frame,
+            initial_profile_name=self.region_profile.name,
+            on_saved=on_saved,
+        )
 
     def _open_add_train_dialog(self):
         dlg = tk.Toplevel(self.root)
@@ -431,6 +486,9 @@ class BRMonitorApp:
             self.last_applied = self.cand_lim = self.cfg_target = self.last_sig_key = self.last_arr_key = None
             self.cand_cnt = self.same_spd_cnt = 0
             self.limit_init_adj = self.red_braked = self.red_stopped_hold = False
+            self._last_stop_mark_m = None
+            self._last_stop_mark_t = 0.0
+            self._stop_mark_nodist_since = 0.0
             self.drive_just_enabled = enabled
             if enabled:
                 for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
@@ -804,31 +862,30 @@ class BRMonitorApp:
         self.last_adv_t = now
 
         # "in x miles" in the timetable (arr_mi) is to the START of the platform, NOT the stop mark.
-        # Only the stop mark's own distance (dist_mi when stop_mark is True) is the actual stopping point.
-        stop_dist_m = (dist_mi * METERS_PER_MILE) if (stop_mark and dist_mi is not None) else None
+        # Only the stop mark's own distance (dist_mi when stop_mark is True, or dead-reckoned on dropout)
+        # is the actual stopping point.
+        stop_dist_m, mark_force_stop, eff_no_accel = resolve_stop_mark_control(
+            stop_mark=stop_mark,
+            dist_mi=dist_mi,
+            at_plat=at_plat,
+            now=now,
+            spd_mph=spd,
+            last_stop_mark_m=self._last_stop_mark_m,
+            last_stop_mark_t=self._last_stop_mark_t,
+            nodist_since=self._stop_mark_nodist_since,
+            door_prompt_seen=self.door_prompt_seen,
+            creep_forward=creep_forward,
+        )
         plat_start_dist_m = (arr_mi * METERS_PER_MILE) if (arr_act and arr_mi is not None and not at_plat) else None
         red_dist_m = (dist_mi * METERS_PER_MILE) if (lim["has_red"] and dist_mi is not None) else None
 
-        # If stop mark keeps showing with no distance text, the train is already at/over the stop mark -> stop!
-        over_stop_mark = (
-            stop_mark
-            and dist_mi is None
-            and self._stop_mark_nodist_since > 0.0
-            and (now - self._stop_mark_nodist_since) >= 0.5
-        )
-        recent_at_mark = (
-            not stop_mark
-            and self._last_stop_mark_m is not None
-            and self._last_stop_mark_m <= 20.0
-            and (now - self._last_stop_mark_t) <= 6.0
-        )
         force_stop = False if creep_forward else bool(
             lim["red_hold"]
             or (lim["target"] == 0)
             or (lim["has_red"] and spd == 0)
             or (lim["has_red"] and red_dist_m is None and self.red_braked)
-            or over_stop_mark
-            or (at_plat and (is_stopped or self.door_prompt_seen or recent_at_mark))
+            or mark_force_stop
+            or (at_plat and (is_stopped or self.door_prompt_seen))
         )
 
         # If already at the platform but stop mark is temporarily unreadable, crawl gently
@@ -837,11 +894,8 @@ class BRMonitorApp:
         if at_plat and stop_dist_m is None and not force_stop:
             eff_target = 15 if eff_target is None else min(eff_target, 15)
 
-        # Allow gentle traction up to the braking envelope while still well upstream of the stop mark.
-        if stop_dist_m is not None:
-            eff_no_accel = stop_dist_m <= 45.0
-        else:
-            eff_no_accel = at_plat and (force_stop or self.door_prompt_seen)
+        if force_stop:
+            eff_no_accel = True
 
         desired = self.adv_ctrl.compute_desired_position(
             target_speed=eff_target,
@@ -892,6 +946,8 @@ class BRMonitorApp:
 
         try:
             with capturer as sct:
+                with self.lock:
+                    self._capturer = sct
                 while not self.stop_ev.is_set():
                     if not self.monitoring:
                         time.sleep(0.15)
@@ -902,6 +958,8 @@ class BRMonitorApp:
                         if frame is None:
                             time.sleep(LOOP_SLEEP)
                             continue
+                        with self.lock:
+                            self._latest_frame = frame
                         rp = self.region_profile
                         regs = rp.regions
                         okw = self._ocr_kwargs()
@@ -948,6 +1006,9 @@ class BRMonitorApp:
                                         self.door_closed_trig = True
                                         self.plat_braked = self.plat_decel = self.plat_t_done = False
                                         self.last_yel_lim = None
+                                        self._last_stop_mark_m = None
+                                        self._last_stop_mark_t = 0.0
+                                        self._stop_mark_nodist_since = 0.0
                                         self._reset_targets(True, False)
                                         with self.lock:
                                             self.door_closed_fast_start = True
@@ -1008,6 +1069,7 @@ class BRMonitorApp:
                         y_dots, r_dots, l_dots, g_dots = last_dots
                         stop_mark = last_stop_mark
 
+                        allow_plain_m = bool(arr_act or at_plat or stop_mark)
                         dist_read = self._poll(
                             "distance",
                             now,
@@ -1015,12 +1077,12 @@ class BRMonitorApp:
                                 sct,
                                 regs["distance"],
                                 frame=frame,
-                                validator=lambda t: parse_signal_distance(t, allow_plain_meters=arr_act)[0] is not None,
-                                whitelist="0123456789.inmles",
+                                validator=lambda t: parse_signal_distance(t, allow_plain_meters=allow_plain_m)[0] is not None,
+                                whitelist="0123456789.inmlesydftOoYDMILES",
                             ),
                         )
                         if dist_read is not None:
-                            p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=arr_act)
+                            p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=allow_plain_m)
                             last_dist_mi = p_mi
                             if p_unit == "m" and p_m is not None:
                                 last_sig_disp = f"Signal: {p_m:g} m"
@@ -1034,22 +1096,44 @@ class BRMonitorApp:
                         sig_disp = last_sig_disp
 
                         # Contextual fallback for unusual stop mark designs: when approaching/at a stopping
-                        # platform with a close distance reading and no colour-light aspect, treat as stop mark.
+                        # platform with no colour-light aspect (r/g/y == 0; white l_dots allowed), treat as stop mark.
+                        no_aspect_dots = (y_dots == 0 and r_dots == 0 and g_dots == 0)
                         if (
                             not stop_mark
                             and not is_pass_station
-                            and (at_plat or (arr_act and arr_mi is not None and arr_mi <= 0.25))
-                            and dist_mi is not None
-                            and dist_mi <= 0.30
-                            and last_dots == (0, 0, 0, 0)
+                            and no_aspect_dots
                             and last_sig_ink
+                            and (
+                                (
+                                    (at_plat or (arr_act and arr_mi is not None and arr_mi <= 0.25))
+                                    and dist_mi is not None
+                                    and dist_mi <= 0.30
+                                )
+                                or (
+                                    at_plat
+                                    and self._last_stop_mark_m is not None
+                                    and (now - self._last_stop_mark_t) <= 6.0
+                                )
+                            )
                         ):
                             stop_mark = True
 
                         if stop_mark and dist_mi is not None:
-                            self._last_stop_mark_m = dist_mi * METERS_PER_MILE
-                            self._last_stop_mark_t = now
-                            self._stop_mark_nodist_since = 0.0
+                            cand_m = dist_mi * METERS_PER_MILE
+                            # Reject impossible single-frame upward distance jump while already close to a stop mark
+                            if (
+                                self._last_stop_mark_m is not None
+                                and self._last_stop_mark_m <= 60.0
+                                and (now - self._last_stop_mark_t) <= 2.5
+                                and cand_m > self._last_stop_mark_m + 40.0
+                            ):
+                                dist_mi = None
+                                if self._stop_mark_nodist_since == 0.0:
+                                    self._stop_mark_nodist_since = now
+                            else:
+                                self._last_stop_mark_m = cand_m
+                                self._last_stop_mark_t = now
+                                self._stop_mark_nodist_since = 0.0
                         elif stop_mark and dist_mi is None:
                             if self._stop_mark_nodist_since == 0.0:
                                 self._stop_mark_nodist_since = now
@@ -1098,14 +1182,20 @@ class BRMonitorApp:
                                 if continue_arcade_stop:
                                     ratio = dist_mi / spd if (dist_mi is not None and spd > 0) else None
                                     r_hit = in_plat_zone(ratio)
-                                    c_hit = dist_mi is not None and dist_mi < PLAT_CLOSE_MI and (stop_mark or lim["has_red"] or at_plat)
+                                    c_hit = (
+                                        (dist_mi is not None and dist_mi < PLAT_CLOSE_MI and (stop_mark or lim["has_red"] or at_plat))
+                                        or (stop_mark and dist_mi is None and self._stop_mark_nodist_since > 0.0 and (now - self._stop_mark_nodist_since) >= 0.5)
+                                    )
                                     o_hit = (spd > PLAT_BRAKE_SPD) and (stop_mark or at_plat or lim["has_red"])
                                     braked_flag = self.plat_braked if arr_act else self.red_braked
                                     src_lbl = "ArrSta" if arr_act else "紅燈訊號"
                                     if (r_hit or c_hit or o_hit) and not braked_flag:
                                         if c_hit:
-                                            dm = dist_mi * METERS_PER_MILE
-                                            rsn, tag = f"{src_lbl} 生效且距離 {dm:.0f}m < {PLAT_CLOSE_METERS:.0f}m（現速 {spd}）", f"stop_close_m:{spd}:{dm:.0f}"
+                                            if dist_mi is not None:
+                                                dm = dist_mi * METERS_PER_MILE
+                                                rsn, tag = f"{src_lbl} 生效且距離 {dm:.0f}m < {PLAT_CLOSE_METERS:.0f}m（現速 {spd}）", f"stop_close_m:{spd}:{dm:.0f}"
+                                            else:
+                                                rsn, tag = f"停車標距離消失（已接近停車點，現速 {spd}）", f"stop_mark_nodist:{spd}"
                                         elif r_hit:
                                             rsn, tag = f"{src_lbl} 生效且距離/現速={ratio:.4f}（3~3.5 或 0.003~0.0035）", f"stop_ratio_0:{spd}:{ratio:.4f}"
                                         else:
@@ -1216,9 +1306,10 @@ class BRMonitorApp:
                                         near_tgt_skip = (not zero_spd_now) and abs(rk - tgt) <= 1
                                         cooldown_ok = fast_accel_trigger or ((now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN)
                                         if not near_tgt_skip and not ((not zero_spd_now and self.key_busy) or ramping_under or handled) and self.cand_cnt >= min_r and cooldown_ok:
+                                            close_stop_mark = stop_mark and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 45.0)
                                             if spd > tgt:
                                                 act_k = BRAKE_KEY
-                                            elif spd < tgt and not self.limit_init_adj and (fast_accel_trigger or (not arr_act and not no_accel)) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
+                                            elif spd < tgt and not self.limit_init_adj and (door_closed_now or (not close_stop_mark and (fast_accel_trigger or (not arr_act and not no_accel)))) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
                                                 act_k = ACCEL_KEY
                                             if act_k:
                                                 self.last_sig_key = f"{src}:{tgt}->{spd}"

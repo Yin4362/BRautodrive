@@ -146,11 +146,14 @@ def has_stop_mark(img, dots=None):
 
     red_xs = []
     white_cnt = 0
+    upper_white_cnt = 0
+    w_x0, w_x1, w_y0, w_y1 = w, -1, h, -1
+    y_x0, y_x1, y_y0, y_y1 = w, -1, h, -1
     purple_cnt = 0
     blue_cnt = 0
     white_wide_rows = 0
-    wide_thresh = max(10, int(w * 0.25))
-    upper_h = int(h * 0.82)
+    wide_thresh = max(8, int(w * 0.22))
+    upper_h = int(h * 0.85)
 
     for y in range(h):
         run = 0
@@ -160,13 +163,32 @@ def has_stop_mark(img, dots=None):
             # Buffer stop uses vivid pure red (e.g. RGB(176, 0, 0)), distinct from pastel red signal (210, 97, 97)
             if r >= 145 and g <= 45 and b <= 45 and r - g >= 110:
                 red_xs.append(x)
-            if r >= 195 and g >= 195 and b >= 195:
+            if r >= 175 and g >= 175 and b >= 175 and (max(r, g, b) - min(r, g, b)) <= 25:
                 white_cnt += 1
+                if y < upper_h:
+                    upper_white_cnt += 1
+                    if x < w_x0:
+                        w_x0 = x
+                    if x > w_x1:
+                        w_x1 = x
+                    if y < w_y0:
+                        w_y0 = y
+                    if y > w_y1:
+                        w_y1 = y
                 run += 1
                 if run > max_run:
                     max_run = run
             else:
                 run = 0
+            if r >= 165 and g >= 130 and b <= 135 and r - b >= 65 and g - b >= 40:
+                if x < y_x0:
+                    y_x0 = x
+                if x > y_x1:
+                    y_x1 = x
+                if y < y_y0:
+                    y_y0 = y
+                if y > y_y1:
+                    y_y1 = y
             # Purple / magenta car stop board (e.g. Class 80x purple square)
             if r >= 110 and b >= 110 and g <= min(r, b) - 25:
                 purple_cnt += 1
@@ -188,13 +210,40 @@ def has_stop_mark(img, dots=None):
 
     y_dots, r_dots, _, g_dots = dots if dots is not None else count_dots(rgb, min_area=6)
 
-    # 3. Yellow/black hazard-bordered car stop sign (signals have at most 2 yellow dots)
-    if y_dots >= 3 and r_dots == 0 and g_dots == 0:
-        return True
+    # 3. Yellow/black car stop sign:
+    #    - Hazard-bordered (3+ yellow blobs; signals have at most 2)
+    #    - Single yellow square board with dark glyph/text in its inner 50% core
+    #      (a circular yellow signal dot is solid bright yellow throughout its inner 50% core).
+    if r_dots == 0 and g_dots == 0:
+        if y_dots >= 3:
+            return True
+        if y_dots == 1 and y_x1 > y_x0 and y_y1 > y_y0:
+            yw = y_x1 - y_x0 + 1
+            yh = y_y1 - y_y0 + 1
+            if yw >= max(18, int(w * 0.26)) and yh >= max(18, int(h * 0.26)):
+                cx0, cx1 = y_x0 + yw // 4, y_x1 - yw // 4
+                cy0, cy1 = y_y0 + yh // 4, y_y1 - yh // 4
+                core_tot = max(1, (cx1 - cx0 + 1) * (cy1 - cy0 + 1))
+                core_dark = 0
+                for cy in range(cy0, cy1 + 1):
+                    for cx in range(cx0, cx1 + 1):
+                        cr, cg, cb = px[cx, cy]
+                        if max(cr, cg, cb) <= 95:
+                            core_dark += 1
+                if (core_dark / core_tot) >= 0.05:
+                    return True
 
-    # 4. White / white-plaque car stop sign (e.g. 'S', '4', '6', '8', 'CLASS 80x', 'PLATFORM X')
-    if white_wide_rows >= 4 and r_dots == 0 and g_dots == 0:
-        return True
+    # 4. White / white-bordered car stop sign (e.g. 'S', '4', '6', '8', 'CLASS 80x', 'PLATFORM X')
+    if r_dots == 0 and g_dots == 0:
+        if white_wide_rows >= 2:
+            return True
+        if (
+            y_dots == 0
+            and upper_white_cnt >= max(35, int(total * 0.025))
+            and (w_x1 - w_x0 + 1) >= max(12, int(w * 0.22))
+            and (w_y1 - w_y0 + 1) >= max(12, int(h * 0.22))
+        ):
+            return True
 
     return False
 
@@ -205,16 +254,21 @@ def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
     base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
     base = ImageOps.autocontrast(base, cutoff=1)
 
-    variants = [
+    variants = []
+    soft_im = _prep_soft_value(img, scale=scale, border=max(16, border))
+    if soft_im is not None:
+        variants.append((soft_im, False))
+    for v_im in (
         ImageOps.invert(base).point(lambda x: 255 if x > 135 else 0),
         ImageOps.invert(base).point(lambda x: 255 if x > 115 else 0),
         base.point(lambda x: 255 if x > 105 else 0),
         base.point(lambda x: 255 if x > 80 else 0),
-    ]
+    ):
+        variants.append((v_im, border > 0))
     wl_cfg = f" -c tessedit_char_whitelist={whitelist}" if whitelist else ""
     first_nonempty = ""
-    for g in variants:
-        if border > 0:
+    for g, need_border in variants:
+        if need_border:
             g = ImageOps.expand(g, border=border, fill=255)
         for psm in (7, 6):
             txt = pytesseract.image_to_string(g, config=f"--psm {psm}{wl_cfg}").strip()
@@ -234,7 +288,7 @@ def grab_dist_ocr(sct, box, frame=None, validator=None, whitelist=""):
 
 def parse_signal_distance(txt, allow_plain_meters=False):
     """
-    擷取 Signal distance 數字與單位（m / mi）。
+    擷取 Signal distance 數字與單位（m / yd / ft / mi）。
     若無合法數字或為亂碼，回傳 (None, None, None)。
     """
     if not txt:
@@ -245,6 +299,28 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi')
     s = re.sub(r"in\s*[li|](\.\d+)", r"in 1\1", s)
     s = re.sub(r"in(?=\d)", "in ", s)
+    # Normalize 'o' misread for '0' adjacent to digits, decimal point, or distance units (e.g. 'Om' -> '0m', '1Om' -> '10m', 'O.02mi' -> '0.02mi')
+    s = re.sub(r"(?<![a-z])o(?=\s*(?:\.\d|\d|m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", "0", s)
+    s = re.sub(r"(?<=\d)o(?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))|\b)", "0", s)
+    # Normalize leading-dot decimals (e.g. '.05 mi' -> '0.05 mi')
+    s = re.sub(r"(?<![0-9a-z])\.(\d+)", r"0.\1", s)
+    # Common OCR slips on units: 'rn' -> 'm', 'ml'/'m1'/'m|' -> 'mi'
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*rn(?![a-z])", r"\1 m", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*m[l1|](?![a-z])", r"\1 mi", s)
+
+    m_yd = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:yards?|yds?)(?![a-z])", s)
+    if m_yd:
+        val_m = float(m_yd.group(1)) * 0.9144
+        if 0.0 <= val_m <= 5000.0:
+            return val_m / METERS_PER_MILE, "m", val_m
+        return None, None, None
+
+    m_ft = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:feet|ft)(?![a-z])", s)
+    if m_ft:
+        val_m = float(m_ft.group(1)) * 0.3048
+        if 0.0 <= val_m <= 5000.0:
+            return val_m / METERS_PER_MILE, "m", val_m
+        return None, None, None
 
     m_m = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*m(?![a-z])", s)
     if m_m:
@@ -270,19 +346,26 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     m_int = re.search(r"(?<![a-z0-9.])(\d{1,4})(?![a-z0-9.])", s)
     if m_int:
         num = float(m_int.group(1))
+        if num == 0.0:
+            return 0.0, "m", 0.0
         if allow_plain_meters and 0.0 <= num <= 2000.0:
             return num / METERS_PER_MILE, "m", num
-        if 0.0 <= num <= 50.0:
-            return num, "mi", num * METERS_PER_MILE
         return None, None, None
 
     return None, None, None
 
 
 def parse_arrsta_dist(norm_txt):
-    """僅在出現明確進站距離格式（in X.Xmi / in X.X miles / in XXm）時擷取距離，避免雜訊誤觸發"""
+    """僅在出現明確進站距離格式（in X.Xmi / in X.X miles / in XXm / in XXyd）時擷取距離，避免雜訊誤觸發"""
     # Fix common OCR slip where 'in 1.57' becomes 'inl.57' or 'in l.57'
     cleaned = re.sub(r"\bin\s*[li|](\.\d+)", r"in 1\1", norm_txt)
+    m_yd = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*(?:yards?|yds?)(?![a-z])", cleaned)
+    if m_yd:
+        val_yd = float(m_yd.group(1))
+        val_m = val_yd * 0.9144
+        if 0.0 < val_m <= 2000.0:
+            return val_m / METERS_PER_MILE, f"in {val_yd:g}yd"
+
     m_m = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*m(?![a-z])", cleaned)
     if m_m:
         val_m = float(m_m.group(1))

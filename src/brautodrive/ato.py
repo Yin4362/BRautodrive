@@ -121,6 +121,59 @@ def speed_reduction_envelope_mph(
     return v_env * MPS_TO_MPH
 
 
+def resolve_stop_mark_control(
+    *,
+    stop_mark: bool,
+    dist_mi: Optional[float],
+    at_plat: bool,
+    now: float,
+    spd_mph: Optional[float],
+    last_stop_mark_m: Optional[float],
+    last_stop_mark_t: float,
+    nodist_since: float,
+    door_prompt_seen: bool = False,
+    creep_forward: bool = False,
+) -> tuple[Optional[float], bool, bool]:
+    """Resolve effective ``(stop_dist_m, force_stop, eff_no_accel)`` near a stop board.
+
+    Dead-reckons remaining distance from ``last_stop_mark_m`` when distance OCR
+    briefly drops out or disappears close to the board, and prevents acceleration
+    whenever a stop mark is visible without a distance reading or within 45 m.
+    """
+    stop_dist_m: Optional[float] = (dist_mi * MI_TO_M) if (stop_mark and dist_mi is not None) else None
+    force_stop = False
+
+    has_recent_mark = (
+        last_stop_mark_m is not None
+        and last_stop_mark_t > 0.0
+        and (now - last_stop_mark_t) <= 6.0
+    )
+
+    if stop_dist_m is not None:
+        eff_no_accel = stop_dist_m <= 45.0
+    elif has_recent_mark and (stop_mark or (at_plat and last_stop_mark_m <= 60.0) or last_stop_mark_m <= 30.0):
+        elapsed = max(0.0, now - last_stop_mark_t)
+        v_mps = max(0.0, float(spd_mph or 0.0) * MPH_TO_MPS)
+        est_m = max(0.0, last_stop_mark_m - v_mps * elapsed)
+        stop_dist_m = est_m
+        over_nodist = stop_mark and nodist_since > 0.0 and (now - nodist_since) >= 0.5
+        if est_m <= 5.0 or (not stop_mark and est_m <= 20.0) or over_nodist:
+            force_stop = True
+        eff_no_accel = (est_m <= 45.0) or stop_mark or force_stop
+    elif stop_mark:
+        # Stop mark is visible but distance is unreadable -> never accelerate; stop after 0.5s
+        if nodist_since > 0.0 and (now - nodist_since) >= 0.5:
+            force_stop = True
+        eff_no_accel = True
+    else:
+        eff_no_accel = at_plat and door_prompt_seen
+
+    if creep_forward:
+        force_stop = False
+
+    return stop_dist_m, force_stop, eff_no_accel
+
+
 def braking_envelope(
     s_rem_m: float,
     v_mps: float,
@@ -541,14 +594,18 @@ class ATOController:
 
         # Map commanded acceleration to normalized handle position in [-1.0, +1.0]
         if a_cmd >= 0.0:
-            # Include drag compensation for traction side
-            u = _clamp((a_cmd + (0.0 if a_ff >= drag else drag)) / max(0.2, p.a_max_tract), 0.0, 1.0)
-            # Avoid tiny meaningless micro-throttle commands
-            if u < 0.08:
+            if no_accel:
                 u = 0.0
                 regime = "coast"
             else:
-                regime = "tract" if err_v > 1.5 else "cruise"
+                # Include drag compensation for traction side
+                u = _clamp((a_cmd + (0.0 if a_ff >= drag else drag)) / max(0.2, p.a_max_tract), 0.0, 1.0)
+                # Avoid tiny meaningless micro-throttle commands
+                if u < 0.08:
+                    u = 0.0
+                    regime = "coast"
+                else:
+                    regime = "tract" if err_v > 1.5 else "cruise"
         else:
             # Natural drag assists braking, so net brake effort needed is |a_cmd| - drag
             brake_decel_needed = max(0.0, -a_cmd - drag)

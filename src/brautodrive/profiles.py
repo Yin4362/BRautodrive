@@ -64,6 +64,17 @@ class RegionProfile:
     ocr_border: int = 0
     ocr_median_filter: bool = True
 
+    def to_dict(self) -> dict:
+        return {
+            "description": self.description,
+            "reference_size": [int(self.reference_size[0]), int(self.reference_size[1])],
+            "min_dot_area": int(self.min_dot_area),
+            "ocr_scale": int(self.ocr_scale),
+            "ocr_border": int(self.ocr_border),
+            "ocr_median_filter": bool(self.ocr_median_filter),
+            "regions": {k: _xyxy_from_box(v) for k, v in self.regions.items()},
+        }
+
 
 def _profiles_dir() -> str:
     """Locate the project `profiles/` directory (or user config dir if frozen)."""
@@ -93,6 +104,11 @@ def regions_json_path() -> str:
 def slugify_train_id(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
     return slug or "custom_train"
+
+
+def slugify_profile_name(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_-]+", "_", name.lower()).strip("_-")
+    return slug or "custom_region"
 
 
 def load_train_profiles(path: Optional[str] = None) -> tuple[list[TrainProfile], str]:
@@ -149,6 +165,14 @@ def _box_from_xyxy(coords: list[int]) -> dict[str, int]:
     return {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
 
 
+def _xyxy_from_box(box: dict[str, int]) -> list[int]:
+    x1 = int(box["left"])
+    y1 = int(box["top"])
+    x2 = x1 + int(box["width"])
+    y2 = y1 + int(box["height"])
+    return [x1, y1, x2, y2]
+
+
 def load_region_profiles(path: Optional[str] = None) -> tuple[dict[str, RegionProfile], str]:
     """Return (profiles_by_name, platform_default_name)."""
     p = path or regions_json_path()
@@ -191,3 +215,76 @@ def load_region_profiles(path: Optional[str] = None) -> tuple[dict[str, RegionPr
     if default_name not in profiles:
         default_name = next(iter(profiles))
     return profiles, default_name
+
+
+def _read_region_defaults(path: str) -> tuple[Optional[str], Optional[str]]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("default_linux"), data.get("default_win32")
+    except (OSError, ValueError):
+        return None, None
+
+
+def save_region_profiles(
+    profiles: dict[str, RegionProfile],
+    default_linux: Optional[str] = None,
+    default_win32: Optional[str] = None,
+    path: Optional[str] = None,
+) -> str:
+    """Persist region profiles back to `profiles/regions.json`."""
+    p = path or regions_json_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    prev_linux, prev_win32 = _read_region_defaults(p)
+    fallback = next(iter(profiles)) if profiles else "sober_1080p_windowed"
+
+    eff_linux = default_linux or prev_linux or fallback
+    eff_win32 = default_win32 or prev_win32 or fallback
+    if profiles:
+        if eff_linux not in profiles:
+            eff_linux = fallback
+        if eff_win32 not in profiles:
+            eff_win32 = fallback
+
+    payload = {
+        "default_linux": eff_linux,
+        "default_win32": eff_win32,
+        "profiles": {name: prof.to_dict() for name, prof in profiles.items()},
+    }
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    return p
+
+
+def upsert_region_profile(
+    profile: RegionProfile,
+    set_as_default: bool = False,
+    path: Optional[str] = None,
+) -> tuple[dict[str, RegionProfile], str]:
+    """Add or update a region profile in `profiles/regions.json`."""
+    p = path or regions_json_path()
+    profiles, default_name = load_region_profiles(p)
+    profiles[profile.name] = profile
+    def_linux = profile.name if (set_as_default and sys.platform == "linux") else None
+    def_win32 = profile.name if (set_as_default and sys.platform != "linux") else None
+    save_region_profiles(profiles, default_linux=def_linux, default_win32=def_win32, path=p)
+    if set_as_default:
+        default_name = profile.name
+    return profiles, default_name
+
+
+def delete_region_profile(
+    name: str,
+    path: Optional[str] = None,
+) -> tuple[dict[str, RegionProfile], str]:
+    """Delete a region profile from `profiles/regions.json` (refuses deleting the last one)."""
+    p = path or regions_json_path()
+    profiles, _ = load_region_profiles(p)
+    if name not in profiles:
+        raise KeyError(f"Unknown region profile: {name}")
+    if len(profiles) <= 1:
+        raise ValueError("Cannot delete the last remaining region profile")
+    del profiles[name]
+    save_region_profiles(profiles, path=p)
+    return load_region_profiles(p)

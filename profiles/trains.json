@@ -117,6 +117,29 @@
       "brake_full_range_ms": 755,
       "power_delay_ms": 50,
       "brake_delay_ms": 50
+    },
+    {
+      "id": "class_387_377",
+      "name": "Class 387/377",
+      "control_mode": "combined",
+      "power_notches": 4,
+      "brake_notches": 3,
+      "notched_power": true,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50,
+      "brake_curve": {
+        "low": {
+          "a_max": 0.9344,
+          "samples": 22
+        },
+        "mid": {
+          "a_max": 0.5968,
+          "samples": 30
+        }
+      }
     }
   ]
 }

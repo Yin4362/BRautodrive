@@ -1,0 +1,202 @@
+"""Headless unit tests for region profile persistence and RegionEditor geometry/preview logic."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
+
+from brautodrive.profiles import (
+    RegionProfile,
+    delete_region_profile,
+    load_region_profiles,
+    save_region_profiles,
+    slugify_profile_name,
+    upsert_region_profile,
+)
+from brautodrive.region_editor import (
+    CanvasViewport,
+    REQUIRED_REGION_KEYS,
+    apply_move,
+    apply_resize,
+    evaluate_region_preview,
+    hit_test_box,
+    normalize_box,
+    scale_regions_to_size,
+    validate_profile_regions,
+)
+
+
+def _sample_regions() -> dict[str, dict[str, int]]:
+    return {
+        key: {"left": 10 + i * 20, "top": 20, "width": 50, "height": 25}
+        for i, key in enumerate(REQUIRED_REGION_KEYS)
+    }
+
+
+class TestRegionProfilePersistence(unittest.TestCase):
+    def test_roundtrip_save_upsert_and_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "regions.json")
+            p1 = RegionProfile(
+                name="test_1080p",
+                description="Test 1080p",
+                reference_size=(1920, 1080),
+                regions=_sample_regions(),
+                min_dot_area=6,
+                ocr_scale=4,
+                ocr_border=16,
+                ocr_median_filter=False,
+            )
+            save_region_profiles({"test_1080p": p1}, default_linux="test_1080p", default_win32="test_1080p", path=path)
+
+            loaded, default_name = load_region_profiles(path)
+            self.assertEqual(default_name, "test_1080p")
+            self.assertIn("test_1080p", loaded)
+            self.assertEqual(loaded["test_1080p"].reference_size, (1920, 1080))
+            self.assertEqual(loaded["test_1080p"].regions["now_speed"], p1.regions["now_speed"])
+            self.assertEqual(loaded["test_1080p"].ocr_border, 16)
+            self.assertFalse(loaded["test_1080p"].ocr_median_filter)
+
+            # Upsert a second profile and set as default
+            p2 = RegionProfile(
+                name="test_1440p",
+                description="Test 1440p",
+                reference_size=(2560, 1440),
+                regions=_sample_regions(),
+            )
+            profiles, new_default = upsert_region_profile(p2, set_as_default=True, path=path)
+            self.assertEqual(set(profiles.keys()), {"test_1080p", "test_1440p"})
+            self.assertEqual(new_default, "test_1440p")
+
+            # Verify JSON uses [x1, y1, x2, y2] format
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            box = p2.regions["depart"]
+            self.assertEqual(
+                raw["profiles"]["test_1440p"]["regions"]["depart"],
+                [box["left"], box["top"], box["left"] + box["width"], box["top"] + box["height"]],
+            )
+
+            # Delete default profile -> default falls back to remaining profile
+            profiles_after, fallback_default = delete_region_profile("test_1440p", path=path)
+            self.assertEqual(list(profiles_after.keys()), ["test_1080p"])
+            self.assertEqual(fallback_default, "test_1080p")
+
+            # Refuses to delete last profile
+            with self.assertRaises(ValueError):
+                delete_region_profile("test_1080p", path=path)
+
+    def test_slugify_profile_name(self):
+        self.assertEqual(slugify_profile_name("Win 1440p (Borderless)"), "win_1440p_borderless")
+        self.assertEqual(slugify_profile_name("   "), "custom_region")
+
+
+class TestRegionEditorGeometry(unittest.TestCase):
+    def test_viewport_roundtrip_and_zoom_at_cursor(self):
+        vp = CanvasViewport(1920, 1080)
+        vp.fit_to_canvas(960, 540, margin=0)
+        self.assertAlmostEqual(vp.zoom, 0.5)
+        cx, cy = vp.image_to_canvas(400, 300)
+        ix, iy = vp.canvas_to_image(cx, cy)
+        self.assertAlmostEqual(ix, 400.0)
+        self.assertAlmostEqual(iy, 300.0)
+
+        # Zooming at (200, 150) keeps the image coordinate under (200, 150) fixed
+        before = vp.canvas_to_image(200, 150)
+        vp.zoom_at(200, 150, 2.5)
+        after = vp.canvas_to_image(200, 150)
+        self.assertAlmostEqual(before[0], after[0], places=6)
+        self.assertAlmostEqual(before[1], after[1], places=6)
+
+    def test_normalize_box_clamping_and_min_size(self):
+        # Inverted drag
+        box = normalize_box(200, 150, 100, 50, img_w=1920, img_h=1080)
+        self.assertEqual(box, {"left": 100, "top": 50, "width": 100, "height": 100})
+
+        # Out-of-bounds clamping
+        clamped = normalize_box(-20, -10, 2000, 1200, img_w=1920, img_h=1080)
+        self.assertEqual(clamped, {"left": 0, "top": 0, "width": 1920, "height": 1080})
+
+        # Too small -> None
+        self.assertIsNone(normalize_box(50, 50, 51, 51, img_w=1920, img_h=1080, min_size=2))
+
+    def test_scale_regions_to_size(self):
+        src_regs = {"now_speed": {"left": 100, "top": 200, "width": 50, "height": 20}}
+        scaled = scale_regions_to_size(src_regs, (1920, 1080), (3840, 2160))
+        self.assertEqual(scaled["now_speed"], {"left": 200, "top": 400, "width": 100, "height": 40})
+
+    def test_hit_test_handles_move_and_draw(self):
+        boxes = {
+            "outer": (10.0, 10.0, 200.0, 200.0),
+            "inner": (50.0, 50.0, 90.0, 90.0),
+        }
+        # Handle on selected box
+        act, key, handle = hit_test_box(50.0, 50.0, boxes, selected_key="inner")
+        self.assertEqual((act, key, handle), ("resize", "inner", "nw"))
+
+        # Interior prefers smaller box when neither is selected
+        act, key, handle = hit_test_box(70.0, 70.0, boxes, selected_key=None)
+        self.assertEqual((act, key, handle), ("move", "inner", None))
+
+        # Empty space -> draw
+        act, key, handle = hit_test_box(300.0, 300.0, boxes, selected_key="inner")
+        self.assertEqual((act, key, handle), ("draw", None, None))
+
+    def test_apply_move_and_resize(self):
+        orig = {"left": 100, "top": 100, "width": 40, "height": 20}
+        moved = apply_move(orig, -150, 50, img_w=200, img_h=200)
+        self.assertEqual(moved, {"left": 0, "top": 150, "width": 40, "height": 20})
+
+        resized_se = apply_resize(orig, "se", 15, 10, img_w=200, img_h=200)
+        self.assertEqual(resized_se, {"left": 100, "top": 100, "width": 55, "height": 30})
+
+        resized_nw = apply_resize(orig, "nw", 10, 5, img_w=200, img_h=200)
+        self.assertEqual(resized_nw, {"left": 110, "top": 105, "width": 30, "height": 15})
+
+
+class TestRegionValidationAndPreview(unittest.TestCase):
+    def test_validate_profile_regions(self):
+        regs = _sample_regions()
+        self.assertEqual(validate_profile_regions(regs), [])
+        del regs["now_speed"]
+        self.assertEqual(validate_profile_regions(regs), ["now_speed"])
+
+    def test_evaluate_signal_and_throttle_preview(self):
+        prof = RegionProfile(
+            name="p",
+            description="p",
+            reference_size=(1920, 1080),
+            regions=_sample_regions(),
+            min_dot_area=6,
+        )
+
+        # Synthetic green signal dot
+        sig_img = Image.new("RGB", (70, 70), (20, 20, 20))
+        ImageDraw.Draw(sig_img).ellipse((25, 25, 40, 40), fill=(40, 220, 60))
+        sig_res = evaluate_region_preview("signal", sig_img, prof)
+        self.assertIn("G:1", sig_res)
+        self.assertIn("StopMark: False", sig_res)
+
+        # Synthetic throttle bar near top (high power)
+        thr_img = Image.new("RGB", (70, 115), (30, 30, 30))
+        ImageDraw.Draw(thr_img).rectangle((56, 15, 68, 22), fill=(220, 30, 30))
+        thr_res = evaluate_region_preview("throttle_gauge", thr_img, prof)
+        self.assertIn("Throttle: +", thr_res)
+
+    def test_evaluate_ocr_handles_exception_gracefully(self):
+        prof = RegionProfile(name="p", description="p", reference_size=(1920, 1080), regions=_sample_regions())
+        img = Image.new("RGB", (60, 20), (0, 0, 0))
+        with patch("brautodrive.region_editor.ocr_img", side_effect=RuntimeError("tesseract missing")):
+            res = evaluate_region_preview("depart", img, prof)
+        self.assertIn("OCR 錯誤", res)
+        self.assertIn("tesseract missing", res)
+
+
+if __name__ == "__main__":
+    unittest.main()

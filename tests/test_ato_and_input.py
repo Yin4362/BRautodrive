@@ -467,6 +467,148 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertEqual(deb.update(15, False), (90, False))
         self.assertEqual(deb.update(15, False), (15, False))
 
+    def test_stop_mark_detects_yellow_board_and_thin_white_border_board(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from brautodrive.ocr import has_stop_mark
+
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 13)
+        except Exception:
+            font = ImageFont.load_default()
+
+        # Yellow square car stop board with black numeral "4"
+        img_y_board = Image.new("RGB", (73, 70), (40, 42, 48))
+        dy = ImageDraw.Draw(img_y_board)
+        dy.rectangle((22, 16, 50, 44), fill=(235, 205, 40), outline=(15, 15, 18), width=2)
+        dy.text((31, 23), "4", fill=(15, 15, 18), font=font)
+        self.assertTrue(has_stop_mark(img_y_board))
+
+        # Black square with thin 1px white border and white "S" (standard UK car stop board)
+        img_blk_s = Image.new("RGB", (73, 70), (40, 42, 48))
+        db = ImageDraw.Draw(img_blk_s)
+        db.rectangle((24, 18, 48, 42), fill=(15, 15, 18), outline=(225, 225, 225), width=1)
+        db.text((31, 23), "S", fill=(225, 225, 225), font=font)
+        self.assertTrue(has_stop_mark(img_blk_s))
+
+        # Single yellow circular signal must still NOT trigger stop mark
+        img_single_y = Image.new("RGB", (73, 70), (40, 42, 48))
+        ImageDraw.Draw(img_single_y).ellipse((26, 26, 46, 46), fill=(217, 199, 98))
+        self.assertFalse(has_stop_mark(img_single_y))
+
+    def test_parse_signal_distance_short_range_units_and_ocr_slips(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from brautodrive.ocr import ocr_dist_variants, parse_signal_distance
+
+        # Yards and feet support
+        mi_yd, unit_yd, m_yd = parse_signal_distance("25 yds")
+        self.assertEqual(unit_yd, "m")
+        self.assertAlmostEqual(m_yd, 25 * 0.9144, places=2)
+        self.assertAlmostEqual(mi_yd, (25 * 0.9144) / 1609.344, places=4)
+
+        _, unit_yd2, m_yd2 = parse_signal_distance("in 10 yd")
+        self.assertEqual(unit_yd2, "m")
+        self.assertAlmostEqual(m_yd2, 10 * 0.9144, places=2)
+
+        # Leading-dot decimal miles and OCR slips ('ml' -> 'mi', 'rn' -> 'm')
+        mi_dot, unit_dot, _ = parse_signal_distance(".05 mi")
+        self.assertEqual(unit_dot, "mi")
+        self.assertAlmostEqual(mi_dot, 0.05, places=4)
+
+        mi_ml, unit_ml, _ = parse_signal_distance("0.02ml")
+        self.assertEqual(unit_ml, "mi")
+        self.assertAlmostEqual(mi_ml, 0.02, places=4)
+
+        _, unit_rn, m_rn = parse_signal_distance("15rn")
+        self.assertEqual(unit_rn, "m")
+        self.assertAlmostEqual(m_rn, 15.0, places=2)
+
+        # Bare integer without unit must NOT be misparsed as miles when allow_plain_meters=False
+        self.assertEqual(parse_signal_distance("15", allow_plain_meters=False), (None, None, None))
+        _, unit_pm, m_pm = parse_signal_distance("15", allow_plain_meters=True)
+        self.assertEqual(unit_pm, "m")
+        self.assertAlmostEqual(m_pm, 15.0, places=2)
+
+        # OCR on "0 m" and "25 yds" in 73x20 dark box
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 12)
+        except Exception:
+            font = ImageFont.load_default()
+        wl = "0123456789.inmlesydftOoYDMILES"
+        for txt, exp_m in (("0 m", 0.0), ("5 m", 5.0), ("25 yds", 25 * 0.9144)):
+            im = Image.new("RGB", (73, 20), (40, 42, 48))
+            ImageDraw.Draw(im).text((8, 3), txt, fill=(235, 235, 240), font=font)
+            raw = ocr_dist_variants(
+                im,
+                validator=lambda t: parse_signal_distance(t, allow_plain_meters=True)[0] is not None,
+                whitelist=wl,
+            )
+            _, _, got_m = parse_signal_distance(raw, allow_plain_meters=True)
+            self.assertIsNotNone(got_m, f"Failed to OCR/parse {txt!r} -> {raw!r}")
+            self.assertAlmostEqual(got_m, exp_m, delta=1.5)
+
+    def test_no_accel_never_commands_positive_handle_and_close_stop_mark_never_accelerates(self) -> None:
+        from brautodrive.ato import resolve_stop_mark_control
+
+        # High speed + no_accel=True must never return positive throttle (even with drag)
+        ato = ATOController()
+        dec = ato.step(now_speed_mph=90, target_speed_mph=100, now_t=1.0, no_accel=True)
+        self.assertLessEqual(dec.handle, 0.0)
+
+        # Scenario 1: Stop mark was at 12m 0.5s ago, train moving 6 mph, distance OCR drops out ->
+        # must dead-reckon (~10.7m), block acceleration, and NOT accelerate to 15 mph!
+        stop_dist_m, force_stop, eff_no_accel = resolve_stop_mark_control(
+            stop_mark=True,
+            dist_mi=None,
+            at_plat=True,
+            now=10.5,
+            spd_mph=6.0,
+            last_stop_mark_m=12.0,
+            last_stop_mark_t=10.0,
+            nodist_since=10.3,
+        )
+        self.assertIsNotNone(stop_dist_m)
+        self.assertLess(stop_dist_m, 12.0)
+        self.assertTrue(eff_no_accel)
+        dec2 = ato.step(
+            now_speed_mph=6,
+            target_speed_mph=15,
+            now_t=10.5,
+            force_stop=force_stop,
+            no_accel=eff_no_accel,
+            stop_dist_m=stop_dist_m,
+            at_plat=True,
+            stop_mark=True,
+        )
+        self.assertLessEqual(dec2.handle, 0.0, f"Accelerated near stop board: {dec2}")
+
+        # Scenario 2: Stop mark was at 8m 2.5s ago at 8 mph -> dead-reckoned distance <= 0 -> force_stop!
+        stop_dist_m3, force_stop3, eff_no_accel3 = resolve_stop_mark_control(
+            stop_mark=False,
+            dist_mi=None,
+            at_plat=True,
+            now=12.5,
+            spd_mph=8.0,
+            last_stop_mark_m=8.0,
+            last_stop_mark_t=10.0,
+            nodist_since=0.0,
+        )
+        self.assertTrue(force_stop3)
+        self.assertTrue(eff_no_accel3)
+
+        # Scenario 3: Stop mark visible with unknown distance and no prior reading -> never accelerate!
+        stop_dist_m4, force_stop4, eff_no_accel4 = resolve_stop_mark_control(
+            stop_mark=True,
+            dist_mi=None,
+            at_plat=False,
+            now=10.2,
+            spd_mph=10.0,
+            last_stop_mark_m=None,
+            last_stop_mark_t=0.0,
+            nodist_since=10.0,
+        )
+        self.assertIsNone(stop_dist_m4)
+        self.assertTrue(eff_no_accel4)
+
 
 if __name__ == "__main__":
     unittest.main()
