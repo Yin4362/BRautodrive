@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import os
 import sys
 import threading
 import tkinter as tk
@@ -15,6 +16,7 @@ from PIL import Image, ImageTk
 from .capture import FrameCapturer, create_capturer
 from .config import MAX_LIMIT, MIN_LIMIT
 from .ocr import (
+    classify_remind_ui,
     count_dots,
     has_color,
     has_stop_mark,
@@ -24,12 +26,15 @@ from .ocr import (
     parse_arrsta_dist,
     parse_signal_distance,
     read_throttle_bar,
+    read_two_handle_brake_bar,
+    read_two_handle_power_bar,
 )
 from .platform_win import configure_tesseract, setup_windows_environment
 from .profiles import (
     RegionProfile,
     delete_region_profile,
     load_region_profiles,
+    regions_json_path,
     slugify_profile_name,
     upsert_region_profile,
 )
@@ -58,14 +63,16 @@ REGION_SPECS: tuple[RegionSpec, ...] = (
     RegionSpec("depart", "Depart / Pass 標頭", "#38bdf8", True, "ocr_text"),
     RegionSpec("expt_depart", "預計出發 (Expt.)", "#60a5fa", True, "ocr_text"),
     RegionSpec("target_hm", "表定出發 (Target)", "#818cf8", True, "ocr_text"),
-    RegionSpec("current_hms", "遊戲時間 (Clock)", "#a78bfa", True, "ocr_text"),
+    RegionSpec("current_hms", "遊戲時間 (Clock)", "#a78bfa", True, "ocr_clock"),
     RegionSpec("remindUI", "提示橫幅 (AWS/門)", "#f472b6", True, "ocr_remind"),
     RegionSpec("now_speed", "目前速度 (Now Speed)", "#34d399", True, "ocr_speed"),
     RegionSpec("speed_limit", "速限 (Speed Limit)", "#facc15", True, "ocr_limit"),
     RegionSpec("arrsta", "下站距離 (Next Stop)", "#fb923c", True, "ocr_arrsta"),
     RegionSpec("signal", "號誌/停車標 (Signal)", "#f87171", True, "signal"),
     RegionSpec("distance", "號誌距離 (Distance)", "#fbbf24", True, "ocr_dist"),
-    RegionSpec("throttle_gauge", "油門條 (Throttle, 選填)", "#c084fc", False, "throttle"),
+    RegionSpec("throttle_gauge", "單手柄油門條 (Throttle, 選填)", "#c084fc", False, "throttle"),
+    RegionSpec("brake_gauge", "雙手柄煞車條 (Brake, 選填)", "#e879f9", False, "two_handle_brake"),
+    RegionSpec("power_gauge", "雙手柄動力條 (Power, 選填)", "#2dd4bf", False, "two_handle_power"),
 )
 
 REGION_SPEC_MAP: dict[str, RegionSpec] = {spec.key: spec for spec in REGION_SPECS}
@@ -227,8 +234,21 @@ def hit_test_box(
     """
     if selected_key and selected_key in boxes_canvas:
         x1, y1, x2, y2 = boxes_canvas[selected_key]
-        for hname, (hx, hy) in handle_positions(x1, y1, x2, y2).items():
-            if abs(cx - hx) <= handle_px and abs(cy - hy) <= handle_px:
+        bw = max(0.0, x2 - x1)
+        bh = max(0.0, y2 - y1)
+        inside_box = x1 < cx < x2 and y1 < cy < y2
+        # For small boxes at low zoom, shrink the interior handle hit radius so the
+        # center remains draggable for moving while exterior grabs still resize easily.
+        eff_px = min(handle_px, max(2.0, min(bw, bh) * 0.25)) if inside_box else handle_px
+        positions = handle_positions(x1, y1, x2, y2)
+        # Check corners first, then edge midpoints (skip cramped edge handles inside tiny boxes)
+        for hname in ("nw", "ne", "sw", "se", "n", "s", "e", "w"):
+            if inside_box and hname in ("n", "s") and bh < handle_px * 2.5:
+                continue
+            if inside_box and hname in ("e", "w") and bw < handle_px * 2.5:
+                continue
+            hx, hy = positions[hname]
+            if abs(cx - hx) <= eff_px and abs(cy - hy) <= eff_px:
                 return "resize", selected_key, hname
 
     # Check interior hits; prefer selected_key, then smallest area box
@@ -327,6 +347,18 @@ def evaluate_region_preview(key: str, crop_img: Image.Image, profile: RegionProf
                 return "Throttle: 未偵測到紅色油門條"
             return f"Throttle: {pos:+.2f} ({pos * 100:+.0f}%)"
 
+        if mode == "two_handle_brake":
+            pos = read_two_handle_brake_bar(crop_img)
+            if pos is None:
+                return "Brake: 未偵測到紅色煞車條"
+            return f"Brake: {pos * 100:.0f}% ({pos:.2f})"
+
+        if mode == "two_handle_power":
+            pos = read_two_handle_power_bar(crop_img)
+            if pos is None:
+                return "Power: 未偵測到動力條"
+            return f"Power: {pos * 100:.0f}% ({pos:.2f})"
+
         if mode == "ocr_speed":
             val, raw = ocr_speed_digits(
                 crop_img,
@@ -368,7 +400,15 @@ def evaluate_region_preview(key: str, crop_img: Image.Image, profile: RegionProf
 
         if mode == "ocr_remind":
             raw = ocr_img(crop_img, psm=6, inv=True, **okw)
-            return f"Remind: {raw!r}" if raw else "Remind: (空白)"
+            if not raw:
+                return "Remind: (空白)"
+            flags = [k for k, v in classify_remind_ui(raw).items() if v]
+            flag_txt = f"  [{', '.join(flags)}]" if flags else ""
+            return f"Remind: {raw!r}{flag_txt}"
+
+        if mode == "ocr_clock":
+            raw = ocr_img(crop_img, "0123456789:", psm=7, inv=inv_txt, **okw)
+            return f"Clock: {raw!r}" if raw else "Clock: (空白)"
 
         raw = ocr_img(crop_img, psm=7, inv=inv_txt, **okw)
         return f"OCR: {raw!r}" if raw else "OCR: (空白)"
@@ -387,9 +427,10 @@ class RegionEditorWindow:
         initial_image: Optional[Image.Image] = None,
         on_saved: Optional[Callable[[dict[str, RegionProfile], str], None]] = None,
         profiles_path: Optional[str] = None,
+        standalone: bool = False,
     ):
         self.master = master
-        self.is_standalone = isinstance(master, tk.Tk)
+        self.is_standalone = bool(standalone)
         self.win = master if self.is_standalone else tk.Toplevel(master)
         self.win.title("BRautodrive — 畫面區域編輯器 (Region Editor)")
         self.win.geometry("1280x800")
@@ -427,8 +468,15 @@ class RegionEditorWindow:
         self._drag_start_img: tuple[float, float] = (0.0, 0.0)
         self._drag_orig_box: Optional[dict[str, int]] = None
         self._drag_orig_pan: tuple[float, float] = (0.0, 0.0)
+        self._drag_pre_snapshot: Optional[dict[str, dict[str, int]]] = None
+        self._drag_pre_dirty: bool = False
+        self._drag_changed: bool = False
         self._space_held: bool = False
         self._syncing_spinboxes: bool = False
+        self._loading_profile: bool = False
+        self._needs_fit: bool = True
+        self._undo_stack: list[dict[str, dict[str, int]]] = []
+        self._redo_stack: list[dict[str, dict[str, int]]] = []
         self._ocr_seq: int = 0
         self._ocr_after_id: Optional[str] = None
         self._closed: bool = False
@@ -442,7 +490,8 @@ class RegionEditorWindow:
             if snap is not None:
                 self.set_image(snap)
         elif self.image is not None:
-            self.win.after(50, self._fit_view)
+            self._needs_fit = True
+            self.win.after(50, self._fit_if_needed)
 
         self.win.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -465,21 +514,21 @@ class RegionEditorWindow:
             textvariable=self.profile_var,
             values=list(self.profiles.keys()),
             state="readonly",
-            width=22,
+            width=18,
         )
         self.profile_cb.pack(side=tk.LEFT, padx=(4, 6))
         self.profile_cb.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
         self._btn(tb, "+ 新增", self._new_profile, bg="#0284c7").pack(side=tk.LEFT, padx=2)
         self._btn(tb, "複製", self._clone_profile).pack(side=tk.LEFT, padx=2)
-        self._btn(tb, "刪除", self._delete_profile, bg="#7f1d1d").pack(side=tk.LEFT, padx=(2, 10))
+        self._btn(tb, "刪除", self._delete_profile, bg="#7f1d1d").pack(side=tk.LEFT, padx=(2, 8))
 
-        ttk.Separator(tb, orient="vertical").pack(side=tk.LEFT, fill="y", padx=6)
+        ttk.Separator(tb, orient="vertical").pack(side=tk.LEFT, fill="y", padx=5)
 
-        self._btn(tb, "抓取畫面 (Grab)", self._grab_frame, bg="#0d9488").pack(side=tk.LEFT, padx=2)
-        self._btn(tb, "載入圖片 (Load)", self._load_image_file).pack(side=tk.LEFT, padx=2)
+        self._btn(tb, "抓取畫面", self._grab_frame, bg="#0d9488").pack(side=tk.LEFT, padx=2)
+        self._btn(tb, "載入圖片", self._load_image_file).pack(side=tk.LEFT, padx=2)
 
-        self.scale_btn = self._btn(tb, "依解析度縮放區域", self._scale_to_image, bg="#b45309")
+        self.scale_btn = self._btn(tb, "依解析度縮放", self._scale_to_image, bg="#b45309")
         # Shown dynamically when image size != reference_size
 
         # Right side of toolbar: zoom & cursor readout
@@ -508,8 +557,8 @@ class RegionEditorWindow:
 
         # Hint bar below canvas
         hint = (
-            "左鍵拖曳空白處/Shift+拖曳: 繪製區域 | 拖曳框內: 移動 | 拖曳控點: 縮放 | "
-            "滾輪: 縮放畫面 | 右鍵/中鍵/Space+拖曳: 平移 | 方向鍵: 微調 1px (Shift: 5px, Ctrl: 改大小)"
+            "左鍵拖曳空白/Shift+拖曳: 繪製 | 拖曳框內: 移動 | 控點: 縮放 | Esc: 取消拖曳 | "
+            "滾輪: 縮放 | 右/中/Space+拖曳: 平移 | 方向鍵: 微調 (Shift:5px, Ctrl:改大小) | Ctrl+Z/Y: 復原/重做 | Ctrl+S: 儲存"
         )
         tk.Label(canvas_wrap, text=hint, font=(UI_FONT, 8), bg=BG_DARK, fg=FG_MUTED, anchor="w").grid(
             row=1, column=0, sticky="ew", pady=(4, 0)
@@ -522,16 +571,17 @@ class RegionEditorWindow:
         side_outer.rowconfigure(0, weight=1)
         side_outer.columnconfigure(0, weight=1)
 
-        side_canvas = tk.Canvas(side_outer, bg=BG_CARD, highlightthickness=0, width=338)
-        side_scroll = ttk.Scrollbar(side_outer, orient="vertical", command=side_canvas.yview)
-        side_canvas.configure(yscrollcommand=side_scroll.set)
-        side_canvas.grid(row=0, column=0, sticky="nsew")
+        self._side_canvas = tk.Canvas(side_outer, bg=BG_CARD, highlightthickness=0, width=338)
+        side_scroll = ttk.Scrollbar(side_outer, orient="vertical", command=self._side_canvas.yview)
+        self._side_canvas.configure(yscrollcommand=side_scroll.set)
+        self._side_canvas.grid(row=0, column=0, sticky="nsew")
         side_scroll.grid(row=0, column=1, sticky="ns")
 
-        side = tk.Frame(side_canvas, bg=BG_CARD, padx=10, pady=8)
-        side_win_id = side_canvas.create_window((0, 0), window=side, anchor="nw")
-        side.bind("<Configure>", lambda _e: side_canvas.configure(scrollregion=side_canvas.bbox("all")))
-        side_canvas.bind("<Configure>", lambda e: side_canvas.itemconfigure(side_win_id, width=e.width))
+        side = tk.Frame(self._side_canvas, bg=BG_CARD, padx=10, pady=8)
+        side_win_id = self._side_canvas.create_window((0, 0), window=side, anchor="nw")
+        side.bind("<Configure>", lambda _e: self._side_canvas.configure(scrollregion=self._side_canvas.bbox("all")))
+        self._side_canvas.bind("<Configure>", lambda e: self._side_canvas.itemconfigure(side_win_id, width=e.width))
+        self._side_frame = side
 
         # 1. Profile Metadata
         self._section_label(side, "設定檔資訊 (Profile)").pack(anchor="w")
@@ -573,6 +623,11 @@ class RegionEditorWindow:
             font=(UI_FONT, 8),
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
+        for var in (self.name_var, self.desc_var, self.set_default_var):
+            var.trace_add("write", lambda *_a: self._on_meta_changed(ref_changed=False))
+        for var in (self.ref_w_var, self.ref_h_var):
+            var.trace_add("write", lambda *_a: self._on_meta_changed(ref_changed=True))
+
         # 2. Region List
         reg_hdr = tk.Frame(side, bg=BG_CARD)
         reg_hdr.pack(fill="x", pady=(4, 2))
@@ -598,7 +653,13 @@ class RegionEditorWindow:
 
         # 3. Manual Coordinate Spinboxes
         self.sel_label_var = tk.StringVar(value="")
-        self._section_label(side, "座標微調 (x1, y1, x2, y2)").pack(anchor="w")
+        self.sel_size_var = tk.StringVar(value="")
+        coord_hdr = tk.Frame(side, bg=BG_CARD)
+        coord_hdr.pack(fill="x")
+        self._section_label(coord_hdr, "座標微調 (x1, y1, x2, y2)").pack(side=tk.LEFT)
+        tk.Label(coord_hdr, textvariable=self.sel_size_var, font=(MONO_FONT, 8), bg=BG_CARD, fg=FG_MUTED).pack(
+            side=tk.RIGHT
+        )
         tk.Label(side, textvariable=self.sel_label_var, font=(UI_FONT, 8), bg=BG_CARD, fg="#38bdf8").pack(anchor="w", pady=(0, 3))
 
         coord_grid = tk.Frame(side, bg=BG_CARD)
@@ -670,19 +731,22 @@ class RegionEditorWindow:
         ).pack(fill="x", pady=(0, 8))
 
         # 5. OCR Tuning Parameters
-        self._section_label(side, "OCR / 號誌參數 (Tuning)").pack(anchor="w")
+        self._section_label(side, "OCR / 號誌 / 雙手柄參數 (Tuning)").pack(anchor="w")
         tune = tk.Frame(side, bg=BG_CARD)
         tune.pack(fill="x", pady=(3, 8))
         self.ocr_scale_var = tk.StringVar(value="3")
         self.ocr_border_var = tk.StringVar(value="0")
         self.min_dot_var = tk.StringVar(value="16")
+        self.two_handle_shift_var = tk.StringVar(value="0")
         self.median_var = tk.BooleanVar(value=True)
+        self.preview_2h_var = tk.BooleanVar(value=False)
 
         for row_i, (lbl_txt, var, lo, hi) in enumerate(
             (
                 ("ocr_scale", self.ocr_scale_var, 1, 8),
                 ("ocr_border", self.ocr_border_var, 0, 64),
                 ("min_dot_area", self.min_dot_var, 1, 200),
+                ("two_handle_shift_x", self.two_handle_shift_var, -500, 500),
             )
         ):
             tk.Label(tune, text=lbl_txt, font=(MONO_FONT, 8), bg=BG_CARD, fg=FG_MUTED).grid(
@@ -716,7 +780,22 @@ class RegionEditorWindow:
             activebackground=BG_CARD,
             activeforeground=FG_MAIN,
             font=(MONO_FONT, 8),
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(3, 0))
+
+        tk.Checkbutton(
+            tune,
+            text="預覽雙手柄偏移 (2H Ghost Overlay)",
+            variable=self.preview_2h_var,
+            command=self._redraw,
+            bg=BG_CARD,
+            fg="#e879f9",
+            selectcolor=BG_BTN,
+            activebackground=BG_CARD,
+            activeforeground="#e879f9",
+            font=(UI_FONT, 8),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        self._bind_sidebar_wheel(side_outer)
 
         # --- Footer actions (pinned at bottom of sidebar) ---
         footer = tk.Frame(side_outer, bg=BG_CARD, padx=10, pady=8)
@@ -767,8 +846,82 @@ class RegionEditorWindow:
     def _section_label(self, parent: tk.Misc, text: str) -> tk.Label:
         return tk.Label(parent, text=text, font=(UI_FONT, 9, "bold"), bg=BG_CARD, fg=FG_MAIN)
 
+    def _bind_sidebar_wheel(self, root_widget: tk.Misc) -> None:
+        def _scroll_sidebar(delta_units: int) -> None:
+            self._side_canvas.yview_scroll(delta_units, "units")
+
+        def _on_wheel(event) -> None:
+            if isinstance(event.widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox)):
+                return
+            step = -1 if event.delta > 0 else 1
+            _scroll_sidebar(step)
+
+        def _on_btn4(event) -> None:
+            if isinstance(event.widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox)):
+                return
+            _scroll_sidebar(-2)
+
+        def _on_btn5(event) -> None:
+            if isinstance(event.widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox)):
+                return
+            _scroll_sidebar(2)
+
+        def _attach(widget: tk.Misc) -> None:
+            if not isinstance(widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox)):
+                widget.bind("<MouseWheel>", _on_wheel, add="+")
+                widget.bind("<Button-4>", _on_btn4, add="+")
+                widget.bind("<Button-5>", _on_btn5, add="+")
+            for child in widget.winfo_children():
+                _attach(child)
+
+        _attach(root_widget)
+
+    def _is_text_widget_focused(self) -> bool:
+        return isinstance(
+            self.win.focus_get(),
+            (tk.Entry, tk.Spinbox, ttk.Entry, ttk.Spinbox, ttk.Combobox),
+        )
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self.dirty = bool(dirty)
+        suffix = " *" if self.dirty else ""
+        self.win.title(f"BRautodrive — 畫面區域編輯器 (Region Editor){suffix}")
+
+    def _push_undo_state(self, snapshot: Optional[dict[str, dict[str, int]]] = None) -> None:
+        snap = copy.deepcopy(self.working_profile.regions if snapshot is None else snapshot)
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _undo(self, _event=None) -> None:
+        if self._is_text_widget_focused() or not self._undo_stack:
+            return
+        self._redo_stack.append(copy.deepcopy(self.working_profile.regions))
+        self.working_profile.regions = self._undo_stack.pop()
+        self._set_dirty(True)
+        self._refresh_region_list()
+        self._sync_spinboxes_from_selected()
+        self._redraw()
+        self._update_crop_preview()
+        self.status_var.set("已復原上一步區域變更 (Undo)")
+
+    def _redo(self, _event=None) -> None:
+        if self._is_text_widget_focused() or not self._redo_stack:
+            return
+        self._undo_stack.append(copy.deepcopy(self.working_profile.regions))
+        self.working_profile.regions = self._redo_stack.pop()
+        self._set_dirty(True)
+        self._refresh_region_list()
+        self._sync_spinboxes_from_selected()
+        self._redraw()
+        self._update_crop_preview()
+        self.status_var.set("已重做區域變更 (Redo)")
+
     def _bind_events(self) -> None:
-        self.canvas.bind("<Configure>", lambda _e: self._redraw())
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<ButtonPress-1>", self._on_left_down)
         self.canvas.bind("<B1-Motion>", self._on_left_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_left_up)
@@ -785,31 +938,59 @@ class RegionEditorWindow:
 
         self.win.bind("<KeyPress-space>", self._on_space_down)
         self.win.bind("<KeyRelease-space>", self._on_space_up)
+        self.win.bind("<Escape>", self._on_escape)
+        self.win.bind("<Control-s>", lambda _e: self._save_profile())
+        self.win.bind("<Control-S>", lambda _e: self._save_profile())
+        self.win.bind("<Control-z>", self._undo)
+        self.win.bind("<Control-Z>", self._redo)
+        self.win.bind("<Control-Shift-Z>", self._redo)
+        self.win.bind("<Control-y>", self._redo)
+        self.win.bind("<Control-Y>", self._redo)
+        self.win.bind("<Delete>", self._on_delete_key)
+        self.win.bind("<BackSpace>", self._on_delete_key)
         for key, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
             self.win.bind(f"<{key}>", lambda e, x=dx, y=dy: self._on_arrow_key(e, x, y, 1, False))
             self.win.bind(f"<Shift-{key}>", lambda e, x=dx, y=dy: self._on_arrow_key(e, x, y, 5, False))
             self.win.bind(f"<Control-{key}>", lambda e, x=dx, y=dy: self._on_arrow_key(e, x, y, 1, True))
+            self.win.bind(f"<Control-Shift-{key}>", lambda e, x=dx, y=dy: self._on_arrow_key(e, x, y, 5, True))
 
     # ------------------------------------------------------------------
     # Profile management
     # ------------------------------------------------------------------
 
     def _load_profile_into_ui(self, prof: RegionProfile) -> None:
-        self.working_profile = copy.deepcopy(prof)
-        self.name_var.set(prof.name)
-        self.desc_var.set(prof.description)
-        self.ref_w_var.set(str(prof.reference_size[0]))
-        self.ref_h_var.set(str(prof.reference_size[1]))
-        self.ocr_scale_var.set(str(prof.ocr_scale))
-        self.ocr_border_var.set(str(prof.ocr_border))
-        self.min_dot_var.set(str(prof.min_dot_area))
-        self.median_var.set(bool(prof.ocr_median_filter))
-        self.set_default_var.set(prof.name == self.default_profile_name)
-        self.dirty = False
+        self._loading_profile = True
+        try:
+            self.working_profile = copy.deepcopy(prof)
+            self.name_var.set(prof.name)
+            self.desc_var.set(prof.description)
+            self.ref_w_var.set(str(prof.reference_size[0]))
+            self.ref_h_var.set(str(prof.reference_size[1]))
+            self.ocr_scale_var.set(str(prof.ocr_scale))
+            self.ocr_border_var.set(str(prof.ocr_border))
+            self.min_dot_var.set(str(prof.min_dot_area))
+            self.two_handle_shift_var.set(str(int(getattr(prof, "two_handle_hud_shift_x", 0))))
+            self.median_var.set(bool(prof.ocr_median_filter))
+            self.set_default_var.set(prof.name == self.default_profile_name)
+        finally:
+            self._loading_profile = False
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._set_dirty(False)
+        if self.image is None:
+            self.viewport.set_image_size(*prof.reference_size)
+            self._fit_if_needed(force=True)
         self._update_scale_button()
         self._refresh_region_list()
         self._select_region(self.selected_key)
         self._redraw()
+
+    def _on_meta_changed(self, ref_changed: bool = False) -> None:
+        if self._loading_profile:
+            return
+        self._set_dirty(True)
+        if ref_changed:
+            self._update_scale_button()
 
     def _confirm_discard_if_dirty(self) -> bool:
         if not self.dirty:
@@ -821,7 +1002,10 @@ class RegionEditorWindow:
         if chosen == self.current_profile_name or chosen not in self.profiles:
             return
         if not self._confirm_discard_if_dirty():
-            self.profile_var.set(self.current_profile_name)
+            if self.current_profile_name in self.profiles:
+                self.profile_var.set(self.current_profile_name)
+            else:
+                self.profile_var.set(f"{self.working_profile.name} (未儲存)")
             return
         self.current_profile_name = chosen
         self._load_profile_into_ui(self.profiles[chosen])
@@ -845,8 +1029,10 @@ class RegionEditorWindow:
             ocr_border=16 if ref[0] <= 1920 else 0,
             ocr_median_filter=ref[0] > 1920,
         )
+        self.current_profile_name = ""
+        self.profile_var.set(f"{name} (未儲存)")
         self._load_profile_into_ui(new_prof)
-        self.dirty = True
+        self._set_dirty(True)
         self.status_var.set(f"已建立空白設定檔：{name}（尚未儲存）")
 
     def _clone_profile(self) -> None:
@@ -864,8 +1050,10 @@ class RegionEditorWindow:
         cloned = copy.deepcopy(self.working_profile)
         cloned.name = name
         cloned.description = raw_name.strip()
+        self.current_profile_name = ""
+        self.profile_var.set(f"{name} (未儲存)")
         self._load_profile_into_ui(cloned)
-        self.dirty = True
+        self._set_dirty(True)
         self.status_var.set(f"已複製為：{name}（尚未儲存）")
 
     def _delete_profile(self) -> None:
@@ -914,8 +1102,9 @@ class RegionEditorWindow:
             ocr_scale = max(1, int(self.ocr_scale_var.get()))
             ocr_border = max(0, int(self.ocr_border_var.get()))
             min_dot = max(1, int(self.min_dot_var.get()))
+            two_handle_shift_x = int(self.two_handle_shift_var.get())
         except ValueError:
-            messagebox.showerror("錯誤", "基準解析度與 OCR 參數必須為整數。", parent=self.win)
+            messagebox.showerror("錯誤", "基準解析度與 OCR / 雙手柄參數必須為整數。", parent=self.win)
             return
 
         prof = RegionProfile(
@@ -927,7 +1116,7 @@ class RegionEditorWindow:
             ocr_scale=ocr_scale,
             ocr_border=ocr_border,
             ocr_median_filter=bool(self.median_var.get()),
-            two_handle_hud_shift_x=int(getattr(self.working_profile, "two_handle_hud_shift_x", 0)),
+            two_handle_hud_shift_x=two_handle_shift_x,
         )
         try:
             self.profiles, self.default_profile_name = upsert_region_profile(
@@ -941,13 +1130,14 @@ class RegionEditorWindow:
 
         self.current_profile_name = prof.name
         self.working_profile = copy.deepcopy(prof)
-        self.dirty = False
+        self._set_dirty(False)
         self.profile_cb["values"] = list(self.profiles.keys())
         self.profile_var.set(prof.name)
         self._update_scale_button()
         if self.on_saved is not None:
             self.on_saved(self.profiles, prof.name)
-        self.status_var.set(f"已儲存區域設定檔至 profiles/regions.json：{prof.name}")
+        saved_path = self.profiles_path or regions_json_path()
+        self.status_var.set(f"已儲存區域設定檔至 {os.path.basename(saved_path)}：{prof.name}")
 
     # ------------------------------------------------------------------
     # Image capture & loading
@@ -957,7 +1147,7 @@ class RegionEditorWindow:
         self.image = img.convert("RGB")
         self.viewport.set_image_size(self.image.width, self.image.height)
         self._update_scale_button()
-        self._fit_view()
+        self._fit_if_needed(force=True)
         self._update_crop_preview()
         self.status_var.set(f"已載入畫面：{self.image.width}×{self.image.height}")
 
@@ -984,14 +1174,20 @@ class RegionEditorWindow:
         except ValueError:
             src = self.working_profile.reference_size
         dst = (self.image.width, self.image.height)
+        self._push_undo_state()
         self.working_profile.regions = scale_regions_to_size(self.working_profile.regions, src, dst)
         if self.working_profile.two_handle_hud_shift_x:
             sx = dst[0] / max(1, src[0])
             self.working_profile.two_handle_hud_shift_x = int(round(self.working_profile.two_handle_hud_shift_x * sx))
         self.working_profile.reference_size = dst
-        self.ref_w_var.set(str(dst[0]))
-        self.ref_h_var.set(str(dst[1]))
-        self.dirty = True
+        self._loading_profile = True
+        try:
+            self.ref_w_var.set(str(dst[0]))
+            self.ref_h_var.set(str(dst[1]))
+            self.two_handle_shift_var.set(str(self.working_profile.two_handle_hud_shift_x))
+        finally:
+            self._loading_profile = False
+        self._set_dirty(True)
         self._update_scale_button()
         self._refresh_region_list()
         self._sync_spinboxes_from_selected()
@@ -1093,8 +1289,9 @@ class RegionEditorWindow:
 
     def _clear_selected_region(self) -> None:
         if self.selected_key in self.working_profile.regions:
+            self._push_undo_state()
             del self.working_profile.regions[self.selected_key]
-            self.dirty = True
+            self._set_dirty(True)
             self._refresh_region_list()
             self._sync_spinboxes_from_selected()
             self._redraw()
@@ -1109,9 +1306,11 @@ class RegionEditorWindow:
                 self.box_vars["y1"].set(str(box["top"]))
                 self.box_vars["x2"].set(str(box["left"] + box["width"]))
                 self.box_vars["y2"].set(str(box["top"] + box["height"]))
+                self.sel_size_var.set(f"{box['width']} × {box['height']} px")
             else:
                 for k in ("x1", "y1", "x2", "y2"):
                     self.box_vars[k].set("0")
+                self.sel_size_var.set("未設定")
         finally:
             self._syncing_spinboxes = False
 
@@ -1130,21 +1329,46 @@ class RegionEditorWindow:
         box = normalize_box(x1, y1, x2, y2, img_w=img_w, img_h=img_h)
         if box is None:
             return
+        if box == self.working_profile.regions.get(self.selected_key):
+            self._sync_spinboxes_from_selected()
+            return
+        self._push_undo_state()
         self.working_profile.regions[self.selected_key] = box
-        self.dirty = True
+        self._set_dirty(True)
+        self._sync_spinboxes_from_selected()
         self._refresh_region_list()
         self._redraw()
         self._update_crop_preview()
 
     def _on_tuning_changed(self) -> None:
+        if self._loading_profile:
+            return
         try:
-            self.working_profile.ocr_scale = max(1, int(self.ocr_scale_var.get()))
-            self.working_profile.ocr_border = max(0, int(self.ocr_border_var.get()))
-            self.working_profile.min_dot_area = max(1, int(self.min_dot_var.get()))
+            new_scale = max(1, int(self.ocr_scale_var.get()))
+            new_border = max(0, int(self.ocr_border_var.get()))
+            new_min_dot = max(1, int(self.min_dot_var.get()))
+            new_shift = int(self.two_handle_shift_var.get())
         except ValueError:
             return
-        self.working_profile.ocr_median_filter = bool(self.median_var.get())
-        self.dirty = True
+        new_median = bool(self.median_var.get())
+        changed = (
+            new_scale != self.working_profile.ocr_scale
+            or new_border != self.working_profile.ocr_border
+            or new_min_dot != self.working_profile.min_dot_area
+            or new_median != self.working_profile.ocr_median_filter
+            or new_shift != int(getattr(self.working_profile, "two_handle_hud_shift_x", 0))
+        )
+        if not changed:
+            return
+        shift_changed = new_shift != int(getattr(self.working_profile, "two_handle_hud_shift_x", 0))
+        self.working_profile.ocr_scale = new_scale
+        self.working_profile.ocr_border = new_border
+        self.working_profile.min_dot_area = new_min_dot
+        self.working_profile.ocr_median_filter = new_median
+        self.working_profile.two_handle_hud_shift_x = new_shift
+        self._set_dirty(True)
+        if shift_changed and self.preview_2h_var.get():
+            self._redraw()
         if self.auto_ocr_var.get():
             self._schedule_ocr_preview()
 
@@ -1152,9 +1376,31 @@ class RegionEditorWindow:
     # Canvas rendering (viewport-cropped for smooth 800%+ zoom)
     # ------------------------------------------------------------------
 
+    def _fit_if_needed(self, force: bool = False) -> None:
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw > 20 and ch > 20:
+            if force or self._needs_fit:
+                self._needs_fit = False
+                self._fit_view()
+        else:
+            self._needs_fit = True
+            self._redraw()
+
+    def _on_canvas_configure(self, _event=None) -> None:
+        if self._needs_fit and self.canvas.winfo_width() > 20 and self.canvas.winfo_height() > 20:
+            self._needs_fit = False
+            self._fit_view()
+        else:
+            self._redraw()
+
     def _fit_view(self) -> None:
         cw = max(1, self.canvas.winfo_width())
         ch = max(1, self.canvas.winfo_height())
+        if cw <= 20 or ch <= 20:
+            self._needs_fit = True
+            return
+        self._needs_fit = False
         self.viewport.fit_to_canvas(cw, ch)
         self._redraw()
 
@@ -1249,6 +1495,35 @@ class RegionEditorWindow:
                         width=1,
                     )
 
+        # Optional two-handle shifted HUD ghost overlay
+        if self.preview_2h_var.get():
+            eff_2h = self.working_profile.regions_for_control_mode("two_handle")
+            for key, box in eff_2h.items():
+                if box == self.working_profile.regions.get(key):
+                    continue
+                spec = REGION_SPEC_MAP.get(key)
+                color = spec.color if spec else "#e879f9"
+                cx1, cy1 = self.viewport.image_to_canvas(box["left"], box["top"])
+                cx2, cy2 = self.viewport.image_to_canvas(box["left"] + box["width"], box["top"] + box["height"])
+                self.canvas.create_rectangle(
+                    cx1,
+                    cy1,
+                    cx2,
+                    cy2,
+                    outline=color,
+                    width=1,
+                    dash=(2, 3),
+                )
+                ty = cy2 + 2
+                self.canvas.create_text(
+                    cx1 + 2,
+                    ty,
+                    text=f"{key}[2H]",
+                    anchor="nw",
+                    fill=color,
+                    font=(MONO_FONT, 7),
+                )
+
     # ------------------------------------------------------------------
     # Mouse & keyboard interactions
     # ------------------------------------------------------------------
@@ -1281,6 +1556,9 @@ class RegionEditorWindow:
 
         self._drag_start_canvas = (event.x, event.y)
         self._drag_start_img = self.viewport.canvas_to_image(event.x, event.y)
+        self._drag_pre_snapshot = copy.deepcopy(self.working_profile.regions)
+        self._drag_pre_dirty = self.dirty
+        self._drag_changed = False
 
         if action == "resize" and key and handle:
             self._drag_mode = "resize"
@@ -1315,35 +1593,69 @@ class RegionEditorWindow:
             box = normalize_box(sx, sy, ix, iy, img_w=img_w, img_h=img_h, min_size=2)
             if box is not None:
                 self.working_profile.regions[self._drag_key] = box
-                self.dirty = True
+                self._drag_changed = True
+                self._set_dirty(True)
         elif self._drag_mode == "move" and self._drag_orig_box is not None:
             dx = ix - self._drag_start_img[0]
             dy = iy - self._drag_start_img[1]
-            self.working_profile.regions[self._drag_key] = apply_move(
-                self._drag_orig_box, dx, dy, img_w=img_w, img_h=img_h
-            )
-            self.dirty = True
+            new_box = apply_move(self._drag_orig_box, dx, dy, img_w=img_w, img_h=img_h)
+            if new_box != self.working_profile.regions.get(self._drag_key):
+                self.working_profile.regions[self._drag_key] = new_box
+                self._drag_changed = True
+                self._set_dirty(True)
         elif self._drag_mode == "resize" and self._drag_orig_box is not None and self._drag_handle:
             dx = ix - self._drag_start_img[0]
             dy = iy - self._drag_start_img[1]
-            self.working_profile.regions[self._drag_key] = apply_resize(
-                self._drag_orig_box, self._drag_handle, dx, dy, img_w=img_w, img_h=img_h
-            )
-            self.dirty = True
+            new_box = apply_resize(self._drag_orig_box, self._drag_handle, dx, dy, img_w=img_w, img_h=img_h)
+            if new_box != self.working_profile.regions.get(self._drag_key):
+                self.working_profile.regions[self._drag_key] = new_box
+                self._drag_changed = True
+                self._set_dirty(True)
 
         self._sync_spinboxes_from_selected()
         self._redraw()
 
     def _on_left_up(self, _event) -> None:
+        if self._drag_mode == "pan":
+            self._drag_mode = None
+            self.canvas.configure(cursor="fleur" if self._space_held else "crosshair")
+            return
         was_editing = self._drag_mode in ("draw", "move", "resize")
+        changed = self._drag_changed
+        pre_snap = self._drag_pre_snapshot
         self._drag_mode = None
         self._drag_key = None
         self._drag_handle = None
         self._drag_orig_box = None
-        if was_editing:
+        self._drag_pre_snapshot = None
+        self._drag_changed = False
+        if was_editing and changed:
+            if pre_snap is not None:
+                self._push_undo_state(pre_snap)
             self._refresh_region_list()
             self._sync_spinboxes_from_selected()
             self._update_crop_preview()
+
+    def _on_escape(self, _event=None) -> None:
+        if self._drag_mode in ("draw", "move", "resize") and self._drag_pre_snapshot is not None:
+            self.working_profile.regions = self._drag_pre_snapshot
+            self._set_dirty(self._drag_pre_dirty)
+            self._drag_mode = None
+            self._drag_key = None
+            self._drag_handle = None
+            self._drag_orig_box = None
+            self._drag_pre_snapshot = None
+            self._drag_changed = False
+            self._refresh_region_list()
+            self._sync_spinboxes_from_selected()
+            self._redraw()
+            self._update_crop_preview()
+            self.status_var.set("已取消拖曳編輯")
+
+    def _on_delete_key(self, _event=None) -> None:
+        if self._is_text_widget_focused():
+            return
+        self._clear_selected_region()
 
     def _on_pan_down(self, event) -> None:
         self._drag_mode = "pan"
@@ -1372,17 +1684,18 @@ class RegionEditorWindow:
         self._redraw()
 
     def _on_space_down(self, _event) -> None:
-        if isinstance(self.win.focus_get(), (tk.Entry, tk.Spinbox)):
+        if self._is_text_widget_focused():
             return
         self._space_held = True
         self.canvas.configure(cursor="fleur")
 
     def _on_space_up(self, _event) -> None:
         self._space_held = False
-        self.canvas.configure(cursor="crosshair")
+        if self._drag_mode != "pan":
+            self.canvas.configure(cursor="crosshair")
 
     def _on_arrow_key(self, _event, dx: int, dy: int, step: int, resize: bool) -> None:
-        if isinstance(self.win.focus_get(), (tk.Entry, tk.Spinbox)):
+        if self._is_text_widget_focused():
             return
         box = self.working_profile.regions.get(self.selected_key)
         if not box:
@@ -1393,8 +1706,11 @@ class RegionEditorWindow:
             new_box = apply_resize(box, "se", dx * step, dy * step, img_w=img_w, img_h=img_h)
         else:
             new_box = apply_move(box, dx * step, dy * step, img_w=img_w, img_h=img_h)
+        if new_box == box:
+            return
+        self._push_undo_state()
         self.working_profile.regions[self.selected_key] = new_box
-        self.dirty = True
+        self._set_dirty(True)
         self._refresh_region_list()
         self._sync_spinboxes_from_selected()
         self._redraw()
@@ -1482,6 +1798,12 @@ class RegionEditorWindow:
         if not self._confirm_discard_if_dirty():
             return
         self._closed = True
+        if self._ocr_after_id is not None:
+            try:
+                self.win.after_cancel(self._ocr_after_id)
+            except tk.TclError:
+                pass
+            self._ocr_after_id = None
         if self._own_capturer is not None:
             try:
                 self._own_capturer.close()
@@ -1503,7 +1825,7 @@ def run_region_editor(
         img = Image.open(initial_image_path)
         img.load()
     root = tk.Tk()
-    RegionEditorWindow(root, initial_profile_name=initial_profile_name, initial_image=img)
+    RegionEditorWindow(root, initial_profile_name=initial_profile_name, initial_image=img, standalone=True)
     root.mainloop()
 
 

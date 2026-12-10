@@ -27,7 +27,7 @@
   "read_interval": 0.25,
   "speed_limit_read_interval": 0.08,
   "display_mode": "etcs",
-  "window_alpha": 0.78,
+  "window_alpha": 0.81,
   "goa_mode": "GoA3",
   "ato_start_hotkey": "LAlt+RAlt"
 }

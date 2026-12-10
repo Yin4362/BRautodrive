@@ -4,44 +4,167 @@
   "profiles": {
     "sober_1080p_windowed": {
       "description": "Linux Sober 1080p maximized windowed (1920x1046 with ~30px titlebar)",
-      "reference_size": [1920, 1046],
+      "reference_size": [
+        1920,
+        1046
+      ],
       "min_dot_area": 6,
       "ocr_scale": 4,
       "ocr_border": 16,
       "ocr_median_filter": false,
-      "two_handle_hud_shift_x": -42,
       "regions": {
-        "depart": [1648, 920, 1745, 940],
-        "expt_depart": [1810, 952, 1912, 976],
-        "target_hm": [1825, 922, 1912, 956],
-        "current_hms": [1815, 1010, 1912, 1034],
-        "remindUI": [845, 58, 1075, 152],
-        "now_speed": [944, 1001, 976, 1016],
-        "speed_limit": [944, 1017, 976, 1033],
-        "arrsta": [1648, 1010, 1775, 1033],
-        "signal": [815, 922, 888, 992],
-        "distance": [815, 1018, 888, 1038],
-        "throttle_gauge": [1028, 920, 1106, 1035]
-      }
+        "depart": [
+          1648,
+          920,
+          1745,
+          940
+        ],
+        "expt_depart": [
+          1810,
+          952,
+          1912,
+          976
+        ],
+        "target_hm": [
+          1825,
+          922,
+          1912,
+          956
+        ],
+        "current_hms": [
+          1815,
+          1010,
+          1912,
+          1034
+        ],
+        "remindUI": [
+          845,
+          58,
+          1075,
+          152
+        ],
+        "now_speed": [
+          944,
+          1001,
+          976,
+          1016
+        ],
+        "speed_limit": [
+          945,
+          1019,
+          977,
+          1035
+        ],
+        "arrsta": [
+          1648,
+          1010,
+          1775,
+          1033
+        ],
+        "signal": [
+          814,
+          922,
+          887,
+          992
+        ],
+        "distance": [
+          813,
+          1015,
+          886,
+          1035
+        ],
+        "throttle_gauge": [
+          1028,
+          920,
+          1106,
+          1035
+        ],
+        "brake_gauge": [
+          988,
+          920,
+          1061,
+          1035
+        ],
+        "power_gauge": [
+          1079,
+          920,
+          1145,
+          1035
+        ]
+      },
+      "two_handle_hud_shift_x": -42
     },
     "win_4k": {
       "description": "Windows 3840x2160 (4K) legacy layout",
-      "reference_size": [3840, 2160],
+      "reference_size": [
+        3840,
+        2160
+      ],
       "min_dot_area": 16,
       "ocr_scale": 3,
       "ocr_border": 0,
       "ocr_median_filter": true,
       "regions": {
-        "depart": [552, 1949, 638, 1974],
-        "expt_depart": [853, 2005, 1001, 2027],
-        "target_hm": [884, 1966, 1005, 2000],
-        "current_hms": [893, 2106, 1001, 2132],
-        "remindUI": [1761, 58, 2073, 135],
-        "now_speed": [97, 2080, 147, 2109],
-        "speed_limit": [97, 2113, 142, 2136],
-        "arrsta": [551, 2100, 685, 2133],
-        "signal": [243, 1930, 383, 2094],
-        "distance": [243, 2113, 368, 2139]
+        "depart": [
+          552,
+          1949,
+          638,
+          1974
+        ],
+        "expt_depart": [
+          853,
+          2005,
+          1001,
+          2027
+        ],
+        "target_hm": [
+          884,
+          1966,
+          1005,
+          2000
+        ],
+        "current_hms": [
+          893,
+          2106,
+          1001,
+          2132
+        ],
+        "remindUI": [
+          1761,
+          58,
+          2073,
+          135
+        ],
+        "now_speed": [
+          97,
+          2080,
+          147,
+          2109
+        ],
+        "speed_limit": [
+          97,
+          2113,
+          142,
+          2136
+        ],
+        "arrsta": [
+          551,
+          2100,
+          685,
+          2133
+        ],
+        "signal": [
+          243,
+          1930,
+          383,
+          2094
+        ],
+        "distance": [
+          243,
+          2113,
+          368,
+          2139
+        ]
       }
     }
   }

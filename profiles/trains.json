@@ -189,30 +189,30 @@
       "brake_delay_ms": 50,
       "brake_curve": {
         "low": {
-          "a_max": 0.9017,
-          "samples": 493
+          "a_max": 0.9151,
+          "samples": 543
         },
         "mid": {
-          "a_max": 0.9693,
-          "samples": 610
+          "a_max": 1.0081,
+          "samples": 648
         },
         "high": {
-          "a_max": 0.7122,
-          "samples": 302
+          "a_max": 0.9445,
+          "samples": 336
         }
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.8096,
-          "samples": 723
+          "a_max": 0.8452,
+          "samples": 790
         },
         "mid": {
-          "a_max": 0.4625,
-          "samples": 1002
+          "a_max": 0.7226,
+          "samples": 1087
         },
         "high": {
-          "a_max": 0.3839,
-          "samples": 593
+          "a_max": 0.4491,
+          "samples": 671
         }
       }
     }

@@ -21,6 +21,7 @@ from brautodrive.profiles import (
 )
 from brautodrive.region_editor import (
     CanvasViewport,
+    REGION_SPEC_MAP,
     REQUIRED_REGION_KEYS,
     apply_move,
     apply_resize,
@@ -148,6 +149,21 @@ class TestRegionEditorGeometry(unittest.TestCase):
         act, key, handle = hit_test_box(300.0, 300.0, boxes, selected_key="inner")
         self.assertEqual((act, key, handle), ("draw", None, None))
 
+    def test_hit_test_small_box_allows_center_move_and_exterior_resize(self):
+        # 16x8 canvas-pixel box (typical now_speed at ~50% fit zoom)
+        boxes = {"now_speed": (100.0, 100.0, 116.0, 108.0)}
+        # Center of tiny box must be draggable (move), not trapped by handles
+        act, key, handle = hit_test_box(108.0, 104.0, boxes, selected_key="now_speed")
+        self.assertEqual((act, key, handle), ("move", "now_speed", None))
+        # Exact corner still resizes
+        act, key, handle = hit_test_box(100.0, 100.0, boxes, selected_key="now_speed")
+        self.assertEqual((act, key, handle), ("resize", "now_speed", "nw"))
+        # Slightly outside corner/edge still resizes using full handle_px
+        act, key, handle = hit_test_box(96.0, 96.0, boxes, selected_key="now_speed")
+        self.assertEqual((act, key, handle), ("resize", "now_speed", "nw"))
+        act, key, handle = hit_test_box(108.0, 96.0, boxes, selected_key="now_speed")
+        self.assertEqual((act, key, handle), ("resize", "now_speed", "n"))
+
     def test_apply_move_and_resize(self):
         orig = {"left": 100, "top": 100, "width": 40, "height": 20}
         moved = apply_move(orig, -150, 50, img_w=200, img_h=200)
@@ -188,6 +204,62 @@ class TestRegionValidationAndPreview(unittest.TestCase):
         ImageDraw.Draw(thr_img).rectangle((56, 15, 68, 22), fill=(220, 30, 30))
         thr_res = evaluate_region_preview("throttle_gauge", thr_img, prof)
         self.assertIn("Throttle: +", thr_res)
+
+        # Two-handle optional specs exist and are non-required
+        self.assertIn("brake_gauge", REGION_SPEC_MAP)
+        self.assertIn("power_gauge", REGION_SPEC_MAP)
+        self.assertNotIn("brake_gauge", REQUIRED_REGION_KEYS)
+        self.assertNotIn("power_gauge", REQUIRED_REGION_KEYS)
+
+        # Synthetic two-handle brake bar (red bar in right half near middle)
+        brk_img = Image.new("RGB", (70, 115), (30, 30, 30))
+        ImageDraw.Draw(brk_img).rectangle((42, 55, 62, 62), fill=(220, 30, 30))
+        brk_res = evaluate_region_preview("brake_gauge", brk_img, prof)
+        self.assertIn("Brake:", brk_res)
+        self.assertNotIn("未偵測到", brk_res)
+
+        # Synthetic two-handle power bar (dark vertical track with grey knob)
+        pwr_img = Image.new("RGB", (70, 115), (60, 60, 60))
+        draw_pwr = ImageDraw.Draw(pwr_img)
+        draw_pwr.rectangle((38, 10, 52, 108), fill=(18, 18, 18))
+        draw_pwr.rectangle((36, 40, 54, 48), fill=(160, 160, 160))
+        pwr_res = evaluate_region_preview("power_gauge", pwr_img, prof)
+        self.assertIn("Power:", pwr_res)
+        self.assertNotIn("未偵測到", pwr_res)
+
+    def test_evaluate_remind_and_clock_preview(self):
+        prof = RegionProfile(name="p", description="p", reference_size=(1920, 1080), regions=_sample_regions())
+        img = Image.new("RGB", (120, 40), (0, 0, 0))
+        with patch("brautodrive.region_editor.ocr_img", return_value="[Q] Cancel AWS"):
+            res = evaluate_region_preview("remindUI", img, prof)
+        self.assertIn("Remind:", res)
+        self.assertIn("cancel_aws", res)
+
+        with patch("brautodrive.region_editor.ocr_img", return_value="12:34:56") as mock_ocr:
+            clk = evaluate_region_preview("current_hms", img, prof)
+        self.assertIn("Clock: '12:34:56'", clk)
+        self.assertEqual(mock_ocr.call_args.args[1], "0123456789:")
+
+    def test_window_defaults_to_toplevel_and_does_not_destroy_master_on_close(self):
+        from unittest.mock import MagicMock
+        from brautodrive.region_editor import RegionEditorWindow
+
+        fake_root = MagicMock()
+        fake_toplevel = MagicMock()
+        with (
+            patch("brautodrive.region_editor.tk.Toplevel", return_value=fake_toplevel) as mock_tl,
+            patch.object(RegionEditorWindow, "_build_ui"),
+            patch.object(RegionEditorWindow, "_load_profile_into_ui"),
+            patch.object(RegionEditorWindow, "_bind_events"),
+        ):
+            ed = RegionEditorWindow(fake_root)
+            self.assertFalse(ed.is_standalone)
+            self.assertIs(ed.win, fake_toplevel)
+            mock_tl.assert_called_once_with(fake_root)
+
+            ed._on_close()
+            fake_toplevel.destroy.assert_called_once()
+            fake_root.destroy.assert_not_called()
 
     def test_evaluate_ocr_handles_exception_gracefully(self):
         prof = RegionProfile(name="p", description="p", reference_size=(1920, 1080), regions=_sample_regions())
