@@ -1,0 +1,472 @@
+"""Tests for physics-based ATO control math, throttle batching, and evdev input."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import glob
+import math
+import subprocess
+import sys
+import unittest
+
+from brautodrive.ato import (
+    ATOController,
+    ATOParams,
+    BrakeCurveRecorder,
+    MPH_TO_MPS,
+    MPS_TO_MPH,
+    braking_envelope,
+    davis_decel,
+    flare_distance,
+    flare_speed,
+    speed_reduction_envelope_mph,
+)
+from brautodrive.input_backend import KeySender
+from brautodrive.profiles import TrainProfile
+from brautodrive.throttle import AdvancedThrottleController
+
+
+class RecordingKeySender(KeySender):
+    name = "recording"
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str]] = []
+        self.focus_entries = 0
+        self.focus_exits = 0
+        self._depth = 0
+
+    @contextmanager
+    def target_window(self):
+        self._depth += 1
+        if self._depth == 1:
+            self.focus_entries += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if self._depth == 0:
+                self.focus_exits += 1
+
+    def key_down(self, key: str) -> None:
+        self.events.append(("down", key))
+
+    def key_up(self, key: str) -> None:
+        self.events.append(("up", key))
+
+
+class TestATOPhysics(unittest.TestCase):
+    def test_davis_resistance_monotonic_and_realistic(self) -> None:
+        p = ATOParams()
+        r0 = davis_decel(0.0, p)
+        r50 = davis_decel(50.0 * MPH_TO_MPS, p)
+        r100 = davis_decel(100.0 * MPH_TO_MPS, p)
+        self.assertGreater(r0, 0.0)
+        self.assertLess(r0, r50)
+        self.assertLess(r50, r100)
+        # Typical UK EMU aerodynamic + rolling drag at 100 mph is ~0.06-0.12 m/s^2
+        self.assertTrue(0.05 <= r100 <= 0.14, f"Unexpected 100mph drag: {r100}")
+
+    def test_braking_envelope_c1_continuity_at_flare(self) -> None:
+        p = ATOParams(t_delay=0.0, stop_margin_m=0.0)
+        s_fl = flare_distance(p.a_service, p.j_max)
+        v_fl = flare_speed(p.a_service, p.j_max)
+        eps = 1e-4
+
+        v_lo, a_lo, fl_lo = braking_envelope(s_fl - eps, 0.0, p, stop_margin_m=0.0)
+        v_hi, a_hi, fl_hi = braking_envelope(s_fl + eps, 0.0, p, stop_margin_m=0.0)
+
+        self.assertTrue(fl_lo)
+        self.assertFalse(fl_hi)
+        self.assertAlmostEqual(v_lo, v_fl, places=3)
+        self.assertAlmostEqual(v_hi, v_fl, places=3)
+        self.assertAlmostEqual(a_lo, -p.a_service, places=3)
+        self.assertAlmostEqual(a_hi, -p.a_service, places=3)
+
+        # Past stop margin -> 0 target speed and full brake feedforward
+        v_zero, a_zero, fl_zero = braking_envelope(5.0, 10.0, ATOParams())
+        self.assertEqual(v_zero, 0.0)
+        self.assertEqual(a_zero, -ATOParams().a_max_brake)
+        self.assertTrue(fl_zero)
+
+    def _simulate_run(
+        self,
+        init_mph: float,
+        limit_mph: float,
+        duration_s: float,
+        stop_dist_m: float | None = None,
+        red_dist_m: float | None = None,
+        dt_ctrl: float = 0.45,
+        dt_sim: float = 0.05,
+        actuator_tau: float = 0.45,
+    ) -> dict:
+        """Simulate a realistic EMU with Davis drag, actuator lag, and 1-mph OCR quantization."""
+        p = ATOParams()
+        ato = ATOController(p)
+        v = init_mph * MPH_TO_MPS
+        s_rem = stop_dist_m if stop_dist_m is not None else red_dist_m
+        u_cmd = 0.0
+        u_act = 0.0
+        t = 0.0
+        next_ctrl = 0.0
+        max_v_mph = init_mph
+        regimes: set[str] = set()
+
+        while t < duration_s:
+            if t >= next_ctrl - 1e-9:
+                ocr_mph = int(round(v * MPS_TO_MPH))
+                dec = ato.step(
+                    now_speed_mph=ocr_mph,
+                    target_speed_mph=limit_mph,
+                    now_t=t,
+                    stop_dist_m=s_rem if stop_dist_m is not None else None,
+                    red_dist_m=s_rem if red_dist_m is not None else None,
+                )
+                u_cmd = dec.handle
+                regimes.add(dec.regime)
+                next_ctrl += dt_ctrl
+
+            # First-order actuator lag
+            u_act += (u_cmd - u_act) * min(1.0, dt_sim / actuator_tau)
+            drag = davis_decel(v, p)
+            if u_act >= 0.0:
+                a = u_act * p.a_max_tract - drag
+            else:
+                a = u_act * p.a_max_brake - drag
+
+            v = max(0.0, v + a * dt_sim)
+            if s_rem is not None:
+                s_rem -= v * dt_sim
+            max_v_mph = max(max_v_mph, v * MPS_TO_MPH)
+            t += dt_sim
+
+        return {
+            "final_mph": v * MPS_TO_MPH,
+            "max_mph": max_v_mph,
+            "s_rem": s_rem,
+            "regimes": regimes,
+        }
+
+    def test_accel_and_cruise_speed_holding_no_overshoot(self) -> None:
+        res = self._simulate_run(init_mph=0.0, limit_mph=75.0, duration_s=90.0)
+        self.assertLessEqual(res["max_mph"], 75.5, f"Oversped limit: {res}")
+        self.assertTrue(71.5 <= res["final_mph"] <= 75.0, f"Failed to hold cruise speed: {res}")
+        self.assertIn("tract", res["regimes"])
+
+    def test_precision_station_stop_from_90mph(self) -> None:
+        res = self._simulate_run(init_mph=90.0, limit_mph=90.0, duration_s=110.0, stop_dist_m=1800.0)
+        self.assertLessEqual(res["final_mph"], 0.5, f"Train did not stop: {res}")
+        self.assertIsNotNone(res["s_rem"])
+        # Must stop before EOA (s_rem >= 0) and reasonably close to the 10m stop margin
+        self.assertGreaterEqual(res["s_rem"], 0.0, f"Overshot platform stop point: {res}")
+        self.assertLessEqual(res["s_rem"], 45.0, f"Stopped too far short of platform: {res}")
+        self.assertIn("brake", res["regimes"])
+        self.assertIn("flare", res["regimes"])
+
+    def test_red_signal_stop_from_60mph(self) -> None:
+        res = self._simulate_run(init_mph=60.0, limit_mph=60.0, duration_s=90.0, red_dist_m=700.0)
+        self.assertLessEqual(res["final_mph"], 0.5, f"Train did not stop for red: {res}")
+        self.assertGreaterEqual(res["s_rem"], 0.0, f"Passed red signal (SPAD!): {res}")
+        self.assertLessEqual(res["s_rem"], 55.0, f"Stopped too far before red signal: {res}")
+
+    def test_speed_reduction_90_to_45(self) -> None:
+        res = self._simulate_run(init_mph=90.0, limit_mph=45.0, duration_s=60.0)
+        self.assertTrue(41.5 <= res["final_mph"] <= 45.5, f"Did not settle near 45 mph: {res}")
+
+    def test_brake_curve_recorder_learns_and_serializes(self) -> None:
+        rec = BrakeCurveRecorder()
+        # Brief brake application (< 0.8s) must not record yet
+        self.assertIsNone(rec.observe(60.0, -0.60, 0.05, -0.80, now_t=1.0))
+        self.assertIsNone(rec.observe(58.0, -0.60, 0.05, -0.80, now_t=1.5))
+        # Sustained braking (>= 0.8s) records net decel: (0.60 - 0.05) / 0.80 = 0.6875 m/s^2
+        for i in range(6):
+            est = rec.observe(55.0 - i, -0.60, 0.05, -0.80, now_t=2.0 + i * 0.5)
+            self.assertIsNotNone(est)
+        self.assertAlmostEqual(rec.effective_max_brake(50.0, default=1.05), 0.6875, places=3)
+        self.assertLess(rec.effective_service_decel(50.0, 0.72, 1.05), 0.55)
+
+        # Round-trip serialization into TrainProfile
+        saved = rec.to_dict()
+        rec2 = BrakeCurveRecorder(saved)
+        self.assertAlmostEqual(rec2.effective_max_brake(50.0, default=1.05), 0.6875, places=3)
+        prof = TrainProfile(id="test_curve", name="Test Curve", brake_curve=saved)
+        prof2 = TrainProfile.from_dict(prof.to_dict())
+        self.assertEqual(prof2.brake_curve, saved)
+
+    def test_distant_yellow_signal_does_not_brake_prematurely(self) -> None:
+        # Single yellow (45 mph) 1.5 miles (2414m) away while cruising at 90 mph -> plenty of room
+        v_far_y = speed_reduction_envelope_mph(2414.0, 45.0, 90.0, a_decel=0.55)
+        self.assertGreater(v_far_y, 100.0)
+        # Double yellow (60 mph) 1.0 mile (1609m) away at 90 mph -> keep cruising
+        v_far_yy = speed_reduction_envelope_mph(1609.0, 60.0, 90.0, a_decel=0.55)
+        self.assertGreater(v_far_yy, 95.0)
+        # Single yellow 0.25 miles (402m) away at 70 mph -> must start slowing below 70 toward 45
+        v_near_y = speed_reduction_envelope_mph(402.0, 45.0, 70.0, a_decel=0.55)
+        self.assertLess(v_near_y, 70.0)
+        self.assertGreaterEqual(v_near_y, 45.0)
+
+    def test_platform_start_enters_at_approach_speed_then_stops_at_stop_mark(self) -> None:
+        # Phase 1: 50m before platform start (stop mark not yet visible) -> should enter platform ~25 mph, NOT stop at 0
+        ato = ATOController()
+        dec_entry = ato.step(
+            now_speed_mph=22,
+            target_speed_mph=75,
+            now_t=1.0,
+            plat_start_dist_m=50.0,
+            stop_dist_m=None,
+        )
+        self.assertIsNotNone(dec_entry.v_ref_mph)
+        self.assertGreaterEqual(dec_entry.v_ref_mph, 24.0)
+        self.assertGreaterEqual(dec_entry.handle, 0.0)
+
+        # Phase 2: Stop mark visible at 0.15 mi (241m) -> stops tightly near stop mark (within 8m)
+        p = ATOParams()
+        ato2 = ATOController(p)
+        v = 35.0 * MPH_TO_MPS
+        s = 241.0
+        u_cmd = u_act = 0.0
+        t = next_ctrl = 0.0
+        while t < 90.0:
+            if t >= next_ctrl - 1e-9:
+                dec = ato2.step(int(round(v * MPS_TO_MPH)), 50, t, stop_dist_m=s, stop_mark=True)
+                u_cmd = dec.handle
+                next_ctrl += 0.45
+            u_act += (u_cmd - u_act) * min(1.0, 0.05 / 0.45)
+            drag = davis_decel(v, p)
+            a = (u_act * p.a_max_tract if u_act >= 0 else u_act * p.a_max_brake) - drag
+            v = max(0.0, v + a * 0.05)
+            s -= v * 0.05
+            t += 0.05
+            if v < 0.05 and t > 5.0:
+                break
+        self.assertLessEqual(v * MPS_TO_MPH, 0.5)
+        self.assertGreaterEqual(s, 0.0, f"Overshot stop mark: {s}")
+        self.assertLessEqual(s, 8.0, f"Stopped too far from stop mark: {s}")
+
+
+class TestThrottleFocusBatching(unittest.TestCase):
+    def test_multi_notch_transition_batches_single_focus(self) -> None:
+        prof = TrainProfile(
+            id="test_800",
+            name="Test 800",
+            control_mode="combined",
+            power_notches=4,
+            brake_notches=4,
+            notched_power=True,
+            notched_brakes=True,
+            power_delay_ms=1,
+            brake_delay_ms=1,
+        )
+        sender = RecordingKeySender()
+        ctrl = AdvancedThrottleController(prof, sender=sender)
+        ctrl.reset_state(power_pos=1.0, brake_pos=0.0)
+
+        moved = ctrl.apply_target_position(-0.75)
+        self.assertTrue(moved)
+        # Transition P4 -> OFF (4 taps) + OFF -> B3 (3 taps) must only enter target_window ONCE
+        self.assertEqual(sender.focus_entries, 1)
+        self.assertEqual(sender.focus_exits, 1)
+        self.assertEqual(len([e for e in sender.events if e[0] == "down"]), 7)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux uinput test")
+class TestLinuxEvdevKeyboard(unittest.TestCase):
+    def test_uinput_device_has_id_input_keyboard(self) -> None:
+        from brautodrive.input_backend import EvdevKeySender
+
+        try:
+            sender = EvdevKeySender(auto_focus=False, init_settle_sec=0.4)
+        except Exception as e:
+            self.skipTest(f"/dev/uinput unavailable: {e}")
+
+        try:
+            matched_props = ""
+            for p in sorted(glob.glob("/sys/class/input/event*/device/name")):
+                with open(p, "r", encoding="utf-8") as f:
+                    if "BRautodrive Virtual Keyboard" in f.read():
+                        ev = p.split("/")[4]
+                        out = subprocess.run(
+                            ["udevadm", "info", "--query=property", f"--name=/dev/input/{ev}"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        matched_props = out.stdout
+                        break
+            self.assertIn("ID_INPUT_KEYBOARD=1", matched_props)
+        finally:
+            sender.close()
+
+
+class TestOCRAndSignalDetection(unittest.TestCase):
+    def test_count_dots_detects_sober_pastel_red_green_yellow(self) -> None:
+        from PIL import Image, ImageDraw
+        from brautodrive.ocr import count_dots
+
+        # Red signal as rendered in British Railway (Sober): RGB(210, 97, 97)
+        img_r = Image.new("RGB", (60, 60), (40, 42, 48))
+        ImageDraw.Draw(img_r).ellipse((20, 20, 38, 38), fill=(210, 97, 97))
+        self.assertEqual(count_dots(img_r, min_area=6), (0, 1, 0, 0))
+
+        # Green signal: RGB(97, 210, 97)
+        img_g = Image.new("RGB", (60, 60), (40, 42, 48))
+        ImageDraw.Draw(img_g).ellipse((20, 20, 38, 38), fill=(97, 210, 97))
+        self.assertEqual(count_dots(img_g, min_area=6), (0, 0, 0, 1))
+
+        # Double yellow signal: RGB(217, 199, 98)
+        img_yy = Image.new("RGB", (60, 80), (40, 42, 48))
+        ImageDraw.Draw(img_yy).ellipse((20, 10, 38, 28), fill=(217, 199, 98))
+        ImageDraw.Draw(img_yy).ellipse((20, 40, 38, 58), fill=(217, 199, 98))
+        self.assertEqual(count_dots(img_yy, min_area=6), (2, 0, 0, 0))
+
+    def test_parse_signal_distance_handles_glued_in_prefix(self) -> None:
+        from brautodrive.ocr import parse_signal_distance
+
+        mi, unit, _ = parse_signal_distance("in0.15mi")
+        self.assertEqual(unit, "mi")
+        self.assertAlmostEqual(mi, 0.15, places=4)
+
+        mi2, unit2, _ = parse_signal_distance(".in0.18mi")
+        self.assertEqual(unit2, "mi")
+        self.assertAlmostEqual(mi2, 0.18, places=4)
+
+        mi3, unit3, m3 = parse_signal_distance("in120m")
+        self.assertEqual(unit3, "m")
+        self.assertAlmostEqual(m3, 120.0, places=2)
+
+    def test_parse_hm_and_expt_with_half_minute(self) -> None:
+        from brautodrive.ocr import extract_expt_time, parse_hm_with_half
+
+        self.assertEqual(parse_hm_with_half("11:05"), 11 * 3600 + 5 * 60)
+        self.assertEqual(parse_hm_with_half("11:06 ½"), 11 * 3600 + 6 * 60 + 30)
+        self.assertEqual(parse_hm_with_half("11:08 ¥2"), 11 * 3600 + 8 * 60 + 30)
+        self.assertEqual(parse_hm_with_half("11:25 Ya"), 11 * 3600 + 25 * 60 + 30)
+        self.assertEqual(extract_expt_time("Expt. 11:07"), 11 * 3600 + 7 * 60)
+        self.assertEqual(extract_expt_time("Expt. 11:22 ¥2"), 11 * 3600 + 22 * 60 + 30)
+        self.assertEqual(extract_expt_time("Expt. 11:26 %"), 11 * 3600 + 26 * 60 + 30)
+        # Reject dropped leading digit (e.g. "1:22")
+        self.assertIsNone(parse_hm_with_half("1:22"))
+
+    def test_stop_mark_and_creep_forward_behavior(self) -> None:
+        from PIL import Image, ImageDraw
+        from brautodrive.ocr import has_stop_mark
+
+        # Buffer stop icon: vivid red horizontal beam + white stripe (distinct from pastel red signal dot)
+        img_buf = Image.new("RGB", (73, 70), (40, 42, 48))
+        d = ImageDraw.Draw(img_buf)
+        d.rectangle((6, 19, 68, 35), fill=(176, 0, 0))
+        d.rectangle((6, 24, 68, 29), fill=(255, 255, 255))
+        self.assertTrue(has_stop_mark(img_buf))
+
+        # Class 80x purple car stop board with yellow/black border and white plaques
+        img_purple = Image.new("RGB", (73, 70), (40, 42, 48))
+        dp = ImageDraw.Draw(img_purple)
+        dp.rectangle((22, 6, 50, 12), fill=(240, 240, 240))
+        dp.rectangle((22, 14, 50, 40), fill=(155, 70, 165))
+        dp.rectangle((22, 42, 50, 48), fill=(240, 240, 240))
+        self.assertTrue(has_stop_mark(img_purple))
+
+        # Standard white car stop sign (e.g. 'S' / '4') on pole
+        img_white = Image.new("RGB", (73, 70), (40, 42, 48))
+        dw = ImageDraw.Draw(img_white)
+        dw.rectangle((22, 12, 50, 40), fill=(235, 235, 235))
+        dw.rectangle((34, 40, 38, 68), fill=(130, 130, 135))
+        self.assertTrue(has_stop_mark(img_white))
+
+        # Blue car stop sign on pole
+        img_blue = Image.new("RGB", (73, 70), (40, 42, 48))
+        db = ImageDraw.Draw(img_blue)
+        db.rectangle((22, 12, 50, 40), fill=(35, 95, 195))
+        db.rectangle((34, 40, 38, 68), fill=(130, 130, 135))
+        self.assertTrue(has_stop_mark(img_blue))
+
+        # Pastel red, green, single-yellow, and double-yellow signals must NOT trigger stop mark
+        img_red = Image.new("RGB", (73, 70), (40, 42, 48))
+        ImageDraw.Draw(img_red).ellipse((26, 26, 46, 46), fill=(210, 97, 97))
+        self.assertFalse(has_stop_mark(img_red))
+
+        img_green = Image.new("RGB", (73, 70), (40, 42, 48))
+        ImageDraw.Draw(img_green).ellipse((26, 26, 46, 46), fill=(97, 210, 97))
+        self.assertFalse(has_stop_mark(img_green))
+
+        img_yy = Image.new("RGB", (73, 70), (40, 42, 48))
+        dyy = ImageDraw.Draw(img_yy)
+        dyy.ellipse((28, 10, 44, 26), fill=(217, 199, 98))
+        dyy.ellipse((28, 34, 44, 50), fill=(217, 199, 98))
+        self.assertFalse(has_stop_mark(img_yy))
+
+        # Creep forward gently applies traction when stopped and never creeps at a red signal
+        ato = ATOController()
+        dec_creep = ato.step(0, 45, 1.0, at_plat=True, no_accel=True, creep_forward=True)
+        self.assertEqual(dec_creep.regime, "creep")
+        self.assertGreater(dec_creep.handle, 0.0)
+
+        dec_red = ato.step(0, 45, 2.0, red_dist_m=15.0, force_stop=True, creep_forward=True)
+        self.assertEqual(dec_red.regime, "hold")
+        self.assertLess(dec_red.handle, 0.0)
+
+    def test_ocr_speed_digits_reads_red_and_yellow_limits_and_uk_time(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from brautodrive.ocr import get_uk_time_hms, ocr_speed_digits, parse_sec
+
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 13)
+        except Exception:
+            font = ImageFont.load_default()
+
+        # Red "15" speed limit with bright dial line above (previously dropped "1" -> "5" or "")
+        img_red15 = Image.new("RGB", (44, 17), (40, 42, 48))
+        dr = ImageDraw.Draw(img_red15)
+        dr.line((0, 0, 43, 0), fill=(190, 190, 195))
+        dr.text((13, 2), "15", fill=(205, 70, 70), font=font)
+        val, _ = ocr_speed_digits(img_red15, inv=True, scale=4, border=16, multiples_of_5=True)
+        self.assertEqual(val, 15)
+
+        # Yellow "45" speed limit
+        img_yel45 = Image.new("RGB", (44, 17), (40, 42, 48))
+        ImageDraw.Draw(img_yel45).text((13, 2), "45", fill=(225, 200, 80), font=font)
+        val_y, _ = ocr_speed_digits(img_yel45, inv=True, scale=4, border=16, multiples_of_5=True)
+        self.assertEqual(val_y, 45)
+
+        # Red "110" speed limit (must not drop leading '1' to '10')
+        img_red110 = Image.new("RGB", (32, 16), (40, 42, 48))
+        ImageDraw.Draw(img_red110).text((4, 2), "110", fill=(205, 70, 70), font=font)
+        val_110, _ = ocr_speed_digits(img_red110, inv=True, scale=4, border=16, multiples_of_5=True)
+        self.assertEqual(val_110, 110)
+
+        # Digit-group counter distinguishes 1, 2, and 3 digit crops (guards against 110->10, 15->5)
+        from brautodrive.ocr import count_digit_groups
+
+        img_5 = Image.new("RGB", (32, 16), (40, 42, 48))
+        ImageDraw.Draw(img_5).text((11, 2), "5", fill=(205, 70, 70), font=font)
+        self.assertEqual(count_digit_groups(img_5), 1)
+        self.assertEqual(count_digit_groups(img_yel45), 2)
+        self.assertEqual(count_digit_groups(img_red110), 3)
+
+        # Real-time British clock returns valid HH:MM:SS
+        uk_hms = get_uk_time_hms()
+        self.assertIsNotNone(uk_hms)
+        self.assertIsNotNone(parse_sec(uk_hms, has_s=True))
+
+    def test_speed_limit_debouncer_rejects_intermittent_glitches(self) -> None:
+        from brautodrive.controls import SpeedLimitDebouncer
+
+        deb = SpeedLimitDebouncer()
+        # Initial read accepted immediately
+        self.assertEqual(deb.update(110, False), (110, False))
+        # Single-frame and 2-frame "110 -> 10" OCR glitch rejected
+        self.assertEqual(deb.update(10, False), (110, False))
+        self.assertEqual(deb.update(10, False), (110, False))
+        # Recovery to 110 resets pending glitch
+        self.assertEqual(deb.update(110, False), (110, False))
+        self.assertEqual(deb.update(10, False), (110, False))
+        # Normal change (110 -> 90) confirms on 2nd consecutive read
+        self.assertEqual(deb.update(90, False), (110, False))
+        self.assertEqual(deb.update(90, False), (90, False))
+        # Genuine large drop (90 -> 15) confirms on 3rd consecutive read
+        self.assertEqual(deb.update(15, False), (90, False))
+        self.assertEqual(deb.update(15, False), (90, False))
+        self.assertEqual(deb.update(15, False), (15, False))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,122 @@
+{
+  "default_train": "class_800",
+  "trains": [
+    {
+      "id": "class_800",
+      "name": "Class 180/80X",
+      "control_mode": "combined",
+      "power_notches": 4,
+      "brake_notches": 8,
+      "notched_power": true,
+      "notched_brakes": false,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_350",
+      "name": "Class 350",
+      "control_mode": "combined",
+      "power_notches": 5,
+      "brake_notches": 8,
+      "notched_power": true,
+      "notched_brakes": false,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_231",
+      "name": "Class 231/745/755/756",
+      "control_mode": "combined",
+      "power_notches": 5,
+      "brake_notches": 8,
+      "notched_power": false,
+      "notched_brakes": false,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_230",
+      "name": "Class 230",
+      "control_mode": "combined",
+      "power_notches": 6,
+      "brake_notches": 8,
+      "notched_power": true,
+      "notched_brakes": false,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_90",
+      "name": "Class 90",
+      "control_mode": "combined",
+      "power_notches": 7,
+      "brake_notches": 8,
+      "notched_power": true,
+      "notched_brakes": false,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_153",
+      "name": "Class 142/150/153",
+      "control_mode": "combined",
+      "power_notches": 7,
+      "brake_notches": 3,
+      "notched_power": true,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_170",
+      "name": "Class 170",
+      "control_mode": "combined",
+      "power_notches": 7,
+      "brake_notches": 4,
+      "notched_power": true,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_221",
+      "name": "Class 220/221",
+      "control_mode": "combined",
+      "power_notches": 4,
+      "brake_notches": 6,
+      "notched_power": false,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    },
+    {
+      "id": "class_321",
+      "name": "Class 321",
+      "control_mode": "combined",
+      "power_notches": 4,
+      "brake_notches": 3,
+      "notched_power": false,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
+    }
+  ]
+}

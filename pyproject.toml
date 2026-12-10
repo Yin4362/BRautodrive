@@ -10,15 +10,19 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
-    "mss>=9.0.1",
+    "mss>=9.0.1; sys_platform == 'win32'",
     "Pillow>=10.0.0",
-    "pydirectinput>=1.0.4",
+    "pydirectinput>=1.0.4; sys_platform == 'win32'",
+    "evdev>=1.7.0; sys_platform == 'linux'",
     "pytesseract>=0.3.10",
 ]
 
 [project.optional-dependencies]
 build = [
     "pyinstaller>=6.0",
+]
+x11 = [
+    "mss>=9.0.1",
 ]
 
 [project.gui-scripts]

@@ -1,0 +1,571 @@
+"""Physics-based ATO (Automatic Train Operation) speed envelope & closed-loop controller.
+
+Implements the railway ATO control architecture documented in
+``docs/research/ato-implementation-and-physics.md``:
+  - Longitudinal kinematics in SI units (m/s, m/s^2, m) with Davis running
+    resistance feedforward (Section 3.2).
+  - ATP/SSEM speed buffer and actuator/OCR lag compensation (Section 4,
+    ERA SUBSET-026 / SUBSET-125).
+  - C^1-continuous jerk-limited S-curve target braking and cubic flare-out
+    for precision station/red-signal stopping (Section 6.2, TASC).
+  - PID + physics feedforward speed tracking with derivative-on-measurement,
+    anti-windup, and Pontryagin coasting deadband (Sections 5 & 6.1).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Optional
+
+MPH_TO_MPS = 0.44704
+MPS_TO_MPH = 1.0 / MPH_TO_MPS
+MI_TO_M = 1609.344
+G_ACCEL = 9.80665
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+@dataclass
+class ATOParams:
+    """Tunable physics and control parameters for the ATO controller."""
+
+    # Braking & traction capability (m/s^2)
+    a_service: float = 0.72       # Nominal ATO service deceleration (a_0)
+    a_max_brake: float = 1.05     # Full service brake deceleration (handle = -1.0)
+    a_max_tract: float = 0.85     # Full traction acceleration (handle = +1.0)
+    j_max: float = 0.25           # Jerk limit during flare-out (m/s^3)
+
+    # SSEM / ATP margins (ERA SUBSET-125)
+    t_delay: float = 0.90         # OCR + loop + brake actuator build-up lag (s)
+    stop_margin_m: float = 4.0    # Safety buffer upstream of station stop point (m)
+    stop_mark_margin_m: float = 1.5  # Tight buffer when signal shows stop mark / buffer stop (m)
+    speed_buffer_mph: float = 1.5 # ATO speed margin below civil/signal ceiling (mph)
+    plat_entry_speed_mph: float = 25.0  # Target speed at platform start before stop mark appears
+    a_signal_approach: float = 0.55     # Comfortable decel (m/s^2) for distant yellow/YY signals
+
+    # Davis running resistance specific deceleration: r_b(v) = davis_a + davis_b*v + davis_c*v^2 (m/s^2)
+    davis_a: float = 0.0147       # ~1.5 N/kN rolling/bearing friction
+    davis_b: float = 3.53e-4      # ~0.01 N/(kN * km/h) flange/intake drag
+    davis_c: float = 2.54e-5      # ~2.0e-4 N/(kN * (km/h)^2) aerodynamic drag
+
+    # Closed-loop PID + feedforward gains
+    kp: float = 0.32              # (1/s)
+    ki: float = 0.04              # (1/s^2)
+    kd: float = 0.18              # derivative-on-measurement damping on a_hat
+    i_clamp: float = 0.35         # integral anti-windup clamp (m/s^2)
+
+    # Pontryagin coasting band near cruise target (m/s)
+    coast_under_mps: float = 0.75 # ~1.7 mph under target -> coast
+    coast_over_mps: float = 0.45  # ~1.0 mph over target -> coast
+
+    # Acceleration estimator smoothing
+    accel_alpha: float = 0.35
+    accel_stale_sec: float = 1.8
+
+    # Standstill holding brake (normalized magnitude)
+    hold_brake_pos: float = -0.55
+
+
+@dataclass
+class ATODecision:
+    """Telemetry snapshot of a single ATO control step."""
+
+    handle: float                 # Desired handle position in [-1.0, +1.0]
+    v_ref_mph: Optional[float]    # Effective reference speed after SSEM & braking curve
+    v_env_mph: Optional[float]    # Distance braking envelope speed (if active)
+    a_cmd: float                  # Commanded longitudinal acceleration (m/s^2)
+    a_hat: float                  # Estimated current acceleration (m/s^2)
+    regime: str                   # "tract", "cruise", "coast", "brake", "flare", "hold"
+
+
+def davis_decel(v_mps: float, params: ATOParams) -> float:
+    """Specific running resistance deceleration r_b(v) in m/s^2 (Davis equation)."""
+    v = max(0.0, v_mps)
+    return params.davis_a + params.davis_b * v + params.davis_c * v * v
+
+
+def flare_distance(a_svc: float, j_max: float) -> float:
+    """Distance covered during cubic jerk-limited flare-out to standstill: a_0^3 / (6 j_max^2)."""
+    if a_svc <= 0.0 or j_max <= 0.0:
+        return 0.0
+    return (a_svc ** 3) / (6.0 * j_max * j_max)
+
+
+def flare_speed(a_svc: float, j_max: float) -> float:
+    """Speed at the start of flare-out: a_0^2 / (2 j_max)."""
+    if a_svc <= 0.0 or j_max <= 0.0:
+        return 0.0
+    return (a_svc ** 2) / (2.0 * j_max)
+
+
+def speed_reduction_envelope_mph(
+    dist_m: float,
+    target_mph: float,
+    now_mph: float,
+    a_decel: float = 0.55,
+    margin_m: float = 30.0,
+    t_delay: float = 0.90,
+) -> float:
+    """Max safe speed (mph) at ``dist_m`` ahead to comfortably reach ``target_mph``.
+
+    Used for distance-aware yellow/double-yellow signal approach and platform-start
+    entry speed control so the train does not brake prematurely when far away.
+    """
+    v_tgt = max(0.0, float(target_mph)) * MPH_TO_MPS
+    v_now = max(0.0, float(now_mph)) * MPH_TO_MPS
+    s_eff = max(0.0, float(dist_m) - margin_m - v_now * t_delay)
+    v_env = math.sqrt(v_tgt * v_tgt + 2.0 * max(0.1, a_decel) * s_eff)
+    return v_env * MPS_TO_MPH
+
+
+def braking_envelope(
+    s_rem_m: float,
+    v_mps: float,
+    params: ATOParams,
+    stop_margin_m: Optional[float] = None,
+) -> tuple[float, float, bool]:
+    """Compute C^1-continuous jerk-limited target speed and feedforward deceleration.
+
+    Returns ``(v_target_mps, a_ff_mps2, in_flare)`` for a stopping point at
+    remaining distance ``s_rem_m`` meters ahead.
+    """
+    margin = params.stop_margin_m if stop_margin_m is None else stop_margin_m
+    s_eff = s_rem_m - margin - max(0.0, v_mps) * params.t_delay
+    s_fl = flare_distance(params.a_service, params.j_max)
+    v_fl = flare_speed(params.a_service, params.j_max)
+
+    if s_eff <= 0.0:
+        if v_mps <= v_fl:
+            return 0.0, -0.5 * params.a_service, True
+        return 0.0, -params.a_max_brake, True
+
+    if s_eff <= s_fl:
+        # Cubic flare-out: v(s) = (9/2 * j_max * s^2)^(1/3), a(s) = -(6 * j_max^2 * s)^(1/3)
+        v_tgt = (4.5 * params.j_max * s_eff * s_eff) ** (1.0 / 3.0)
+        a_ff = -((6.0 * params.j_max * params.j_max * s_eff) ** (1.0 / 3.0))
+        return v_tgt, a_ff, True
+
+    # Constant service deceleration segment joined C^1-smoothly to flare-out
+    v_tgt = math.sqrt(v_fl * v_fl + 2.0 * params.a_service * (s_eff - s_fl))
+    return v_tgt, -params.a_service, False
+
+
+class BrakeCurveRecorder:
+    """Online brake-curve estimator that records actual deceleration per speed band.
+
+    Measures net specific brake deceleration ``a_max_brake = (-a_hat - drag) / u_brake``
+    across low (<35 mph), mid (35-70 mph), and high (>70 mph) speed bands so braking
+    envelopes and stop predictions adapt to each train's real braking performance.
+    """
+
+    BANDS = ("low", "mid", "high")
+
+    def __init__(self, data: Optional[dict] = None) -> None:
+        self._bands: dict[str, list[float]] = {b: [0.0, 0.0] for b in self.BANDS}  # [ema_a, count]
+        self._braking_since: Optional[float] = None
+        if data:
+            self.load_dict(data)
+
+    @staticmethod
+    def _band_for(v_mph: float) -> str:
+        if v_mph < 35.0:
+            return "low"
+        if v_mph < 70.0:
+            return "mid"
+        return "high"
+
+    def observe(
+        self,
+        v_mph: float,
+        a_hat: float,
+        drag: float,
+        handle_pos: float,
+        now_t: float,
+    ) -> Optional[float]:
+        """Record a deceleration sample when sustained service braking is active."""
+        brake_mag = -handle_pos
+        if brake_mag < 0.25 or v_mph < 5.0 or a_hat >= -0.12:
+            self._braking_since = None
+            return None
+        if self._braking_since is None:
+            self._braking_since = now_t
+            return None
+        # Wait >= 0.8s after brake onset so actuator build-up lag has settled
+        if (now_t - self._braking_since) < 0.8:
+            return None
+
+        net_brake = max(0.0, -a_hat - drag)
+        est_max = _clamp(net_brake / brake_mag, 0.45, 1.80)
+        band = self._band_for(v_mph)
+        ema, cnt = self._bands[band]
+        if cnt <= 0.0:
+            ema = est_max
+        else:
+            alpha = 0.20
+            ema = alpha * est_max + (1.0 - alpha) * ema
+        self._bands[band] = [ema, cnt + 1.0]
+        return ema
+
+    def effective_max_brake(self, v_mph: float, default: float) -> float:
+        """Return learned full-brake deceleration (m/s^2) blended smoothly with default."""
+        band = self._band_for(v_mph)
+        ema, cnt = self._bands[band]
+        if cnt <= 0.0:
+            # Fall back to overall average across any recorded bands
+            tot_cnt = sum(c for _, c in self._bands.values())
+            if tot_cnt <= 0.0:
+                return default
+            ema = sum(e * c for e, c in self._bands.values()) / tot_cnt
+            cnt = tot_cnt
+        weight = min(1.0, cnt / 5.0)
+        return weight * ema + (1.0 - weight) * default
+
+    def effective_service_decel(self, v_mph: float, default_service: float, default_max: float) -> float:
+        """Scale nominal service deceleration proportionally to learned brake capability."""
+        eff_max = self.effective_max_brake(v_mph, default_max)
+        ratio = default_service / max(0.2, default_max)
+        return _clamp(eff_max * ratio, 0.35, 1.25)
+
+    @property
+    def total_samples(self) -> int:
+        return int(sum(c for _, c in self._bands.values()))
+
+    def to_dict(self) -> dict:
+        return {
+            b: {"a_max": round(ema, 4), "samples": int(cnt)}
+            for b, (ema, cnt) in self._bands.items()
+            if cnt > 0
+        }
+
+    def load_dict(self, data: dict) -> None:
+        for b in self.BANDS:
+            entry = data.get(b)
+            if isinstance(entry, dict) and "a_max" in entry and "samples" in entry:
+                a_val = _clamp(float(entry["a_max"]), 0.45, 1.80)
+                cnt = max(0.0, float(entry["samples"]))
+                self._bands[b] = [a_val, cnt]
+
+
+class ATOController:
+    """Closed-loop physics-based ATO controller."""
+
+    def __init__(
+        self,
+        params: Optional[ATOParams] = None,
+        brake_curve: Optional[BrakeCurveRecorder] = None,
+    ) -> None:
+        self.params = params or ATOParams()
+        self.brake_curve = brake_curve or BrakeCurveRecorder()
+        self._last_v_mps: Optional[float] = None
+        self._last_t: Optional[float] = None
+        self._last_v_change_t: Optional[float] = None
+        self.a_hat: float = 0.0
+        self._integral: float = 0.0
+        self.last_decision: Optional[ATODecision] = None
+
+    def reset(self) -> None:
+        self._last_v_mps = None
+        self._last_t = None
+        self._last_v_change_t = None
+        self.a_hat = 0.0
+        self._integral = 0.0
+        self.last_decision = None
+
+    def _update_accel_estimate(self, v_mps: float, now_t: float) -> float:
+        p = self.params
+        if self._last_v_mps is not None and self._last_t is not None:
+            dt = now_t - self._last_t
+            if dt >= 0.05:
+                dv = v_mps - self._last_v_mps
+                if abs(dv) > 1e-6:
+                    # Measure over time since last speed change to reduce 1-mph quantization spikes
+                    eff_dt = max(dt, now_t - (self._last_v_change_t or self._last_t))
+                    inst_a = _clamp(dv / max(0.05, eff_dt), -2.5, 2.0)
+                    self.a_hat = p.accel_alpha * inst_a + (1.0 - p.accel_alpha) * self.a_hat
+                    self._last_v_change_t = now_t
+                elif self._last_v_change_t is not None and (now_t - self._last_v_change_t) > p.accel_stale_sec:
+                    self.a_hat *= 0.5
+                    if abs(self.a_hat) < 0.02:
+                        self.a_hat = 0.0
+                self._last_v_mps = v_mps
+                self._last_t = now_t
+        else:
+            self._last_v_mps = v_mps
+            self._last_t = now_t
+            self._last_v_change_t = now_t
+            self.a_hat = 0.0
+        return self.a_hat
+
+    def step(
+        self,
+        now_speed_mph: Optional[float],
+        target_speed_mph: Optional[float],
+        now_t: float,
+        spd_change_dir: int = 0,
+        force_stop: bool = False,
+        no_accel: bool = False,
+        stop_dist_m: Optional[float] = None,
+        red_dist_m: Optional[float] = None,
+        plat_start_dist_m: Optional[float] = None,
+        at_plat: bool = False,
+        stop_mark: bool = False,
+        creep_forward: bool = False,
+        actual_handle: Optional[float] = None,
+    ) -> ATODecision:
+        """Compute desired normalized handle position in [-1.0, +1.0]."""
+        p = self.params
+
+        if now_speed_mph is None:
+            dec = ATODecision(
+                handle=p.hold_brake_pos if force_stop else 0.0,
+                v_ref_mph=None,
+                v_env_mph=None,
+                a_cmd=0.0,
+                a_hat=self.a_hat,
+                regime="hold" if force_stop else "coast",
+            )
+            self.last_decision = dec
+            return dec
+
+        v_mps = max(0.0, float(now_speed_mph) * MPH_TO_MPS)
+        dt = (now_t - self._last_t) if self._last_t is not None else 0.45
+        dt = _clamp(dt, 0.05, 2.0)
+        a_hat = self._update_accel_estimate(v_mps, now_t)
+        drag = davis_decel(v_mps, p)
+
+        # Online brake-curve recording using observed handle position (or last commanded handle)
+        obs_handle = actual_handle if actual_handle is not None else (
+            self.last_decision.handle if self.last_decision is not None else 0.0
+        )
+        self.brake_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
+        eff_max_brake = self.brake_curve.effective_max_brake(float(now_speed_mph), p.a_max_brake)
+        eff_service = self.brake_curve.effective_service_decel(
+            float(now_speed_mph), p.a_service, p.a_max_brake
+        )
+        eff_params = (
+            ATOParams(
+                a_service=eff_service,
+                a_max_brake=eff_max_brake,
+                a_max_tract=p.a_max_tract,
+                j_max=p.j_max,
+                t_delay=p.t_delay,
+                stop_margin_m=p.stop_margin_m,
+                stop_mark_margin_m=p.stop_mark_margin_m,
+                speed_buffer_mph=p.speed_buffer_mph,
+                plat_entry_speed_mph=p.plat_entry_speed_mph,
+                a_signal_approach=p.a_signal_approach,
+                davis_a=p.davis_a,
+                davis_b=p.davis_b,
+                davis_c=p.davis_c,
+                kp=p.kp,
+                ki=p.ki,
+                kd=p.kd,
+                i_clamp=p.i_clamp,
+                coast_under_mps=p.coast_under_mps,
+                coast_over_mps=p.coast_over_mps,
+                accel_alpha=p.accel_alpha,
+                accel_stale_sec=p.accel_stale_sec,
+                hold_brake_pos=p.hold_brake_pos,
+            )
+            if self.brake_curve.total_samples > 0
+            else p
+        )
+
+        # Gentle self-correction creep when stopped short of platform / no door prompt
+        if creep_forward and red_dist_m is None:
+            self._integral = 0.0
+            if now_speed_mph < 3.0:
+                u, reg = 0.25, "creep"
+            elif now_speed_mph <= 4.5:
+                u, reg = 0.0, "creep"
+            else:
+                u, reg = -0.30, "brake"
+            dec = ATODecision(
+                handle=u,
+                v_ref_mph=4.0,
+                v_env_mph=None,
+                a_cmd=u * (p.a_max_tract if u >= 0 else p.a_max_brake),
+                a_hat=a_hat,
+                regime=reg,
+            )
+            self.last_decision = dec
+            return dec
+
+        # Standstill hold at platform / red signal / explicit force_stop at 0 speed
+        if (force_stop or at_plat) and now_speed_mph <= 0.5:
+            self._integral = 0.0
+            dec = ATODecision(
+                handle=p.hold_brake_pos,
+                v_ref_mph=0.0,
+                v_env_mph=0.0,
+                a_cmd=-p.a_service,
+                a_hat=a_hat,
+                regime="hold",
+            )
+            self.last_decision = dec
+            return dec
+
+        # Determine nearest active stopping distance (red signal or station/stop-mark stop)
+        active_stop_m: Optional[float] = None
+        margin_m = p.stop_mark_margin_m if stop_mark else p.stop_margin_m
+        if red_dist_m is not None and red_dist_m >= 0.0:
+            active_stop_m = red_dist_m
+            margin_m = max(p.stop_margin_m, 18.0)  # Extra safety margin before a red signal (EOA)
+        if stop_dist_m is not None and stop_dist_m >= 0.0:
+            if active_stop_m is None or stop_dist_m < active_stop_m:
+                active_stop_m = stop_dist_m
+                margin_m = p.stop_mark_margin_m if stop_mark else p.stop_margin_m
+
+        v_env_mps: Optional[float] = None
+        a_ff_brake: float = 0.0
+        in_flare: bool = False
+        if active_stop_m is not None:
+            v_env_mps, a_ff_brake, in_flare = braking_envelope(
+                active_stop_m, v_mps, eff_params, stop_margin_m=margin_m
+            )
+
+        # Fallback if force_stop is requested without a distance reading
+        if force_stop and active_stop_m is None:
+            # Smooth service brake proportional to speed (flare-out below 12 mph)
+            self._integral = 0.0
+            if now_speed_mph >= 35:
+                u = -0.95
+            elif now_speed_mph >= 15:
+                u = -0.70
+            else:
+                u = -_clamp(0.35 + 0.025 * now_speed_mph, 0.35, 0.65)
+            dec = ATODecision(
+                handle=u,
+                v_ref_mph=0.0,
+                v_env_mph=0.0,
+                a_cmd=u * p.a_max_brake,
+                a_hat=a_hat,
+                regime="brake",
+            )
+            self.last_decision = dec
+            return dec
+
+        # Compute SSEM speed ceiling (subtract small ATO buffer unless target is 0)
+        v_ceil_mps: Optional[float] = None
+        if target_speed_mph is not None:
+            if target_speed_mph <= 0:
+                v_ceil_mps = 0.0
+            else:
+                buf = min(p.speed_buffer_mph, max(0.0, target_speed_mph - 5.0))
+                v_ceil_mps = max(0.0, (target_speed_mph - buf) * MPH_TO_MPS)
+
+        # Platform-start entry envelope when approaching a station before the stop mark is visible:
+        # "in x miles" in the timetable is to the START of the platform, not the stop mark.
+        if plat_start_dist_m is not None and plat_start_dist_m >= 0.0 and stop_dist_m is None:
+            v_entry_mph = speed_reduction_envelope_mph(
+                plat_start_dist_m,
+                p.plat_entry_speed_mph,
+                now_speed_mph,
+                a_decel=eff_service,
+                margin_m=0.0,
+                t_delay=p.t_delay,
+            )
+            v_entry_mps = v_entry_mph * MPH_TO_MPS
+            v_ceil_mps = v_entry_mps if v_ceil_mps is None else min(v_ceil_mps, v_entry_mps)
+
+        # Combine civil/signal ceiling with distance braking envelope
+        if v_ceil_mps is not None and v_env_mps is not None:
+            v_ref_mps = min(v_ceil_mps, v_env_mps)
+        elif v_env_mps is not None:
+            v_ref_mps = v_env_mps
+        elif v_ceil_mps is not None:
+            v_ref_mps = v_ceil_mps
+        else:
+            dec = ATODecision(
+                handle=0.0,
+                v_ref_mph=None,
+                v_env_mph=None,
+                a_cmd=0.0,
+                a_hat=a_hat,
+                regime="coast",
+            )
+            self.last_decision = dec
+            return dec
+
+        # Is the distance braking curve currently binding?
+        on_brake_curve = (
+            v_env_mps is not None
+            and (v_ceil_mps is None or v_env_mps <= v_ceil_mps + 1.0)
+            and (v_mps >= v_env_mps - 1.5)
+        )
+
+        err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
+
+        # Pontryagin coasting regime: near cruise setpoint and not on a stopping curve
+        if (
+            not on_brake_curve
+            and not force_stop
+            and (-p.coast_over_mps <= err_v <= p.coast_under_mps)
+            and not (err_v < -0.2 and spd_change_dir > 0)
+        ):
+            self._integral *= 0.7  # Bleed integral gently while coasting
+            dec = ATODecision(
+                handle=0.0,
+                v_ref_mph=v_ref_mps * MPS_TO_MPH,
+                v_env_mph=(v_env_mps * MPS_TO_MPH) if v_env_mps is not None else None,
+                a_cmd=-drag,
+                a_hat=a_hat,
+                regime="coast",
+            )
+            self.last_decision = dec
+            return dec
+
+        # Feedforward acceleration
+        if on_brake_curve:
+            a_ff = a_ff_brake
+        elif err_v < -p.coast_over_mps:
+            a_ff = 0.0
+        else:
+            # Cruise / traction feedforward cancels running resistance
+            a_ff = drag
+
+        # Integral update with conditional anti-windup
+        if not (no_accel and err_v > 0.0):
+            self._integral = _clamp(self._integral + p.ki * err_v * dt, -p.i_clamp, p.i_clamp)
+
+        # PID + feedforward (derivative on measurement -kd * a_hat avoids kick on limit step)
+        a_cmd = a_ff + p.kp * err_v + self._integral - p.kd * a_hat
+
+        # Enforce no_accel (e.g. within 0.20 mi of station or at platform)
+        if no_accel and a_cmd > 0.0:
+            a_cmd = 0.0
+            self._integral = min(0.0, self._integral)
+
+        # Map commanded acceleration to normalized handle position in [-1.0, +1.0]
+        if a_cmd >= 0.0:
+            # Include drag compensation for traction side
+            u = _clamp((a_cmd + (0.0 if a_ff >= drag else drag)) / max(0.2, p.a_max_tract), 0.0, 1.0)
+            # Avoid tiny meaningless micro-throttle commands
+            if u < 0.08:
+                u = 0.0
+                regime = "coast"
+            else:
+                regime = "tract" if err_v > 1.5 else "cruise"
+        else:
+            # Natural drag assists braking, so net brake effort needed is |a_cmd| - drag
+            brake_decel_needed = max(0.0, -a_cmd - drag)
+            u = -_clamp(brake_decel_needed / max(0.2, eff_max_brake), 0.0, 1.0)
+            if abs(u) < 0.08 and not on_brake_curve:
+                u = 0.0
+                regime = "coast"
+            else:
+                regime = "flare" if (on_brake_curve and in_flare) else "brake"
+
+        dec = ATODecision(
+            handle=u,
+            v_ref_mph=v_ref_mps * MPS_TO_MPH,
+            v_env_mph=(v_env_mps * MPS_TO_MPH) if v_env_mps is not None else None,
+            a_cmd=a_cmd,
+            a_hat=a_hat,
+            regime=regime,
+        )
+        self.last_decision = dec
+        return dec

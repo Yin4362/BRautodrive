@@ -1,7 +1,9 @@
 """Screen capture, color/blob analysis, OCR helpers, and text parsers."""
 
 from collections import deque
+from datetime import datetime
 import re
+from zoneinfo import ZoneInfo
 
 from PIL import Image, ImageFilter, ImageOps
 import pytesseract
@@ -14,9 +16,49 @@ def has_bright(img, th=110, ratio=0.01):
     return bool(px) and (sum(v >= th for v in px) / len(px)) >= ratio
 
 
-def grab_rgb(sct, box):
+def grab_rgb(sct, box, frame=None):
+    if frame is not None:
+        x1 = max(0, int(box["left"]))
+        y1 = max(0, int(box["top"]))
+        x2 = min(frame.width, x1 + int(box["width"]))
+        y2 = min(frame.height, y1 + int(box["height"]))
+        if x2 <= x1 or y2 <= y1:
+            return Image.new("RGB", (1, 1))
+        return frame.crop((x1, y1, x2, y2))
+    if hasattr(sct, "grab_region"):
+        img = sct.grab_region(box)
+        return img if img is not None else Image.new("RGB", (1, 1))
     raw = sct.grab(box)
     return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+
+def read_throttle_bar(img):
+    """Detect the red handle bar inside the British Railway throttle gauge.
+
+    Returns a normalized signed position in [-1.0, +1.0] (+1.0 = FULL power,
+    0.0 = OFF, -1.0 = Full Brake / EB), or None if no red bar is visible.
+    """
+    if img is None or img.width < 10 or img.height < 20:
+        return None
+    rgb = img.convert("RGB")
+    px = rgb.load()
+    x_start = max(0, rgb.width - 16)
+    ys = []
+    for y in range(rgb.height):
+        for x in range(x_start, rgb.width):
+            r, g, b = px[x, y]
+            if r >= 180 and g <= 75 and b <= 75:
+                ys.append(y)
+    if len(ys) < 6:
+        return None
+    cy = sum(ys) / len(ys)
+    # In the 1080p gauge (~115px tall): FULL ~8%, OFF ~49%, Full Brake/EB ~82-90%
+    off_y = rgb.height * 0.49
+    top_y = rgb.height * 0.08
+    bot_y = rgb.height * 0.84
+    if cy <= off_y:
+        return max(0.0, min(1.0, (off_y - cy) / max(1.0, off_y - top_y)))
+    return -max(0.0, min(1.0, (cy - off_y) / max(1.0, bot_y - off_y)))
 
 
 def has_color(img, mode="red", ratio=0.015):
@@ -30,7 +72,7 @@ def has_color(img, mode="red", ratio=0.015):
     return (cnt / len(px)) >= ratio
 
 
-def count_dots(img):
+def count_dots(img, min_area=16):
     """Count yellow, red, white/light, and green signal blobs in a cropped signal image."""
     rgb = img.convert("RGB")
     w, h = rgb.size
@@ -44,7 +86,7 @@ def count_dots(img):
             r, g, b = px[x, y]
             if r >= 165 and g >= 130 and b <= 135 and r - b >= 65 and g - b >= 40:
                 ym[y][x] = True
-            elif r >= 165 and g <= 95 and b <= 95 and r - g >= 75 and r - b >= 75:
+            elif r >= 165 and g <= 125 and b <= 125 and r - g >= 65 and r - b >= 65:
                 rm[y][x] = True
             elif g >= 150 and r <= 120 and g - r >= 45 and g - b >= 45:
                 gm[y][x] = True
@@ -77,35 +119,117 @@ def count_dots(img):
                             if 0 <= nx < w and 0 <= ny < h and mask[ny][nx] and not vis[ny][nx]:
                                 vis[ny][nx] = True
                                 q.append((nx, ny))
-                    if area >= 16 and 0.5 <= ((x1 - x0 + 1) / max(1, y1 - y0 + 1)) <= 2.0:
+                    if area >= min_area and 0.5 <= ((x1 - x0 + 1) / max(1, y1 - y0 + 1)) <= 2.0:
                         n += 1
         return n
 
     return blobs(ym), blobs(rm), blobs(lm), blobs(gm)
 
 
-def ocr_dist_variants(img):
-    """多組前處理嘗試辨識距離/站點區域，回傳第一組非空字串"""
+def has_stop_mark(img, dots=None):
+    """Detect British Railway stop marks (car stop boards and buffer stops) in the signal box.
+
+    Covers:
+      - Red-and-white buffer stops (wide vivid red horizontal beam + white stripe).
+      - Purple/magenta or blue car stop boards (e.g. Class 80x purple '5', blue 'S'/car boards).
+      - Yellow/black hazard-bordered car stop boards (3+ yellow blobs; signals have at most 2).
+      - White or white-plaque car stop signs (solid horizontal white bands in upper 82% of box,
+        absent on standard dark colour-light signal heads).
+    Standard colour-light red/green/yellow signal dots return ``False``.
+    """
+    if img is None or img.width < 20 or img.height < 20:
+        return False
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    px = rgb.load()
+    total = max(1, w * h)
+
+    red_xs = []
+    white_cnt = 0
+    purple_cnt = 0
+    blue_cnt = 0
+    white_wide_rows = 0
+    wide_thresh = max(10, int(w * 0.25))
+    upper_h = int(h * 0.82)
+
+    for y in range(h):
+        run = 0
+        max_run = 0
+        for x in range(w):
+            r, g, b = px[x, y]
+            # Buffer stop uses vivid pure red (e.g. RGB(176, 0, 0)), distinct from pastel red signal (210, 97, 97)
+            if r >= 145 and g <= 45 and b <= 45 and r - g >= 110:
+                red_xs.append(x)
+            if r >= 195 and g >= 195 and b >= 195:
+                white_cnt += 1
+                run += 1
+                if run > max_run:
+                    max_run = run
+            else:
+                run = 0
+            # Purple / magenta car stop board (e.g. Class 80x purple square)
+            if r >= 110 and b >= 110 and g <= min(r, b) - 25:
+                purple_cnt += 1
+            # Sign-blue car stop board
+            elif b >= 120 and r <= 95 and b - r >= 45:
+                blue_cnt += 1
+        if y < upper_h and max_run >= wide_thresh:
+            white_wide_rows += 1
+
+    # 1. Red-and-white buffer stop
+    if len(red_xs) >= 120 and white_cnt >= 40:
+        span = (max(red_xs) - min(red_xs) + 1) / max(1, w)
+        if span >= 0.55:
+            return True
+
+    # 2. Purple/magenta or blue car stop sign (never present in colour-light signals)
+    if (purple_cnt / total) >= 0.03 or (blue_cnt / total) >= 0.04:
+        return True
+
+    y_dots, r_dots, _, g_dots = dots if dots is not None else count_dots(rgb, min_area=6)
+
+    # 3. Yellow/black hazard-bordered car stop sign (signals have at most 2 yellow dots)
+    if y_dots >= 3 and r_dots == 0 and g_dots == 0:
+        return True
+
+    # 4. White / white-plaque car stop sign (e.g. 'S', '4', '6', '8', 'CLASS 80x', 'PLATFORM X')
+    if white_wide_rows >= 4 and r_dots == 0 and g_dots == 0:
+        return True
+
+    return False
+
+
+def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
+    """多組前處理嘗試辨識距離/站點區域，優先回傳通過 validator 的字串"""
     scale = 4
     base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
     base = ImageOps.autocontrast(base, cutoff=1)
 
     variants = [
+        ImageOps.invert(base).point(lambda x: 255 if x > 135 else 0),
+        ImageOps.invert(base).point(lambda x: 255 if x > 115 else 0),
         base.point(lambda x: 255 if x > 105 else 0),
         base.point(lambda x: 255 if x > 80 else 0),
-        ImageOps.invert(base).point(lambda x: 255 if x > 105 else 0),
     ]
+    wl_cfg = f" -c tessedit_char_whitelist={whitelist}" if whitelist else ""
+    first_nonempty = ""
     for g in variants:
+        if border > 0:
+            g = ImageOps.expand(g, border=border, fill=255)
         for psm in (7, 6):
-            txt = pytesseract.image_to_string(g, config=f"--psm {psm}").strip()
+            txt = pytesseract.image_to_string(g, config=f"--psm {psm}{wl_cfg}").strip()
             cleaned = " ".join(txt.split()).strip()
-            if cleaned:
+            if not cleaned:
+                continue
+            if not first_nonempty:
+                first_nonempty = cleaned
+            if validator is None or validator(cleaned):
                 return cleaned
-    return ""
+    return first_nonempty
 
 
-def grab_dist_ocr(sct, box):
-    return ocr_dist_variants(grab_rgb(sct, box))
+def grab_dist_ocr(sct, box, frame=None, validator=None, whitelist=""):
+    return ocr_dist_variants(grab_rgb(sct, box, frame=frame), validator=validator, whitelist=whitelist)
 
 
 def parse_signal_distance(txt, allow_plain_meters=False):
@@ -118,6 +242,9 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     s = " ".join(txt.lower().replace(",", ".").replace("。", ".").split()).strip()
     if not s or s in {"--", "-", "ee", "na", "n/a", "none", "null"}:
         return None, None, None
+    # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi')
+    s = re.sub(r"in\s*[li|](\.\d+)", r"in 1\1", s)
+    s = re.sub(r"in(?=\d)", "in ", s)
 
     m_m = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*m(?![a-z])", s)
     if m_m:
@@ -126,7 +253,7 @@ def parse_signal_distance(txt, allow_plain_meters=False):
             return val_m / METERS_PER_MILE, "m", val_m
         return None, None, None
 
-    m_mi = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*mi\b", s)
+    m_mi = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:miles?|mi)\b", s)
     if m_mi:
         val_mi = float(m_mi.group(1))
         if 0.0 <= val_mi <= 50.0:
@@ -153,14 +280,16 @@ def parse_signal_distance(txt, allow_plain_meters=False):
 
 
 def parse_arrsta_dist(norm_txt):
-    """僅在出現明確進站距離格式（in X.Xmi / in XXm）時擷取距離，避免雜訊誤觸發"""
-    m_m = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*m(?![a-z])", norm_txt)
+    """僅在出現明確進站距離格式（in X.Xmi / in X.X miles / in XXm）時擷取距離，避免雜訊誤觸發"""
+    # Fix common OCR slip where 'in 1.57' becomes 'inl.57' or 'in l.57'
+    cleaned = re.sub(r"\bin\s*[li|](\.\d+)", r"in 1\1", norm_txt)
+    m_m = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*m(?![a-z])", cleaned)
     if m_m:
         val_m = float(m_m.group(1))
         if 0.0 < val_m <= 2000.0:
             return val_m / METERS_PER_MILE, f"in {val_m:g}m"
 
-    m_mi = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*mi\b", norm_txt)
+    m_mi = re.search(r"\bin\s*(\d+(?:\.\d+)?)\s*(?:miles?|mi)\b", cleaned)
     if m_mi:
         val_mi = float(m_mi.group(1))
         if 0.0 < val_mi <= 5.0:
@@ -174,21 +303,212 @@ def norm_ocr(txt):
     return "--" if not s or s.lower() in {"ee", "--", "-"} else s
 
 
-def ocr_img(img, wl="", psm=7, inv=False):
-    scale = 3 if min(img.size) <= 45 else 2
-    g = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-    g = ImageOps.autocontrast(g, cutoff=2)
-    g = g.filter(ImageFilter.MedianFilter(size=3))
+def ocr_img(
+    img,
+    wl="",
+    psm=7,
+    inv=False,
+    scale=None,
+    border=0,
+    median_filter=True,
+    use_value=False,
+    threshold=125,
+):
+    sc = scale if scale is not None else (3 if min(img.size) <= 45 else 2)
+    base = img.convert("HSV").getchannel("V") if use_value else ImageOps.grayscale(img)
+    g = base.resize((img.width * sc, img.height * sc), Image.Resampling.LANCZOS)
+    g = ImageOps.autocontrast(g, cutoff=1)
+    if median_filter:
+        g = g.filter(ImageFilter.MedianFilter(size=3))
     if inv:
-        g = ImageOps.invert(g).point(lambda x: 255 if x > 145 else 0)
+        g = ImageOps.invert(g).point(lambda x, th=threshold: 255 if x > th else 0)
     else:
-        g = g.point(lambda x: 255 if x > 125 else 0)
+        g = g.point(lambda x, th=threshold: 255 if x > th else 0)
+    if border > 0:
+        g = ImageOps.expand(g, border=border, fill=255)
     cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={wl}" if wl else "")
     return pytesseract.image_to_string(g, config=cfg).strip()
 
 
-def grab_ocr(sct, box, wl="", psm=7, inv=False):
-    return ocr_img(grab_rgb(sct, box), wl, psm, inv)
+def count_digit_groups(img):
+    """Count distinct horizontal ink groups of real digit height in a dark-bg speed crop.
+
+    Used to structurally reject dropped-digit OCR slips (e.g. '110' -> '10' when 3 groups exist).
+    """
+    if img is None or img.width < 4 or img.height < 6:
+        return 0
+    v = img.convert("HSV").getchannel("V")
+    w, h = v.size
+    px = v.load()
+    vals = sorted(px[x, y] for y in range(h) for x in range(w))
+    bg = vals[len(vals) // 3]
+    hi = vals[-1]
+    if hi - bg < 30:
+        return 0
+    th = bg + max(18, int((hi - bg) * 0.30))
+    # Ignore 1px outer top/bottom border if tall enough, to avoid dial bezel edge specks
+    y_lo = 1 if h >= 12 else 0
+    y_hi = h - 1 if h >= 12 else h
+    min_h = max(4, int((y_hi - y_lo) * 0.35))
+
+    groups = 0
+    in_grp = False
+    g_ymin = h
+    g_ymax = -1
+    for x in range(w):
+        col_ys = [y for y in range(y_lo, y_hi) if px[x, y] >= th]
+        if col_ys:
+            if not in_grp:
+                in_grp = True
+                g_ymin = col_ys[0]
+                g_ymax = col_ys[-1]
+            else:
+                if col_ys[0] < g_ymin:
+                    g_ymin = col_ys[0]
+                if col_ys[-1] > g_ymax:
+                    g_ymax = col_ys[-1]
+        elif in_grp:
+            if (g_ymax - g_ymin + 1) >= min_h:
+                groups += 1
+            in_grp = False
+    if in_grp and (g_ymax - g_ymin + 1) >= min_h:
+        groups += 1
+    return groups
+
+
+def _prep_soft_value(img, scale=6, border=24):
+    """Prepare an anti-aliased black-on-white HSV Value image for Tesseract 5 LSTM."""
+    v = img.convert("HSV").getchannel("V")
+    w, h = v.size
+    px = v.load()
+    vals = sorted(px[x, y] for y in range(h) for x in range(w))
+    bg = vals[len(vals) // 3]
+    hi = vals[-1]
+    if hi - bg < 25:
+        return None
+    scale_f = 255.0 / max(1, hi - bg)
+    v_norm = v.point(lambda p: 0 if p <= bg + 12 else min(255, int((p - bg) * scale_f)))
+    v_up = v_norm.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
+    inv = ImageOps.invert(v_up)
+    return ImageOps.expand(inv, border=border, fill=255)
+
+
+def ocr_speed_digits(
+    img,
+    inv=True,
+    scale=None,
+    border=0,
+    median_filter=False,
+    min_val=0,
+    max_val=250,
+    multiples_of_5=False,
+):
+    """Read speedometer or speed-limit digits using anti-aliased HSV Value + digit-count guard.
+
+    Preserves full contrast for red/yellow/white digits, avoids harsh binarization erosion
+    on thin '1' strokes, and rejects readings with fewer digits than the visually detected
+    digit groups (preventing '110' -> '10' and '15' -> '5').
+    Returns ``(parsed_int_or_None, raw_text)``.
+    """
+    first_raw = ""
+    votes: dict[int, int] = {}
+    raw_by_val: dict[int, str] = {}
+    min_digits = min(count_digit_groups(img), 3) if inv else 0
+
+    def _record(raw: str):
+        nonlocal first_raw
+        if raw and not first_raw:
+            first_raw = raw
+        m = re.search(r"(\d{1,3})", raw)
+        if not m:
+            return None
+        val = int(m.group(1))
+        if not (min_val <= val <= max_val):
+            return None
+        if multiples_of_5 and (val % 5 != 0):
+            return None
+        if min_digits >= 2 and len(str(val)) < min_digits:
+            return None
+        votes[val] = votes.get(val, 0) + 1
+        raw_by_val.setdefault(val, raw)
+        return val
+
+    # 1. Primary passes: soft anti-aliased HSV Value (ideal for Tesseract 5 LSTM)
+    if inv:
+        soft_im = _prep_soft_value(img, scale=6, border=max(20, border))
+        if soft_im is not None:
+            soft_psms = (10, 7, 8) if min_digits == 1 else (7, 8)
+            for psm in soft_psms:
+                raw = pytesseract.image_to_string(
+                    soft_im, config=f"--psm {psm} -c tessedit_char_whitelist=0123456789"
+                ).strip()
+                val = _record(raw)
+                if val is not None and votes[val] >= 2:
+                    return val, raw_by_val[val]
+
+    # 2. Fallback passes: binary HSV Value & grayscale
+    passes = (
+        [(True, 145, 7), (True, 165, 7), (True, 145, 8), (False, 145, 7)]
+        if inv
+        else [(True, 125, 7), (True, 105, 7), (True, 125, 8), (False, 125, 7)]
+    )
+    for use_v, th, psm in passes:
+        raw = ocr_img(
+            img,
+            "0123456789",
+            psm=psm,
+            inv=inv,
+            scale=scale,
+            border=border,
+            median_filter=median_filter,
+            use_value=use_v,
+            threshold=th,
+        )
+        val = _record(raw)
+        if val is not None and votes[val] >= 2:
+            return val, raw_by_val[val]
+
+    if not votes and inv and border > 0 and min_digits <= 1:
+        raw = ocr_img(
+            img,
+            "0123456789",
+            psm=10,
+            inv=inv,
+            scale=scale,
+            border=border,
+            median_filter=median_filter,
+            use_value=True,
+            threshold=145,
+        )
+        val = _record(raw)
+        if val is not None:
+            return val, raw_by_val[val]
+
+    if not votes:
+        return None, first_raw
+
+    best = max(votes.keys(), key=lambda v: (votes[v], len(str(v)), v))
+    return best, raw_by_val[best]
+
+
+def get_uk_time_hms():
+    """Return current real-world UK time (Europe/London, GMT/BST) as 'HH:MM:SS', or None if unavailable."""
+    try:
+        return datetime.now(ZoneInfo("Europe/London")).strftime("%H:%M:%S")
+    except Exception:
+        return None
+
+
+def grab_ocr(sct, box, wl="", psm=7, inv=False, frame=None, scale=None, border=0, median_filter=True):
+    return ocr_img(
+        grab_rgb(sct, box, frame=frame),
+        wl,
+        psm,
+        inv,
+        scale=scale,
+        border=border,
+        median_filter=median_filter,
+    )
 
 
 def parse_sec(s, has_s=False):
@@ -200,11 +520,27 @@ def parse_sec(s, has_s=False):
     return None if (h > 23 or mi > 59 or sec > 59) else h * 3600 + mi * 60 + sec
 
 
-def extract_expt_time(txt):
-    """偵測文字中是否包含 'Expt.'（或 'Expt'），若有則擷取其後方的 HH:MM 時間秒數"""
+def parse_hm_with_half(txt):
+    """Parse HH:MM with optional British Railway half-minute marker ('½', '1/2', OCR '¥2'/'V2'/'Ya'/'%'/' 2')."""
     if not txt:
         return None
-    m = re.search(r"\bexpt\.?[\s:：-]*(\d{1,2}:\d{2})\b", txt.strip(), flags=re.IGNORECASE)
+    m = re.search(r"(?<!\d)(\d{2}:\d{2})(?!\d)(.*)", txt.strip())
     if not m:
         return None
-    return parse_sec(m.group(1))
+    base = parse_sec(m.group(1))
+    if base is None:
+        return None
+    tail = m.group(2).strip()
+    if tail and re.match(r"^(?:½|1/2|%|¥\s*[2%]?|v\s*2|ya|2\b)", tail, flags=re.IGNORECASE):
+        return base + 30
+    return base
+
+
+def extract_expt_time(txt):
+    """偵測文字中是否包含 'Expt.'（或 'Expt'），若有則擷取其後方的 HH:MM（含 ½ 半分）時間秒數"""
+    if not txt:
+        return None
+    m = re.search(r"\bexpt\.?[\s:：-]*(.+)$", txt.strip(), flags=re.IGNORECASE)
+    if not m:
+        return None
+    return parse_hm_with_half(m.group(1))

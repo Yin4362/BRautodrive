@@ -22,11 +22,14 @@ REGIONS = {
 }
 
 # Window dimensions
-WIN_W, WIN_H = 790, 470
+WIN_W, WIN_H = 840, 520
+
+# Advanced throttle closed-loop update interval (seconds)
+ADV_CONTROL_INTERVAL = 0.45
 
 # Speed & distance thresholds
 MIN_LIMIT, MAX_LIMIT = 5, 250
-MAX_SPD_JUMP = 60  # 單次輪詢允許的最大合理速度跳變（mph）
+MAX_SPD_JUMP = 25  # 單次輪詢允許的最大合理速度跳變（mph）
 PLAT_BRAKE_SPD, PLAT_CLOSE_SPD = 45, 35
 METERS_PER_MILE = 1609.344
 PLAT_CLOSE_METERS = 70.0
