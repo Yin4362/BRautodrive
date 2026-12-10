@@ -1,9 +1,11 @@
 """Unit tests for GoA4 vision: screen detection, card segmentation, badges, and Consist Stats."""
 
+import random
 import unittest
 
 from PIL import Image, ImageDraw, ImageFont
 
+from brautodrive.goa4 import GoA4Action, GoA4Controller, select_route_card
 from brautodrive.goa4_vision import (
     ConsistStats,
     RouteCard,
@@ -15,6 +17,8 @@ from brautodrive.goa4_vision import (
     parse_card_text,
     parse_consist_stats_text,
 )
+from brautodrive.pointer_backend import NullPointerSender
+from brautodrive.settings import GoA4Settings
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -397,6 +401,524 @@ class TestDetectScreenSynthetic(unittest.TestCase):
                 draw.ellipse((10, 8, 38, 36), fill=color)
                 _draw_centered_text(draw, (10, 8, 38, 36), letter, badge_font)
                 self.assertEqual(_classify_badges(card), (expected,))
+
+
+def _make_card(
+    index: int,
+    title: str,
+    service_types: tuple[str, ...] = ("Intercity",),
+    coins: tuple[int | None, int | None] = (300, 300),
+    mins: tuple[int | None, int | None] = (30, 30),
+    stops: int | None = None,
+    center: tuple[float, float] | None = None,
+) -> RouteCard:
+    y1 = 220 + index * 110
+    y2 = y1 + 95
+    cx, cy = center if center is not None else (150.0, (y1 + y2) / 2.0)
+    return RouteCard(
+        index=index,
+        bbox=(20, y1, 280, y2),
+        center=(cx, cy),
+        title=title,
+        service_types=service_types,
+        coins_min=coins[0],
+        coins_max=coins[1],
+        mins_min=mins[0],
+        mins_max=mins[1],
+        stops=stops,
+        raw_text=title,
+    )
+
+
+class TestSelectRouteCard(unittest.TestCase):
+    def test_scoring_policies_coins_per_min_highest_coins_shortest_random(self):
+        cards = [
+            _make_card(0, "Alpha", coins=(200, 200), mins=(10, 10)),   # 20 cpm, 200 coins, 10 min
+            _make_card(1, "Beta", coins=(600, 640), mins=(60, 60)),    # 10.3 cpm, 640 coins, 60 min
+            _make_card(2, "Gamma", coins=(150, 150), mins=(8, 8)),     # 18.75 cpm, 150 coins, 8 min
+            _make_card(3, "Unparsed", coins=(None, None), mins=(None, None)),
+        ]
+
+        c_cpm, _ = select_route_card(
+            cards, GoA4Settings(policy="coins_per_min"), stage="destination", visit_counts={}, visit_order=[]
+        )
+        self.assertIsNotNone(c_cpm)
+        assert c_cpm is not None
+        self.assertEqual(c_cpm.title, "Alpha")
+
+        c_high, _ = select_route_card(
+            cards, GoA4Settings(policy="highest_coins"), stage="destination", visit_counts={}, visit_order=[]
+        )
+        assert c_high is not None
+        self.assertEqual(c_high.title, "Beta")
+
+        c_short, _ = select_route_card(
+            cards, GoA4Settings(policy="shortest"), stage="destination", visit_counts={}, visit_order=[]
+        )
+        assert c_short is not None
+        self.assertEqual(c_short.title, "Gamma")
+
+        c_rand_a, _ = select_route_card(
+            cards,
+            GoA4Settings(policy="random"),
+            stage="destination",
+            visit_counts={},
+            visit_order=[],
+            rng=random.Random(7),
+        )
+        c_rand_b, _ = select_route_card(
+            cards,
+            GoA4Settings(policy="random"),
+            stage="destination",
+            visit_counts={},
+            visit_order=[],
+            rng=random.Random(7),
+        )
+        self.assertIsNotNone(c_rand_a)
+        self.assertEqual(c_rand_a, c_rand_b)
+
+    def test_service_types_filter(self):
+        cards = [
+            _make_card(0, "A", service_types=("Intercity",), coins=(500, 500), mins=(50, 50)),
+            _make_card(1, "B", service_types=("Regional",), coins=(400, 400), mins=(45, 45)),
+            _make_card(2, "C", service_types=("Shuttle",), coins=(120, 120), mins=(12, 12)),
+            _make_card(3, "D", service_types=("ECS",), coins=(60, 60), mins=(8, 8)),
+        ]
+        for stype, expected_title in (
+            ("Intercity", "A"),
+            ("Regional", "B"),
+            ("Shuttle", "C"),
+            ("ECS", "D"),
+        ):
+            with self.subTest(service_type=stype):
+                chosen, _ = select_route_card(
+                    cards,
+                    GoA4Settings(policy="highest_coins", service_types=[stype]),
+                    stage="destination",
+                    visit_counts={},
+                    visit_order=[],
+                )
+                assert chosen is not None
+                self.assertEqual(chosen.title, expected_title)
+
+    def test_two_destination_shuttle_with_fuzzy_match(self):
+        cards = [
+            _make_card(0, "Norrington", coins=(900, 900), mins=(30, 30)),
+            _make_card(1, "Cuffiey", coins=(400, 400), mins=(20, 20)),  # OCR typo for Cuffley
+            _make_card(2, "Pencarn", coins=(300, 300), mins=(20, 20)),
+        ]
+        settings = GoA4Settings(
+            policy="highest_coins",
+            allowed_destinations=["Pencarn", "Cuffley"],
+        )
+        chosen, _ = select_route_card(cards, settings, stage="destination", visit_counts={}, visit_order=[])
+        assert chosen is not None
+        self.assertEqual(chosen.title, "Cuffiey")
+
+    def test_excluded_destinations_blacklist(self):
+        cards = [
+            _make_card(0, "Cuffley", coins=(800, 800), mins=(20, 20)),
+            _make_card(1, "Pencarn", coins=(300, 300), mins=(20, 20)),
+        ]
+        settings = GoA4Settings(policy="highest_coins", excluded_destinations=["Cuffley"])
+        chosen, _ = select_route_card(cards, settings, stage="destination", visit_counts={}, visit_order=[])
+        assert chosen is not None
+        self.assertEqual(chosen.title, "Pencarn")
+
+    def test_spread_mode_prefers_least_visited_then_least_recently_visited(self):
+        cards = [
+            _make_card(0, "Cuffley", coins=(900, 900), mins=(20, 20)),
+            _make_card(1, "Pencarn", coins=(300, 300), mins=(20, 20)),
+            _make_card(2, "Norrington", coins=(200, 200), mins=(20, 20)),
+        ]
+        settings = GoA4Settings(policy="highest_coins", spread_mode=True)
+
+        # Norrington has 0 visits -> wins despite lowest coins
+        chosen, _ = select_route_card(
+            cards,
+            settings,
+            stage="destination",
+            visit_counts={"Cuffley": 2, "Pencarn": 1},
+            visit_order=["Cuffley", "Pencarn", "Cuffley"],
+        )
+        assert chosen is not None
+        self.assertEqual(chosen.title, "Norrington")
+
+        # All visited once -> least-recently-visited (Pencarn) wins
+        chosen2, _ = select_route_card(
+            cards,
+            settings,
+            stage="destination",
+            visit_counts={"Cuffley": 1, "Pencarn": 1, "Norrington": 1},
+            visit_order=["Pencarn", "Norrington", "Cuffley"],
+        )
+        assert chosen2 is not None
+        self.assertEqual(chosen2.title, "Pencarn")
+
+    def test_duration_and_stops_filters(self):
+        dest_cards = [
+            _make_card(0, "Short", coins=(300, 300), mins=(10, 10)),
+            _make_card(1, "Medium", coins=(300, 300), mins=(25, 35)),
+            _make_card(2, "Long", coins=(900, 900), mins=(70, 70)),
+        ]
+        chosen_dur, _ = select_route_card(
+            dest_cards,
+            GoA4Settings(policy="highest_coins", min_duration_mins=20, max_duration_mins=45),
+            stage="destination",
+            visit_counts={},
+            visit_order=[],
+        )
+        assert chosen_dur is not None
+        self.assertEqual(chosen_dur.title, "Medium")
+
+        pattern_cards = [
+            _make_card(0, "Intercity (3 stops)", coins=(500, 500), mins=(25, 25), stops=3),
+            _make_card(1, "Semifast (7 stops)", coins=(400, 400), mins=(35, 35), stops=7),
+            _make_card(2, "Regional (14 stops)", coins=(600, 600), mins=(55, 55), stops=14),
+        ]
+        chosen_stops, _ = select_route_card(
+            pattern_cards,
+            GoA4Settings(policy="highest_coins", min_stops=5, max_stops=10),
+            stage="pattern",
+            visit_counts={},
+            visit_order=[],
+        )
+        assert chosen_stops is not None
+        self.assertEqual(chosen_stops.title, "Semifast (7 stops)")
+
+    def test_filter_fallback_relax_vs_stop(self):
+        cards = [
+            _make_card(0, "Pencarn", service_types=("Regional",), coins=(250, 250), mins=(60, 60)),
+            _make_card(1, "Cuffley", service_types=("Intercity",), coins=(500, 500), mins=(60, 60)),
+        ]
+        # Strict filters match nothing because max_duration_mins=15
+        stop_settings = GoA4Settings(
+            policy="highest_coins",
+            service_types=["Intercity"],
+            max_duration_mins=15,
+            filter_fallback="stop",
+        )
+        chosen_stop, reason_stop = select_route_card(
+            cards, stop_settings, stage="destination", visit_counts={}, visit_order=[]
+        )
+        self.assertIsNone(chosen_stop)
+        self.assertIn("stop", reason_stop.lower())
+
+        # With relax, duration filter is relaxed first while preserving service_types=["Intercity"]
+        relax_settings = GoA4Settings(
+            policy="highest_coins",
+            service_types=["Intercity"],
+            max_duration_mins=15,
+            filter_fallback="relax",
+        )
+        chosen_relax, reason_relax = select_route_card(
+            cards, relax_settings, stage="destination", visit_counts={}, visit_order=[]
+        )
+        assert chosen_relax is not None
+        self.assertEqual(chosen_relax.title, "Cuffley")
+        self.assertIn("relax", reason_relax.lower())
+
+        # If all cards are excluded, relax falls back to first card
+        all_excl = GoA4Settings(
+            excluded_destinations=["Pencarn", "Cuffley"],
+            filter_fallback="relax",
+        )
+        chosen_first, _ = select_route_card(
+            cards, all_excl, stage="destination", visit_counts={}, visit_order=[]
+        )
+        assert chosen_first is not None
+        self.assertEqual(chosen_first.index, 0)
+
+
+class TestGoA4Controller(unittest.TestCase):
+    def _dummy_frame(self, size: tuple[int, int] = (1920, 1046)) -> Image.Image:
+        return Image.new("RGB", size, (16, 20, 24))
+
+    def test_full_happy_path_and_visit_recording(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            policy="coins_per_min",
+            max_scrolls=0,
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+            hud_missing_grace_sec=1.0,
+        )
+
+        detections = [
+            ScreenDetection(screen=RouteScreen.ROUTE_COMPLETED, action_button=(960.0, 620.0)),
+            ScreenDetection(
+                screen=RouteScreen.CHOOSE_DESTINATION,
+                cards=(
+                    _make_card(0, "Pencarn", coins=(200, 200), mins=(40, 40), center=(150.0, 280.0)),
+                    _make_card(1, "Cuffley", coins=(500, 500), mins=(25, 25), center=(150.0, 390.0)),
+                ),
+                sidebar_center=(150.0, 500.0),
+            ),
+            ScreenDetection(
+                screen=RouteScreen.CHOOSE_PATTERN,
+                cards=(
+                    _make_card(0, "Intercity (6 stops)", coins=(500, 500), mins=(25, 25), stops=6, center=(150.0, 280.0)),
+                ),
+                sidebar_center=(150.0, 500.0),
+            ),
+            ScreenDetection(screen=RouteScreen.CONFIRM_START, action_button=(1100.0, 990.0)),
+        ]
+        det_iter = iter(detections)
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: next(det_iter, ScreenDetection(screen=RouteScreen.NONE)),
+            consist_detector=lambda _f: None,
+        )
+
+        # Normal driving (HUD visible) -> stays idle, no clicks
+        act = ctrl.step(frame, hud_visible=True, now=0.0, active=True)
+        self.assertIsInstance(act, GoA4Action)
+        self.assertEqual(act.state, "idle")
+        self.assertFalse(act.pause_ato)
+        self.assertEqual(len(pointer.events), 0)
+
+        # Within HUD missing grace window -> still idle
+        act_grace = ctrl.step(frame, hud_visible=False, now=0.5, active=True)
+        self.assertEqual(act_grace.state, "idle")
+        self.assertEqual(len(pointer.events), 0)
+
+        # 1) ROUTE_COMPLETED -> pause ATO + click Choose Next Route
+        act1 = ctrl.step(frame, hud_visible=False, now=1.5, active=True)
+        self.assertEqual(act1.state, "route_completed")
+        self.assertTrue(act1.pause_ato)
+        self.assertTrue(act1.reset_route_state)
+        self.assertEqual(len(pointer.events), 1)
+        self.assertEqual((pointer.events[0]["x"], pointer.events[0]["y"]), (960.0, 620.0))
+
+        # 2) CHOOSE_DESTINATION -> pick Cuffley (20 cpm vs 5 cpm)
+        act2 = ctrl.step(frame, hud_visible=False, now=3.0, active=True)
+        self.assertEqual(act2.state, "choose_destination")
+        self.assertTrue(act2.pause_ato)
+        self.assertEqual(len(pointer.events), 2)
+        self.assertEqual((pointer.events[1]["x"], pointer.events[1]["y"]), (150.0, 390.0))
+
+        # 3) CHOOSE_PATTERN -> pick Intercity (6 stops)
+        act3 = ctrl.step(frame, hud_visible=False, now=4.5, active=True)
+        self.assertEqual(act3.state, "choose_pattern")
+        self.assertEqual(len(pointer.events), 3)
+        self.assertEqual((pointer.events[2]["x"], pointer.events[2]["y"]), (150.0, 280.0))
+
+        # 4) CONFIRM_START -> click Start Route, record visit, enter wait_hud_ready
+        act4 = ctrl.step(frame, hud_visible=False, now=6.0, active=True)
+        self.assertEqual(act4.state, "wait_hud_ready")
+        self.assertTrue(act4.pause_ato)
+        self.assertEqual(len(pointer.events), 4)
+        self.assertEqual((pointer.events[3]["x"], pointer.events[3]["y"]), (1100.0, 990.0))
+        self.assertEqual(ctrl.visit_counts.get("Cuffley"), 1)
+        self.assertEqual(ctrl.visit_order, ["Cuffley"])
+
+        # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks to resume ATO
+        act5 = ctrl.step(frame, hud_visible=True, now=7.0, active=True)
+        self.assertEqual(act5.state, "wait_hud_ready")
+        self.assertFalse(act5.resume_ato)
+
+        act6 = ctrl.step(frame, hud_visible=True, now=7.5, active=True)
+        self.assertEqual(act6.state, "idle")
+        self.assertTrue(act6.resume_ato)
+        self.assertFalse(act6.pause_ato)
+
+    def test_inactive_mode_pauses_ato_without_clicking(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        ctrl = GoA4Controller(
+            settings=GoA4Settings(poll_interval_sec=0.5),
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(
+                screen=RouteScreen.ROUTE_COMPLETED, action_button=(960.0, 620.0)
+            ),
+            consist_detector=lambda _f: None,
+        )
+
+        act = ctrl.step(frame, hud_visible=False, now=2.0, active=False)
+        self.assertTrue(act.pause_ato)
+        self.assertTrue(act.reset_route_state)
+        self.assertEqual(act.state, "route_completed")
+        self.assertEqual(len(pointer.events), 0)
+
+    def test_esc_menu_or_map_does_not_click_or_enter_route_completed(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        ctrl = GoA4Controller(
+            settings=GoA4Settings(poll_interval_sec=0.5),
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(screen=RouteScreen.NONE),
+            consist_detector=lambda _f: None,
+        )
+
+        act = ctrl.step(frame, hud_visible=False, now=2.0, active=True)
+        self.assertEqual(act.state, "idle")
+        self.assertFalse(act.pause_ato)
+        self.assertFalse(act.reset_route_state)
+        self.assertEqual(len(pointer.events), 0)
+
+    def test_passive_consist_stats_emitted_once_per_unique_consist(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        stats_a = ConsistStats(
+            top_speed_mph=125,
+            acceleration_mps2=0.7,
+            braking_mps2=1.0,
+            length_m=126,
+            coaches=6,
+            power_modes=("Diesel",),
+            service_types=("Intercity",),
+        )
+        stats_b = ConsistStats(
+            top_speed_mph=60,
+            acceleration_mps2=0.8,
+            braking_mps2=1.1,
+            length_m=54,
+            coaches=3,
+            power_modes=("Electric (Battery)",),
+            service_types=("Regional",),
+        )
+        current_stats = [stats_a]
+        ctrl = GoA4Controller(
+            settings=GoA4Settings(poll_interval_sec=0.5),
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(screen=RouteScreen.NONE),
+            consist_detector=lambda _f: current_stats[0],
+        )
+
+        act1 = ctrl.step(frame, hud_visible=False, now=1.0, active=False)
+        self.assertEqual(act1.consist_stats, stats_a)
+
+        # Same consist on subsequent poll -> must not re-emit
+        act2 = ctrl.step(frame, hud_visible=False, now=2.0, active=False)
+        self.assertIsNone(act2.consist_stats)
+
+        # Different consist -> emits once
+        current_stats[0] = stats_b
+        act3 = ctrl.step(frame, hud_visible=False, now=3.0, active=False)
+        self.assertEqual(act3.consist_stats, stats_b)
+
+    def test_retry_cap_triggers_backoff_without_spam_clicking(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+            max_retries=2,
+        )
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(
+                screen=RouteScreen.ROUTE_COMPLETED, action_button=(960.0, 620.0)
+            ),
+            consist_detector=lambda _f: None,
+        )
+
+        # 2 retries succeed in clicking
+        ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        ctrl.step(frame, hud_visible=False, now=2.5, active=True)
+        self.assertEqual(len(pointer.events), 2)
+
+        # 3rd attempt hits max_retries -> enters 10s backoff, no click
+        act_backoff = ctrl.step(frame, hud_visible=False, now=4.0, active=True)
+        self.assertEqual(len(pointer.events), 2)
+        self.assertIsNotNone(act_backoff.log_message)
+
+        # Still inside 10s backoff at t=10.0 -> no click
+        ctrl.step(frame, hud_visible=False, now=10.0, active=True)
+        self.assertEqual(len(pointer.events), 2)
+
+        # After 10s backoff expires at t=14.5 -> allowed to retry again
+        ctrl.step(frame, hud_visible=False, now=14.5, active=True)
+        self.assertEqual(len(pointer.events), 3)
+
+    def test_scroll_scan_and_scroll_back_to_best_card(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            policy="highest_coins",
+            max_scrolls=1,
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+        )
+        page0 = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(
+                _make_card(0, "Cuffley", coins=(800, 800), mins=(40, 40), center=(150.0, 280.0)),
+                _make_card(1, "Pencarn", coins=(300, 300), mins=(25, 25), center=(150.0, 390.0)),
+            ),
+            sidebar_center=(150.0, 500.0),
+        )
+        page1 = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(
+                _make_card(0, "Pencarn", coins=(300, 300), mins=(25, 25), center=(150.0, 280.0)),
+                _make_card(1, "Stonebrook", coins=(450, 450), mins=(30, 30), center=(150.0, 390.0)),
+            ),
+            sidebar_center=(150.0, 500.0),
+        )
+        scroll_pos = [0]
+
+        class ScrollingNullPointer(NullPointerSender):
+            def scroll(self, frame_x, frame_y, delta, frame_size, step_delay=0.03):
+                ok = super().scroll(frame_x, frame_y, delta, frame_size, step_delay=step_delay)
+                if delta < 0:
+                    scroll_pos[0] = min(1, scroll_pos[0] + 1)
+                elif delta > 0:
+                    scroll_pos[0] = max(0, scroll_pos[0] - 1)
+                return ok
+
+        sp = ScrollingNullPointer()
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=sp,
+            detector=lambda _f: page0 if scroll_pos[0] == 0 else page1,
+            consist_detector=lambda _f: None,
+        )
+
+        # Tick 1: scans page 0, scrolls down
+        ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        # Tick 2: scans page 1 (max_scrolls=1 reached), winner is Cuffley (not visible on page 1) -> scrolls up
+        ctrl.step(frame, hud_visible=False, now=2.0, active=True)
+        # Tick 3: back on page 0 -> Cuffley visible -> clicks Cuffley at (150.0, 280.0)
+        ctrl.step(frame, hud_visible=False, now=3.0, active=True)
+
+        clicks = [e for e in sp.events if e["action"] == "click"]
+        scrolls = [e for e in sp.events if e["action"] == "scroll"]
+        self.assertEqual(len(scrolls), 2)
+        self.assertLess(scrolls[0]["delta"], 0)
+        self.assertGreater(scrolls[1]["delta"], 0)
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual((clicks[0]["x"], clicks[0]["y"]), (150.0, 280.0))
+
+    def test_wait_hud_ready_timeout_rechecks_screen(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+            hud_ready_timeout_sec=5.0,
+        )
+        screen_state = [ScreenDetection(screen=RouteScreen.CONFIRM_START, action_button=(1100.0, 990.0))]
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: screen_state[0],
+            consist_detector=lambda _f: None,
+        )
+
+        # Click Start Route -> enters wait_hud_ready
+        act1 = ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        self.assertEqual(act1.state, "wait_hud_ready")
+
+        # Timeout expires while screen is NONE -> returns to idle with warning
+        screen_state[0] = ScreenDetection(screen=RouteScreen.NONE)
+        act_timeout = ctrl.step(frame, hud_visible=False, now=7.0, active=True)
+        self.assertEqual(act_timeout.state, "idle")
+        self.assertFalse(act_timeout.resume_ato)
+        self.assertIsNotNone(act_timeout.log_message)
 
 
 if __name__ == "__main__":
