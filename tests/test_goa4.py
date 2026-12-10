@@ -974,5 +974,172 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertIsNotNone(act_timeout.log_message)
 
 
+class TestGoA4VisionRegressions(unittest.TestCase):
+    """Regression tests for edge cases uncovered against real British Railway screenshots."""
+
+    def test_route_completed_tightly_cropped_square_modal(self):
+        # Mirrors a tightly cropped ~409x406 Route Completed modal where pills span ~64% of width
+        w, h = 410, 406
+        img = Image.new("RGB", (w, h), (22, 24, 28))
+        draw = ImageDraw.Draw(img)
+        title_font = _load_font(18)
+        btn_font = _load_font(15)
+        draw.rounded_rectangle((66, 78, 348, 322), radius=14, fill=(36, 40, 46), outline=(85, 90, 98), width=1)
+        _draw_centered_text(draw, (76, 84, 338, 114), "Route Completed", title_font)
+        draw.rounded_rectangle((76, 256, 338, 282), radius=12, fill=(84, 158, 86))
+        _draw_centered_text(draw, (76, 256, 338, 282), "Choose Next Route", btn_font)
+        draw.rounded_rectangle((76, 288, 338, 314), radius=12, fill=(172, 92, 92))
+        _draw_centered_text(draw, (76, 288, 338, 314), "Despawn", btn_font)
+
+        det = detect_screen(img)
+        self.assertEqual(det.screen, RouteScreen.ROUTE_COMPLETED)
+        self.assertIsNotNone(det.action_button)
+        assert det.action_button is not None
+        ax, ay = det.action_button
+        self.assertTrue(76 <= ax <= 338 and 256 <= ay <= 282)
+
+    def test_dark_sidebar_cards_over_brighter_map_background(self):
+        # Mirrors real British Railway sidebar: dark translucent cards with thin brighter borders
+        # sitting over a lighter green/grey map background (where percentile(10) contrast fails).
+        w, h = 1024, 576
+        img = Image.new("RGB", (w, h), (96, 118, 72))  # Brighter map terrain background
+        draw = ImageDraw.Draw(img)
+        hdr_font = _load_font(13)
+        title_font = _load_font(11)
+        body_font = _load_font(9)
+
+        # Dark sidebar container
+        draw.rounded_rectangle((4, 50, 150, 260), radius=8, fill=(46, 48, 52), outline=(80, 84, 90), width=1)
+        draw.text((10, 56), "From Pencarn", fill=(235, 238, 242), font=body_font)
+        draw.text((10, 72), "Choose Destination", fill=(245, 248, 252), font=hdr_font)
+
+        card_specs = [
+            (93, 130, "Avonhill", "425 - 445", "42 - 54 mins"),
+            (134, 171, "Cuffley", "506 - 536", "50 - 65 mins"),
+            (175, 212, "Leaton", "248 - 288", "27 - 35 mins"),
+        ]
+        for y1, y2, title, coins, mins in card_specs:
+            draw.rounded_rectangle((6, y1, 146, y2), radius=5, fill=(46, 48, 52), outline=(74, 78, 84), width=1)
+            # Yellow Intercity badge with dark 'I' inside
+            draw.ellipse((12, y1 + 3, 21, y1 + 12), fill=(225, 198, 72))
+            draw.line((16, y1 + 5, 16, y1 + 10), fill=(30, 30, 30), width=1)
+            draw.text((48, y1 + 13), title, fill=(240, 242, 245), font=title_font)
+            draw.text((22, y1 + 25), coins, fill=(220, 224, 230), font=body_font)
+            draw.text((88, y1 + 25), mins, fill=(220, 224, 230), font=body_font)
+
+        det = detect_screen(img)
+        self.assertEqual(det.screen, RouteScreen.CHOOSE_DESTINATION)
+        self.assertEqual(len(det.cards), 3)
+        self.assertIn("Intercity", det.cards[0].service_types)
+        self.assertIsNone(det.action_button)
+
+    def test_four_badges_wide_strip_and_shuttle_purple_color(self):
+        # Verifies widened x2f=0.55 strip does not clip 4th badge and detects real Shuttle purple
+        badge_font = _load_font(16)
+        card = Image.new("RGB", (260, 100), (44, 46, 52))
+        draw = ImageDraw.Draw(card)
+        specs = [
+            (10, (175, 178, 182), "E", (30, 30, 30)),
+            (42, (228, 200, 74), "I", (30, 30, 30)),
+            (74, (66, 158, 214), "S", (255, 255, 255)),
+            (106, (147, 114, 198), "S", (255, 255, 255)),
+        ]
+        for bx, bg, letter, fg in specs:
+            draw.ellipse((bx, 8, bx + 24, 32), fill=bg)
+            _draw_centered_text(draw, (bx, 8, bx + 24, 32), letter, badge_font, fill=fg)
+        badges = _classify_badges(card)
+        self.assertEqual(badges, ("ECS", "Intercity", "Semifast", "Shuttle"))
+
+    def test_parse_card_text_ocr_bracket_variants(self):
+        p1 = parse_card_text("intercity [7 stops)", "425 | 42 mins", ("Intercity",))
+        self.assertEqual(p1["stops"], 7)
+        self.assertEqual(p1["service_types"], ("Intercity",))
+        p2 = parse_card_text("Semifast (15 stops}", "445 | 54 mins", ("Semifast",))
+        self.assertEqual(p2["stops"], 15)
+        self.assertEqual(p2["service_types"], ("Semifast",))
+
+    def test_parse_consist_stats_ocr_tolerant_power_modes(self):
+        raw = (
+            "Consist Stats\n"
+            "Diezet\n"
+            "Electric (Battery)\n"
+            "Top Speed 125 mph\n"
+            "Acceleration 0.8 m/s2\n"
+            "Braking 1.2 m/s2\n"
+            "Length 132 m\n"
+            "Coaches 5\n"
+        )
+        stats = parse_consist_stats_text(raw)
+        self.assertIsNotNone(stats)
+        assert stats is not None
+        self.assertEqual(stats.power_modes, ("Diesel", "Electric (Battery)"))
+
+    def test_consist_stats_panel_with_colored_pills_and_progress_bars(self):
+        w, h = 1920, 1080
+        img = Image.new("RGB", (w, h), (30, 32, 38))
+        draw = ImageDraw.Draw(img)
+        hdr_font = _load_font(20)
+        pill_font = _load_font(14)
+        row_font = _load_font(18)
+        px1, py1, px2, py2 = int(w * 0.858), int(h * 0.09), int(w * 0.990), int(h * 0.41)
+        draw.rectangle((px1, py1, px2, py2), fill=(36, 38, 46), outline=(75, 78, 88), width=2)
+        draw.text((px1 + 12, py1 + 10), "Consist Stats", fill=(245, 245, 250), font=hdr_font)
+
+        # Colored service pills with DARK text (mirrors real BR Consist Stats UI)
+        draw.rounded_rectangle((px1 + 16, py1 + 44, px1 + 116, py1 + 68), radius=8, fill=(238, 211, 86))
+        _draw_centered_text(draw, (px1 + 16, py1 + 44, px1 + 116, py1 + 68), "INTERCITY", pill_font, fill=(25, 25, 25))
+        draw.rounded_rectangle((px1 + 126, py1 + 44, px1 + 226, py1 + 68), radius=8, fill=(66, 161, 216))
+        _draw_centered_text(draw, (px1 + 126, py1 + 44, px1 + 226, py1 + 68), "SEMIFAST", pill_font, fill=(25, 25, 25))
+
+        draw.text((px1 + 80, py1 + 80), "Diesel", fill=(235, 238, 245), font=row_font)
+        rows = [
+            ("Top Speed", "125 mph"),
+            ("Acceleration", "0.7 m/s2"),
+            ("Braking", "1.0 m/s2"),
+            ("Length", "126 m"),
+            ("Coaches", "6"),
+        ]
+        y = py1 + 115
+        for label, val in rows:
+            draw.text((px1 + 10, y), label, fill=(235, 238, 245), font=row_font)
+            draw.text((px1 + 150, y), val, fill=(250, 250, 255), font=row_font)
+            # Thin horizontal progress bar directly underneath
+            draw.line((px1 + 10, y + 25, px2 - 10, y + 25), fill=(195, 200, 210), width=2)
+            y += 38
+
+        stats = detect_consist_stats(img)
+        self.assertIsNotNone(stats)
+        assert stats is not None
+        self.assertEqual(stats.top_speed_mph, 125)
+        self.assertAlmostEqual(stats.acceleration_mps2, 0.7, places=2)
+        self.assertAlmostEqual(stats.braking_mps2, 1.0, places=2)
+        self.assertEqual(stats.length_m, 126)
+        self.assertEqual(stats.coaches, 6)
+        self.assertEqual(stats.power_modes, ("Diesel",))
+        self.assertEqual(stats.service_types, ("Intercity", "Semifast"))
+
+    def test_choose_depot_and_spawn_train_return_none(self):
+        w, h = 1920, 1080
+        font = _load_font(22)
+
+        # "Choose a Depot" must NOT match CHOOSE_DESTINATION or CHOOSE_PATTERN
+        depot_img = Image.new("RGB", (w, h), (70, 95, 55))
+        d1 = ImageDraw.Draw(depot_img)
+        d1.rectangle((10, 80, 280, 920), fill=(40, 42, 48))
+        d1.text((20, 120), "Choose a Depot", fill=(250, 250, 250), font=font)
+        det_depot = detect_screen(depot_img)
+        self.assertEqual(det_depot.screen, RouteScreen.NONE)
+        self.assertIsNone(det_depot.action_button)
+
+        # Green "Spawn Train" at bottom center must NOT match CONFIRM_START ("Start Route")
+        spawn_img = Image.new("RGB", (w, h), (70, 95, 55))
+        d2 = ImageDraw.Draw(spawn_img)
+        d2.rounded_rectangle((840, 995, 1080, 1045), radius=12, fill=(75, 165, 80))
+        _draw_centered_text(d2, (840, 995, 1080, 1045), "Spawn Train", font)
+        det_spawn = detect_screen(spawn_img)
+        self.assertEqual(det_spawn.screen, RouteScreen.NONE)
+        self.assertIsNone(det_spawn.action_button)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -259,9 +259,9 @@ def parse_card_text(
     title = re.sub(r"\s+", " ", (title_text or "")).strip()
     body = re.sub(r"\s+", " ", (body_text or "")).strip()
 
-    # Stops count from title, e.g. "Intercity (8 stops)" or "Empty (1 stop)"
+    # Stops count from title, e.g. "Intercity (8 stops)", "Intercity [7 stops)", or "Empty (1 stop)"
     stops: Optional[int] = None
-    m_stops = re.search(r"\((\d{1,2})\s*stops?\)", title, re.IGNORECASE)
+    m_stops = re.search(r"[\(\[\{]\s*(\d{1,2})\s*stops?\s*[\)\]\}]", title, re.IGNORECASE)
     if m_stops:
         stops = int(m_stops.group(1))
 
@@ -360,11 +360,11 @@ def parse_consist_stats_text(text: str) -> Optional[ConsistStats]:
 
     low = text.lower()
     power_modes: list[str] = []
-    if "diesel" in low:
+    if "diesel" in low or re.search(r"\bdie[szc]e[lt]\b", low):
         power_modes.append("Diesel")
     if "25kv" in low or "overhead" in low:
         power_modes.append("Electric (25kV AC)")
-    if "battery" in low:
+    if "battery" in low or ("electric" in low and re.search(r"\bbatt\w*", low)):
         power_modes.append("Electric (Battery)")
     if "750v" in low or "third rail" in low:
         power_modes.append("Electric (750V DC)")
@@ -401,12 +401,12 @@ def _find_badge_blobs(
     if mask.size == 0 or not np.any(mask):
         return []
     col_counts = mask.sum(axis=0)
-    x_runs = _contiguous_runs(col_counts >= max(2, min_dim // 3), max_gap=1)
+    x_runs = _contiguous_runs(col_counts >= max(2, min_dim // 3), max_gap=2)
     blobs: list[tuple[int, int, int, int]] = []
     for x1, x2 in x_runs:
         sub = mask[:, x1:x2]
         row_counts = sub.sum(axis=1)
-        y_runs = _contiguous_runs(row_counts >= max(2, min_dim // 3), max_gap=1)
+        y_runs = _contiguous_runs(row_counts >= max(2, min_dim // 3), max_gap=2)
         for y1, y2 in y_runs:
             bw = x2 - x1
             bh = y2 - y1
@@ -459,22 +459,22 @@ def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
 
 def _classify_badges(card_img: Image.Image) -> tuple[str, ...]:
     """Detect and classify circular service badges in the top-left strip of a card."""
-    strip, _ = _crop_frac(card_img, 0.0, 0.0, 0.45, 0.42)
+    strip, _ = _crop_frac(card_img, 0.0, 0.0, 0.55, 0.44)
     arr = np.asarray(strip.convert("RGB"), dtype=np.int16)
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
 
     card_h = card_img.height
-    min_dim = max(6, int(card_h * 0.10))
-    max_dim = max(min_dim + 4, int(card_h * 0.40))
+    min_dim = max(5, int(card_h * 0.12))
+    max_dim = max(min_dim + 4, int(card_h * 0.42))
 
-    yellow_mask = (r >= 180) & (g >= 140) & (b <= 90)
-    purple_mask = (r >= 130) & (b >= 170) & (g <= 125)
-    blue_mask = (b >= 150) & (g >= 95) & (r <= 95)
+    yellow_mask = (r >= 165) & (g >= 130) & (b <= 115) & ((r - b) >= 60)
+    purple_mask = (r >= 115) & (b >= 155) & (g <= 135) & ((b - g) >= 35)
+    blue_mask = (b >= 140) & (g >= 85) & (r <= 110) & ((b - r) >= 45)
     max_c = np.maximum(np.maximum(r, g), b)
     min_c = np.minimum(np.minimum(r, g), b)
     grey_mask = (
         ((max_c - min_c) <= 25)
-        & (min_c >= 130)
+        & (min_c >= 115)
         & (~yellow_mask)
         & (~purple_mask)
         & (~blue_mask)
@@ -482,21 +482,21 @@ def _classify_badges(card_img: Image.Image) -> tuple[str, ...]:
 
     colored_boxes: list[tuple[int, int, int, int]] = []
     found: list[tuple[int, str]] = []
-    for box in _find_badge_blobs(yellow_mask, min_dim, max_dim):
+    for box in _find_badge_blobs(yellow_mask, min_dim, max_dim, min_fill=0.25):
         colored_boxes.append(box)
         found.append((box[0], "Intercity"))
-    for box in _find_badge_blobs(purple_mask, min_dim, max_dim):
+    for box in _find_badge_blobs(purple_mask, min_dim, max_dim, min_fill=0.25):
         colored_boxes.append(box)
         found.append((box[0], "Shuttle"))
-    for box in _find_badge_blobs(blue_mask, min_dim, max_dim):
+    for box in _find_badge_blobs(blue_mask, min_dim, max_dim, min_fill=0.30):
         colored_boxes.append(box)
         found.append((box[0], _classify_blue_badge_letter(strip, box)))
     for box in _find_badge_blobs(
         grey_mask,
         min_dim,
         max_dim,
-        min_fill=0.48,
-        min_aspect=0.68,
+        min_fill=0.40,
+        min_aspect=0.65,
         max_aspect=1.45,
     ):
         if any(_boxes_overlap(box, cb) for cb in colored_boxes):
@@ -511,12 +511,93 @@ def _classify_badges(card_img: Image.Image) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def _segment_cards_by_borders(
+    region: Image.Image,
+    ox: int,
+    oy: int,
+    frame_h: int,
+) -> list[tuple[int, int, int, int]]:
+    """Segment dark rounded sidebar cards by detecting thin horizontal border ridges."""
+    gray = np.asarray(ImageOps.grayscale(region), dtype=np.float32)
+    if gray.size == 0 or gray.shape[0] < 10 or gray.shape[1] < 10:
+        return []
+
+    rw = gray.shape[1]
+    mid = gray[:, int(rw * 0.18) : int(rw * 0.82)]
+    med = np.median(mid, axis=1)
+    std = np.std(mid, axis=1)
+    n = len(med)
+
+    is_ridge = np.zeros(n, dtype=bool)
+    for y in range(2, n - 2):
+        if std[y] > 24.0:
+            continue
+        above = min(med[y - 2], med[y - 1])
+        below = min(med[y + 1], med[y + 2])
+        if max(med[y] - above, med[y] - below) >= 3.5 and min(med[y] - above, med[y] - below) >= 1.0:
+            is_ridge[y] = True
+
+    runs = _contiguous_runs(is_ridge, max_gap=1)
+    lines = [int(round((a + b - 1) / 2.0)) for a, b in runs if (b - a) <= 4]
+    if len(lines) < 2:
+        return []
+
+    min_card_h = max(24, int(frame_h * 0.045))
+    max_card_h = int(frame_h * 0.16)
+    max_gap_px = max(10, int(frame_h * 0.025))
+
+    # Estimate canonical card height from tight pairs followed by a short inter-card gap
+    tight_hs: list[int] = []
+    for k in range(len(lines) - 2):
+        dh = lines[k + 1] - lines[k]
+        gap = lines[k + 2] - lines[k + 1]
+        if min_card_h <= dh <= max_card_h and 2 <= gap <= max_gap_px:
+            tight_hs.append(dh)
+    est_h = int(round(float(np.median(tight_hs)))) if tight_hs else None
+
+    boxes: list[tuple[int, int, int, int]] = []
+    i = 0
+    while i < len(lines) - 1:
+        matched = False
+        for j in range(i + 1, len(lines)):
+            bh = lines[j] - lines[i]
+            if bh < min_card_h:
+                continue
+            if bh > max_card_h:
+                break
+            interior_med = float(np.median(med[lines[i] + 2 : lines[j] - 1]))
+            if interior_med >= 85.0:
+                break
+            # If this card's bottom border was faint/missed, lines[j] may be the next card's top border.
+            if est_h is not None and bh >= est_h + 2 and j + 1 < len(lines):
+                next_bh = lines[j + 1] - lines[j]
+                if abs(next_bh - est_h) <= 2:
+                    boxes.append((ox, oy + lines[i], ox + rw, oy + lines[i] + est_h))
+                    i = j
+                    matched = True
+                    break
+            boxes.append((ox, oy + lines[i], ox + rw, oy + lines[j]))
+            i = j + 1
+            matched = True
+            break
+        if not matched:
+            i += 1
+    return boxes
+
+
 def _segment_cards(frame: Image.Image, header_bottom_y: int) -> list[tuple[int, int, int, int]]:
     """Segment dark rounded route cards vertically inside the left sidebar."""
     w, h = frame.size
     y1f = max(0.08, min(0.80, header_bottom_y / max(1, h)))
-    region, (ox, oy) = _crop_frac(frame, 0.004, y1f, 0.165, 0.88)
-    gray = np.asarray(ImageOps.grayscale(region), dtype=np.float32)
+    region, (ox, oy) = _crop_frac(frame, 0.005, y1f, 0.150, 0.88)
+
+    border_boxes = _segment_cards_by_borders(region, ox, oy, h)
+    if border_boxes:
+        return border_boxes
+
+    # Fallback: contrast-blob segmentation (for borderless synthetic cards)
+    region_fb, (ox_fb, oy_fb) = _crop_frac(frame, 0.004, y1f, 0.165, 0.88)
+    gray = np.asarray(ImageOps.grayscale(region_fb), dtype=np.float32)
     if gray.size == 0:
         return []
 
@@ -541,7 +622,7 @@ def _segment_cards(frame: Image.Image, header_bottom_y: int) -> list[tuple[int, 
         rx1, rx2 = max(x_runs, key=lambda span: span[1] - span[0])
         if (rx2 - rx1) < min_card_w:
             continue
-        boxes.append((rx1 + ox, ry1 + oy, rx2 + ox, ry2 + oy))
+        boxes.append((rx1 + ox_fb, ry1 + oy_fb, rx2 + ox_fb, ry2 + oy_fb))
 
     return boxes
 
@@ -555,6 +636,61 @@ def _clean_title_lines(raw_title: str) -> str:
     return " ".join(lines)
 
 
+def _ocr_card_strip(
+    crop: Image.Image,
+    *,
+    psm: int = 7,
+    whitelist: str = "",
+    scale: int = 4,
+    resampling: Image.Resampling = Image.Resampling.BICUBIC,
+) -> str:
+    if crop is None or crop.width < 2 or crop.height < 2:
+        return ""
+    gray = crop if crop.mode == "L" else ImageOps.grayscale(crop)
+    lo, hi = gray.getextrema()
+    if (hi - lo) < 18:
+        return ""
+    if scale > 1:
+        gray = gray.resize((gray.width * scale, gray.height * scale), resampling)
+    gray = ImageOps.autocontrast(gray, cutoff=0)
+    gray = ImageOps.invert(gray)
+    gray = ImageOps.expand(gray, border=16, fill=255)
+    try:
+        return ocr_recognize(gray, psm=psm, whitelist=whitelist).strip()
+    except Exception:
+        return ""
+
+
+def _ocr_card_coins(card_img: Image.Image, scale: int) -> str:
+    """OCR the bottom-left coins field, skipping the coin icon and card border."""
+    coins_crop, _ = _crop_frac(card_img, 0.125, 0.65, 0.56, 0.91)
+    txt = _ocr_card_strip(coins_crop, psm=7, whitelist="0123456789- ", scale=scale)
+    if re.search(r"\d{2,4}", txt):
+        return txt
+    # Tightly crop to bright ink columns for short single-value coins (e.g. "506", "536", "552")
+    tight_src, _ = _crop_frac(card_img, 0.14, 0.65, 0.52, 0.91)
+    gray = np.asarray(ImageOps.grayscale(tight_src), dtype=np.float32)
+    if gray.size > 0:
+        bg = float(np.percentile(gray, 25))
+        ink_cols = (gray > bg + 30.0).any(axis=0)
+        runs = _contiguous_runs(ink_cols, max_gap=4)
+        if runs:
+            x1 = max(0, runs[0][0] - 3)
+            x2 = min(gray.shape[1], runs[-1][1] + 3)
+            tight = tight_src.crop((x1, 0, x2, tight_src.height))
+            for psm in (7, 8, 6):
+                t2 = _ocr_card_strip(
+                    tight,
+                    psm=psm,
+                    whitelist="0123456789- ",
+                    scale=max(scale, 5),
+                    resampling=Image.Resampling.LANCZOS,
+                )
+                if re.search(r"\d{2,4}", t2):
+                    return t2
+    return txt
+
+
 def _parse_card_from_frame(
     frame: Image.Image,
     idx: int,
@@ -562,17 +698,24 @@ def _parse_card_from_frame(
 ) -> RouteCard:
     card_img = frame.crop(bbox)
     badges = _classify_badges(card_img)
+    scale = 4 if card_img.height < 60 else 2
 
-    # Title sits in the upper/middle portion of the card; coins & mins in the bottom strip.
-    title_crop, _ = _crop_frac(card_img, 0.02, 0.24, 0.98, 0.64)
-    title_raw = _ocr_crop(title_crop, psm=6, invert=True, scale=2)
+    # Title sits below the top-left badge strip and above the bottom coins/mins row.
+    title_crop, _ = _crop_frac(card_img, 0.04, 0.34, 0.96, 0.67)
+    title_raw = _ocr_card_strip(title_crop, psm=7, scale=scale)
     if not _clean_title_lines(title_raw):
-        fallback_crop, _ = _crop_frac(card_img, 0.02, 0.04, 0.98, 0.62)
+        fallback_crop, _ = _crop_frac(card_img, 0.02, 0.24, 0.98, 0.64)
         title_raw = _ocr_crop(fallback_crop, psm=6, invert=True, scale=2)
     title_text = _clean_title_lines(title_raw)
 
-    body_crop, _ = _crop_frac(card_img, 0.02, 0.56, 0.98, 0.98)
-    body_text = _ocr_crop(body_crop, psm=6, invert=True, scale=2)
+    # Split bottom strip cleanly above the bottom card border so coins and mins never bleed.
+    coins_txt = _ocr_card_coins(card_img, scale)
+    mins_crop, _ = _crop_frac(card_img, 0.50, 0.65, 0.96, 0.91)
+    mins_txt = _ocr_card_strip(mins_crop, psm=7, whitelist="0123456789-mins ", scale=scale)
+    body_text = f"{coins_txt} | {mins_txt}".strip(" |")
+    if not re.search(r"\d", body_text):
+        body_crop, _ = _crop_frac(card_img, 0.02, 0.56, 0.98, 0.96)
+        body_text = _ocr_crop(body_crop, psm=6, invert=True, scale=2)
 
     parsed = parse_card_text(title_text, body_text, badges)
     return RouteCard(
@@ -622,10 +765,10 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
     w, h = rgb.size
 
     # 1. ROUTE_COMPLETED: green pill stacked above red pill in center zone
-    center_crop, center_off = _crop_frac(rgb, 0.25, 0.15, 0.75, 0.85)
+    center_crop, center_off = _crop_frac(rgb, 0.10, 0.15, 0.90, 0.88)
     center_arr = np.asarray(center_crop, dtype=np.int16)
     min_w = max(40, int(w * 0.08))
-    max_w = int(w * 0.45)
+    max_w = int(w * 0.75)
     min_h = max(16, int(h * 0.022))
     max_h = int(h * 0.12)
 
@@ -699,7 +842,10 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
 
     if sidebar_screen is not None:
         origin = _extract_origin_station(rgb, hdr_txt)
-        header_bottom_y = max(hdr_y1 + int(h * 0.09), int(h * 0.18))
+        if sidebar_screen == RouteScreen.CHOOSE_DESTINATION:
+            header_bottom_y = int(h * 0.145)
+        else:
+            header_bottom_y = int(h * 0.185)
         card_boxes = _segment_cards(rgb, header_bottom_y)
         cards = tuple(
             _parse_card_from_frame(rgb, idx, bbox) for idx, bbox in enumerate(card_boxes)
@@ -716,13 +862,277 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
     return ScreenDetection(screen=RouteScreen.NONE)
 
 
+def _detect_consist_service_pills(panel_rgb: Image.Image, panel_text: str) -> tuple[str, ...]:
+    """Detect Consist Stats service-type pills via color + non-inverted OCR + text fallback."""
+    strip, _ = _crop_frac(panel_rgb, 0.02, 0.08, 0.98, 0.24)
+    arr = np.asarray(strip, dtype=np.int16)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    sat = (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)) >= 45
+
+    found: list[tuple[int, str]] = []
+    min_px = max(12, int(strip.width * strip.height * 0.008))
+
+    yellow_m = sat & (r >= 160) & (g >= 130) & (b <= 110)
+    if int(yellow_m.sum()) >= min_px:
+        found.append((int(np.where(yellow_m)[1].min()), "Intercity"))
+
+    purple_m = sat & (r >= 110) & (b >= 150) & (g <= 135) & ((b - g) >= 35)
+    if int(purple_m.sum()) >= min_px:
+        found.append((int(np.where(purple_m)[1].min()), "Shuttle"))
+
+    blue_m = sat & (b >= 140) & (r <= 115) & ((b - r) >= 45)
+    if int(blue_m.sum()) >= min_px:
+        # Blue pill is either SEMIFAST or REGIONAL; black text on bright pill -> invert=False
+        pill_txt = _ocr_crop(strip, psm=7, invert=False, scale=4).lower()
+        combo = f"{pill_txt} {panel_text.lower()}"
+        bx = int(np.where(blue_m)[1].min())
+        if ("regional" in combo or "recional" in combo) and "semifast" not in combo:
+            found.append((bx, "Regional"))
+        elif "semifast" in combo or "semi-fast" in combo:
+            found.append((bx, "Semifast"))
+        else:
+            # Try inverted strip OCR as tie-breaker
+            pill_inv = _ocr_crop(strip, psm=7, invert=True, scale=4).lower()
+            if "regional" in pill_inv or "recional" in pill_inv:
+                found.append((bx, "Regional"))
+            else:
+                found.append((bx, "Semifast"))
+
+    if found:
+        found.sort(key=lambda item: item[0])
+        ordered: list[str] = []
+        for _, st in found:
+            if st not in ordered:
+                ordered.append(st)
+        return tuple(ordered)
+
+    return tuple(_infer_service_types_from_title(panel_text))
+
+
+def _ocr_gray_row(
+    arr_2d: np.ndarray,
+    *,
+    scale: int = 4,
+    resamp: Image.Resampling = Image.Resampling.BICUBIC,
+    threshold: Optional[int] = None,
+    whitelist: str = "",
+    psm: int = 7,
+) -> str:
+    if arr_2d.size == 0 or arr_2d.shape[0] < 2 or arr_2d.shape[1] < 2:
+        return ""
+    crop = Image.fromarray(arr_2d.astype(np.uint8), mode="L")
+    g = crop.resize((crop.width * scale, crop.height * scale), resamp)
+    g = ImageOps.autocontrast(g, cutoff=0)
+    g = ImageOps.invert(g)
+    if threshold is not None:
+        g = g.point(lambda x, t=threshold: 255 if x > t else 0)
+    g = ImageOps.expand(g, border=16, fill=255)
+    try:
+        return ocr_recognize(g, psm=psm, whitelist=whitelist).strip()
+    except Exception:
+        return ""
+
+
+def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
+    """Row-level Consist Stats extractor that suppresses horizontal progress bars."""
+    gray = np.asarray(ImageOps.grayscale(panel_rgb), dtype=np.float32)
+    if gray.size == 0:
+        return None
+    bg = float(np.percentile(gray, 25))
+    cleaned = gray.copy()
+    for y1, y2 in _contiguous_runs((gray > bg + 18.0).mean(axis=1) >= 0.55, max_gap=0):
+        if (y2 - y1) <= 2:
+            cleaned[y1:y2, :] = bg
+
+    rows = [
+        r
+        for r in _contiguous_runs((cleaned > bg + 35.0).sum(axis=1) >= 4, max_gap=1)
+        if (r[1] - r[0]) >= 5
+    ]
+    if not rows:
+        return None
+
+    top_speed: Optional[int] = None
+    accel: Optional[float] = None
+    brake: Optional[float] = None
+    length_m: Optional[int] = None
+    coaches: Optional[int] = None
+    all_row_texts: list[str] = []
+
+    small = panel_rgb.width < 220
+
+    for y1, y2 in rows:
+        ry1 = max(0, y1 - 2)
+        ry2 = min(cleaned.shape[0], y2 + 2)
+        row = cleaned[ry1:ry2, :]
+        rw = row.shape[1]
+        full_txt = _ocr_gray_row(
+            row, scale=4 if small else 2, resamp=Image.Resampling.LANCZOS, psm=7
+        )
+        all_row_texts.append(full_txt)
+        left_txt = _ocr_gray_row(row[:, : int(rw * 0.62)], scale=4 if small else 2, psm=7)
+        low = f"{left_txt} {full_txt}".lower()
+
+        if "speed" in low and top_speed is None:
+            sub = row[:, int(rw * 0.48) : int(rw * 0.98)]
+            speed_cands: list[str] = []
+            m_full = re.search(r"(\d{2,3})\s*mph\b", full_txt, re.IGNORECASE)
+            if m_full:
+                speed_cands.append(m_full.group(1))
+            scales = (4, 6) if small else (2, 3)
+            for sc in scales:
+                for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
+                    t_sub = _ocr_gray_row(
+                        sub,
+                        scale=sc,
+                        resamp=resamp,
+                        whitelist="0123456789mph ",
+                    )
+                    m_sub = re.search(r"(\d{1,3})", t_sub)
+                    if m_sub:
+                        speed_cands.append(m_sub.group(1))
+            if speed_cands:
+                top_speed = int(max(speed_cands, key=lambda s: (len(s), int(s))))
+        elif "accel" in low and accel is None:
+            sub = row[:, int(rw * 0.50) : int(rw * 0.97)]
+            for th in (165, None):
+                t = _ocr_gray_row(
+                    sub,
+                    scale=4 if small else 2,
+                    resamp=Image.Resampling.LANCZOS,
+                    threshold=th,
+                    whitelist="0123456789.m/s ",
+                )
+                m = re.search(r"(\d+\.\d+)", t)
+                if m:
+                    accel = float(m.group(1))
+                    break
+        elif "brak" in low and brake is None:
+            sub = row[:, int(rw * 0.50) : int(rw * 0.97)]
+            for th in (165, None):
+                t = _ocr_gray_row(
+                    sub,
+                    scale=4 if small else 2,
+                    resamp=Image.Resampling.LANCZOS,
+                    threshold=th,
+                    whitelist="0123456789.m/s ",
+                )
+                m = re.search(r"(\d+\.\d+)", t)
+                if m:
+                    brake = float(m.group(1))
+                    break
+        elif "length" in low and length_m is None:
+            sub = row[:, int(rw * 0.48) : int(rw * 0.98)]
+            runs = _contiguous_runs((sub > bg + 25.0).any(axis=0), max_gap=1)
+            candidates: list[str] = []
+            m_full = re.search(r"(\d{1,3})\s*m\b", full_txt, re.IGNORECASE)
+            if m_full:
+                candidates.append(m_full.group(1))
+            scales = (4, 6) if small else (2, 3)
+            if len(runs) >= 2:
+                nx1 = max(0, runs[0][0] - 3)
+                nx2 = min(sub.shape[1], runs[-2][1] + 2)
+                num_sub = sub[:, nx1:nx2]
+                for sc in scales:
+                    for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
+                        t = _ocr_gray_row(
+                            num_sub,
+                            scale=sc,
+                            resamp=resamp,
+                            whitelist="0123456789",
+                        )
+                        if t.isdigit() and len(t) <= 3:
+                            candidates.append(t)
+            for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
+                t = _ocr_gray_row(
+                    sub,
+                    scale=4 if small else 2,
+                    resamp=resamp,
+                    whitelist="0123456789m ",
+                )
+                m = re.search(r"(\d{1,3})\s*m", t)
+                if m:
+                    candidates.append(m.group(1))
+            if candidates:
+                # Thin leading "1" is occasionally dropped by one resampler; prefer the longer suffix match.
+                best = max(candidates, key=lambda s: (len(s), int(s)))
+                length_m = int(best)
+        elif "coach" in low and coaches is None:
+            sub = row[:, int(rw * 0.60) : int(rw * 0.97)]
+            for psm in (8, 10, 7):
+                t = _ocr_gray_row(
+                    sub,
+                    scale=6 if small else 3,
+                    resamp=Image.Resampling.BICUBIC,
+                    whitelist="0123456789",
+                    psm=psm,
+                )
+                m = re.search(r"(\d{1,2})", t)
+                if m:
+                    coaches = int(m.group(1))
+                    break
+
+    if (
+        top_speed is None
+        or top_speed <= 0
+        or coaches is None
+        or coaches <= 0
+        or accel is None
+        or accel <= 0.0
+        or brake is None
+        or brake <= 0.0
+        or length_m is None
+        or length_m <= 0
+    ):
+        return None
+
+    joined = "\n".join(all_row_texts)
+    low_all = joined.lower()
+    power_modes: list[str] = []
+    if "diesel" in low_all or re.search(r"\bdie[szc]e[lt]\b", low_all):
+        power_modes.append("Diesel")
+    if "25kv" in low_all or "overhead" in low_all:
+        power_modes.append("Electric (25kV AC)")
+    if "battery" in low_all or ("electric" in low_all and re.search(r"\bbatt\w*", low_all)):
+        power_modes.append("Electric (Battery)")
+    if "750v" in low_all or "third rail" in low_all:
+        power_modes.append("Electric (750V DC)")
+    if "electric" in low_all and not any(m.startswith("Electric") for m in power_modes):
+        power_modes.append("Electric")
+
+    service_types = _detect_consist_service_pills(panel_rgb, joined)
+    return ConsistStats(
+        top_speed_mph=top_speed,
+        acceleration_mps2=accel,
+        braking_mps2=brake,
+        length_m=length_m,
+        coaches=coaches,
+        power_modes=tuple(power_modes),
+        service_types=service_types,
+    )
+
+
 def detect_consist_stats(frame: Image.Image) -> Optional[ConsistStats]:
     """Passively detect and parse ``Consist Stats`` from the right-hand Consist Builder panel."""
     if frame is None or frame.width < 64 or frame.height < 64:
         return None
-    panel, _ = _crop_frac(frame.convert("RGB"), 0.85, 0.08, 1.00, 0.42)
+    panel, _ = _crop_frac(frame.convert("RGB"), 0.855, 0.085, 0.992, 0.42)
     text = _ocr_crop(panel, psm=6, invert=True, scale=2)
     low = text.lower()
     if "consist stats" not in low and not ("consist" in low and "stats" in low):
         return None
-    return parse_consist_stats_text(text)
+    parsed = parse_consist_stats_text(text)
+    if parsed is not None:
+        pills = _detect_consist_service_pills(panel, text)
+        if pills and pills != parsed.service_types:
+            parsed = ConsistStats(
+                top_speed_mph=parsed.top_speed_mph,
+                acceleration_mps2=parsed.acceleration_mps2,
+                braking_mps2=parsed.braking_mps2,
+                length_m=parsed.length_m,
+                coaches=parsed.coaches,
+                power_modes=parsed.power_modes,
+                service_types=pills,
+            )
+        return parsed
+    return _parse_consist_panel_rows(panel)
