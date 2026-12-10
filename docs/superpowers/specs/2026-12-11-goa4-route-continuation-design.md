@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-11  
 **Status:** Draft for Review  
-**Scope:** Phase 1 of the GoA4 unattended loop (end-of-route detection, ATO pause, automated route selection, and resumption). Phase 2 (main-menu auto-spawn with const data) and Phase 3 (unattended watchdog/recovery) will be specified separately. Mid-route turnarounds are handled natively by British Railway and are out of scope.
+**Scope:** Phase 1 of the GoA4 unattended loop: end-of-route detection & ATO pause, automated route selection & continuation, passive `Consist Stats` auto-read on the Consist Builder screen, and power-up prompt handling (`O` engine / `P` pantograph / `9` battery). Phase 2 (Main Menu & Depot auto-spawn) and Phase 3 (unattended watchdog/recovery) will be specified separately. Mid-route turnarounds are handled natively by British Railway and are out of scope.
 
 ---
 
@@ -19,6 +19,8 @@ When a British Railway route ends at its terminus, the train HUD disappears and 
 - Detect `Route Completed` and route-selection screens reliably without false positives on Esc menu or in-game Map.
 - Always pause ATO and reset route/door state as soon as `Route Completed` or a route-selection screen is detected (even in `GoA2` / `GoA3`).
 - When in `GoA4`, automatically select and start the next route according to user-configurable filters and scoring policy, then wait for the train HUD to reappear and resume ATO.
+- Passively read `Consist Stats` (`Top Speed`, `Acceleration`, `Braking`, `Length`, `Coaches`, power modes) whenever the Consist Builder screen is open and apply `Acceleration` / `Braking` to the active ATO controller.
+- Detect power-up prompts in `remindUI` and press `o` (Start Engines), `p` (Pantograph), or `9` (Battery) automatically in GoA3/GoA4.
 - Expose GoA4 route filter & policy controls in a dedicated tab of the existing Settings dialog.
 
 ---
@@ -122,7 +124,7 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
       bbox: tuple[int, int, int, int]
       center: tuple[float, float]
       title: str                        # e.g. "Cuffley" or "Intercity (8 stops)"
-      service_types: tuple[str, ...]    # subset of ("E", "I", "S", "R")
+      service_types: tuple[str, ...]    # subset of ("E", "I", "S", "R", "SH")
       coins_min: Optional[int]          # e.g. 506
       coins_max: Optional[int]          # e.g. 536 (or same as coins_min)
       mins_min: Optional[int]           # e.g. 50
@@ -130,17 +132,41 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
       stops: Optional[int]              # e.g. 8 (stopping pattern cards)
       raw_text: str
   ```
-- **Service badge detection (`E`, `I`, `S`, `R`)**:
+- **Service badge detection (`E`, `I`, `S`, `R`, `SH`)**:
   - Locate circular colored badge blobs in the top-left strip of the card (`x: 0..42%`, `y: 0..38%`):
     - Yellow/gold (`R >= 180, G >= 140, B <= 90`) → `"I"` (Intercity)
-    - Neutral grey/white (`R, G, B` close and `>= 130` in badge cluster) → `"E"` (ECS — Empty Coaching Stock)
+    - Neutral grey/white (`R, G, B` close and `>= 130` in badge cluster) → `"E"` (ECS / Empty)
+    - Purple/violet (`R >= 130, B >= 170, G <= 125`) → `"SH"` (Shuttle — purple `S` badge)
     - Blue (`B >= 150, G >= 95, R <= 95`) → `"S"` (Semifast) or `"R"` (Regional) — since `S` and `R` share the same blue badge color, crop & upscale the badge interior and run single-character OCR (`--psm 10`, whitelist `SR`) to distinguish `"S"` vs `"R"`.
-  - For stopping pattern cards, also infer service type directly from the title (`"ecs"` → `"E"`, `"intercity"` → `"I"`, `"semifast"` / `"semi-fast"` → `"S"`, `"regional"` → `"R"`).
+  - For stopping pattern cards, also infer service type directly from the title (`"ecs"` / `"empty"` → `"E"`, `"intercity"` → `"I"`, `"semifast"` / `"semi-fast"` → `"S"`, `"regional"` → `"R"`, `"shuttle"` → `"SH"`).
 - **Text & numeric parsing**:
   - Regexes extract:
     - Coin range: `(\d{2,4})\s*[-–]\s*(\d{2,4})` or single `(\d{2,4})` on the bottom-left sub-crop.
     - Duration range: `(\d{1,3})\s*[-–]\s*(\d{1,3})\s*mins?` or `(\d{1,3})\s*mins?` on the bottom-right sub-crop.
     - Stop count: `\((\d{1,2})\s*stops?\)` on the title line.
+
+### 3.4 Passive Consist Stats Auto-Read (`goa4_vision.py`)
+
+When `hud_visible == False` and `detect_screen()` returns `NONE`, check the right-side Consist Builder panel (`x: 0.85..1.00, y: 0.08..0.40`):
+- Verify header OCR contains `"consist stats"`.
+- Parse numeric fields via regex:
+  - `Top Speed`: `(\d{2,3})\s*mph`
+  - `Acceleration`: `(\d+(?:\.\d+)?)\s*m/s`
+  - `Braking`: `(\d+(?:\.\d+)?)\s*m/s`
+  - `Length`: `(\d{1,4})\s*m`
+  - `Coaches`: `(\d{1,2})`
+- Parse power mode pills (`Diesel`, `Electric (25kV AC)`, `Electric (Battery)`) and service type pills (`INTERCITY`, `SEMIFAST`, `REGIONAL`, `SHUTTLE`).
+- Ignore empty consists (`top_speed_mph == 0` or `coaches == 0`).
+- When valid non-zero stats are read (and differ from the last applied consist), return `consist_stats` in `GoA4Action` so `BRMonitorApp` updates the active ATO session's `a_max_tract` / `a_max_brake` (clamped to valid `ATOParams` bounds) and logs the detected consist specs.
+
+### 3.5 Power-Up Prompt Handling (`ocr.py`, `input_backend.py`, `ui.py`)
+
+- Add `"o": ecodes.KEY_O` and `"9": ecodes.KEY_9` to `EvdevKeySender._keymap` (`"p": ecodes.KEY_P` is already present).
+- Extend `classify_remind_ui()` in `ocr.py` with three flags:
+  - `start_engines`: matches `"start engines"` or (`"no power"` and `"engine"`) → press `o`
+  - `raise_pantograph`: matches `"pantograph"` (e.g. `"raise pantograph"` / `"no power"`) → press `p`
+  - `enable_battery`: matches `"battery"` (e.g. `"start battery"` / `"enable battery"` / `"battery"`) → press `9`
+- In `ui.py` (when `auto_doors_enabled`, i.e. `GoA3` / `GoA4`), trigger the matching key with a 4.0s per-action cooldown so power is never toggled back off.
 
 ---
 
@@ -152,7 +178,7 @@ When on `CHOOSE_DESTINATION` or `CHOOSE_PATTERN`:
 @dataclass
 class GoA4Settings:
     policy: str = "coins_per_min"             # "coins_per_min" | "highest_coins" | "shortest" | "random"
-    service_types: list[str] = field(default_factory=list)         # e.g. ["I", "S", "R", "E"]; empty = all
+    service_types: list[str] = field(default_factory=list)         # e.g. ["I", "S", "R", "SH", "E"]; empty = all
     allowed_destinations: list[str] = field(default_factory=list)  # whitelist; e.g. ["Pencarn", "Cuffley"]
     excluded_destinations: list[str] = field(default_factory=list) # blacklist
     spread_mode: bool = False                 # prefer least-recently-visited destinations
