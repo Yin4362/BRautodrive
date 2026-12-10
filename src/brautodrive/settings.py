@@ -38,6 +38,12 @@ SETTING_GROUPS: tuple[tuple[str, str], ...] = (
     ("timing", "輪詢節奏 (Timing)"),
 )
 
+VALID_DISPLAY_MODES: tuple[str, ...] = ("classic", "etcs", "e233")
+VALID_GOA_MODES: tuple[str, ...] = ("GoA2", "GoA3")
+DEFAULT_ATO_START_HOTKEY = "LAlt+RAlt"
+MIN_WINDOW_ALPHA = 0.35
+MAX_WINDOW_ALPHA = 1.00
+
 SETTING_SPECS: tuple[SettingSpec, ...] = (
     # Physics & Braking
     SettingSpec("physics", "a_service", "常用煞車減速度 (a_service)", "m/s²", 0.20, 1.50, "ATO 進站/停紅燈的標準減速度"),
@@ -114,10 +120,16 @@ class AppSettings:
     read_interval: float = READ_INTERVAL
     speed_limit_read_interval: float = SPEED_LIMIT_READ_INTERVAL
 
+    # Cab Display, Transparency & GoA
+    display_mode: str = "classic"
+    window_alpha: float = 0.95
+    goa_mode: str = "GoA3"
+    ato_start_hotkey: str = DEFAULT_ATO_START_HOTKEY
+
     @classmethod
     def from_dict(cls, data: dict) -> "AppSettings":
         defaults = cls()
-        kwargs: dict[str, float] = {}
+        kwargs: dict[str, object] = {}
         for key, spec in SPECS_BY_KEY.items():
             if key in data:
                 try:
@@ -128,10 +140,34 @@ class AppSettings:
                     val = getattr(defaults, key)
                 val = max(spec.min_val, min(spec.max_val, val))
                 kwargs[key] = val
+
+        dm = str(data.get("display_mode", defaults.display_mode)).strip().lower()
+        kwargs["display_mode"] = dm if dm in VALID_DISPLAY_MODES else defaults.display_mode
+
+        try:
+            alpha = float(data.get("window_alpha", defaults.window_alpha))
+            if not math.isfinite(alpha):
+                alpha = defaults.window_alpha
+        except (TypeError, ValueError):
+            alpha = defaults.window_alpha
+        kwargs["window_alpha"] = max(MIN_WINDOW_ALPHA, min(MAX_WINDOW_ALPHA, alpha))
+
+        gm = str(data.get("goa_mode", defaults.goa_mode)).strip()
+        kwargs["goa_mode"] = gm if gm in VALID_GOA_MODES else defaults.goa_mode
+
+        hk = str(data.get("ato_start_hotkey", defaults.ato_start_hotkey)).strip()
+        kwargs["ato_start_hotkey"] = hk if hk else defaults.ato_start_hotkey
+
         return cls(**kwargs)
 
-    def to_dict(self) -> dict[str, float]:
-        return {k: round(float(v), 4) for k, v in asdict(self).items()}
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in asdict(self).items():
+            if isinstance(v, float):
+                out[k] = round(v, 4)
+            else:
+                out[k] = v
+        return out
 
     def to_ato_params(self) -> ATOParams:
         """Build an ``ATOParams`` instance reflecting the current settings."""

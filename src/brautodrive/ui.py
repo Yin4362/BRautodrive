@@ -8,6 +8,16 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from .ato import resolve_stop_mark_control, speed_reduction_envelope_mph
+from .cab_display import (
+    CabActions,
+    CabDisplayWindow,
+    CabTelemetry,
+    E233TIMSPanel,
+    ETCSDMIPanel,
+    GlobalHotkeyListener,
+    GoADepartureController,
+    GoAMode,
+)
 from .capture import create_capturer
 from .config import (
     ACCEL_KEY,
@@ -79,8 +89,13 @@ from .profiles import (
 from .region_editor import RegionEditorWindow
 from .settings import (
     AppSettings,
+    DEFAULT_ATO_START_HOTKEY,
+    MAX_WINDOW_ALPHA,
+    MIN_WINDOW_ALPHA,
     SETTING_GROUPS,
     SETTING_SPECS,
+    VALID_DISPLAY_MODES,
+    VALID_GOA_MODES,
     load_app_settings,
     save_app_settings,
     validate_setting_value,
@@ -151,6 +166,9 @@ class BRMonitorApp:
             self.train_profiles[0],
         )
         self.app_settings = load_app_settings()
+        self.display_mode = self.app_settings.display_mode
+        self.window_alpha = self.app_settings.window_alpha
+        self.goa_ctrl = GoADepartureController(self.app_settings.goa_mode)
         self.throttle_mode = "arcade"  # "arcade" or "advanced"
         self.adv_ctrl = AdvancedThrottleController(
             self.train_profile,
@@ -161,6 +179,14 @@ class BRMonitorApp:
         self._capturer = None
         self._region_editor = None
         self._settings_dialog = None
+        self._embedded_cab_panel: tk.Frame | None = None
+        self._popout_win: CabDisplayWindow | None = None
+        self._alpha_save_after_id: str | None = None
+        self._last_cab_push_t = 0.0
+        self._last_sig_aspect = "UNKNOWN"
+        self._last_target_dist_m: float | None = None
+        self._last_target_hm = "--:--"
+        self._last_curr_hms = "--:--:--"
         self._status_log = StatusLogBuffer(max_entries=100, dedup_window_s=5.0)
         self._rendered_badges: tuple[StatusBadge, ...] = ()
         self._badge_wrap_w = WIN_W - 64
@@ -173,8 +199,28 @@ class BRMonitorApp:
             "arr_mi": None,
             "sig_cap": None,
         }
+        self._cab_actions = CabActions(
+            toggle_auto_drive=self._toggle_drive,
+            toggle_monitoring=self._toggle_mon,
+            toggle_throttle_mode=self._toggle_throttle_mode,
+            test_door_aws=self._test_btn,
+            open_settings=self._open_settings_dialog,
+            set_display_mode=self._set_display_mode,
+            cycle_display_mode=self._cycle_display_mode,
+            toggle_popout=self._toggle_popout,
+            set_goa_mode=self._set_goa_mode,
+            set_alpha=self._set_window_alpha,
+            trigger_ato_start=self._trigger_ato_start,
+        )
 
         self._build_ui()
+        self._apply_window_alpha(self.window_alpha)
+        self._hotkey_listener = GlobalHotkeyListener(
+            self.app_settings.ato_start_hotkey,
+            on_trigger=self._on_global_ato_start_hotkey,
+        )
+        self._hotkey_listener.bind_tk_widget(root)
+        self._hotkey_listener.start()
         root.bind("<F11>", lambda _: self._set_fs(not self.fullscreen))
         root.bind("<Escape>", lambda _: self._set_fs(False))
         # Pre-warm virtual keyboard backend so udev/KWin binds it before first input
@@ -188,13 +234,74 @@ class BRMonitorApp:
         self.root.rowconfigure(1, weight=1)
 
         hdr = tk.Frame(self.root, bg=bg, padx=16)
-        hdr.grid(row=0, column=0, sticky="ew", pady=(12, 8))
-        tk.Label(hdr, text="British Railway 自動駕駛輔助系統", font=(UI_FONT, 14, "bold"), bg=bg, fg=fg).pack(side=tk.LEFT)
-        self.badge = tk.Label(hdr, text="偵測中 (AWS/關門:開)", font=(UI_FONT, 10, "bold"), bg="#166534", fg="#dcfce7", padx=10, pady=3)
+        hdr.grid(row=0, column=0, sticky="ew", pady=(10, 6))
+        tk.Label(hdr, text="British Railway 自動駕駛輔助系統", font=(UI_FONT, 13, "bold"), bg=bg, fg=fg).pack(side=tk.LEFT)
+        self.badge = tk.Label(hdr, text="偵測中 (AWS/關門:開)", font=(UI_FONT, 9, "bold"), bg="#166534", fg="#dcfce7", padx=8, pady=3)
         self.badge.pack(side=tk.RIGHT)
 
-        cf = tk.Frame(self.root, bg=card, padx=16, pady=12)
-        cf.grid(row=1, column=0, sticky="nsew", padx=16)
+        # Cab Display Mode, Pop-Out, GoA, and Opacity controls in header
+        self._popout_btn = tk.Button(
+            hdr,
+            text="彈出儀表",
+            font=(UI_FONT, 8, "bold"),
+            bg="#334155",
+            fg=fg,
+            relief=tk.FLAT,
+            padx=7,
+            pady=2,
+            command=self._toggle_popout,
+        )
+        self._popout_btn.pack(side=tk.RIGHT, padx=(6, 8))
+
+        self._mode_var = tk.StringVar(value=self._mode_label(self.display_mode))
+        self._mode_cb = ttk.Combobox(
+            hdr,
+            textvariable=self._mode_var,
+            values=["Classic", "ETCS DMI", "E233 TIMS"],
+            state="readonly",
+            width=10,
+        )
+        self._mode_cb.pack(side=tk.RIGHT, padx=(4, 0))
+        self._mode_cb.bind("<<ComboboxSelected>>", self._on_display_mode_selected)
+
+        self._goa_var = tk.StringVar(value=self.goa_ctrl.mode.value)
+        self._goa_cb = ttk.Combobox(
+            hdr,
+            textvariable=self._goa_var,
+            values=list(VALID_GOA_MODES),
+            state="readonly",
+            width=6,
+        )
+        self._goa_cb.pack(side=tk.RIGHT, padx=(6, 4))
+        self._goa_cb.bind("<<ComboboxSelected>>", lambda _: self._set_goa_mode(self._goa_var.get()))
+
+        self._alpha_var = tk.DoubleVar(value=round(self.window_alpha * 100))
+        self._alpha_scale = tk.Scale(
+            hdr,
+            from_=int(MIN_WINDOW_ALPHA * 100),
+            to=int(MAX_WINDOW_ALPHA * 100),
+            orient=tk.HORIZONTAL,
+            variable=self._alpha_var,
+            showvalue=False,
+            length=66,
+            sliderlength=11,
+            bg=bg,
+            troughcolor="#1e293b",
+            highlightthickness=0,
+            bd=0,
+            command=self._on_main_alpha_slide,
+        )
+        self._alpha_scale.pack(side=tk.RIGHT, padx=(2, 4))
+        tk.Label(hdr, text="透明度", font=(UI_FONT, 8), bg=bg, fg=mut).pack(side=tk.RIGHT)
+
+        self._content_host = tk.Frame(self.root, bg=bg)
+        self._content_host.grid(row=1, column=0, sticky="nsew", padx=16)
+        self._content_host.columnconfigure(0, weight=1)
+        self._content_host.rowconfigure(0, weight=1)
+
+        cf = tk.Frame(self._content_host, bg=card, padx=16, pady=12)
+        self._classic_frame = cf
+        cf.grid(row=0, column=0, sticky="nsew")
         for c in range(3):
             cf.columnconfigure(c, weight=1)
 
@@ -359,9 +466,285 @@ class BRMonitorApp:
         self.fs_btn = tk.Button(ctrl, text="全螢幕", font=(UI_FONT, 10), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=lambda: self._set_fs(not self.fullscreen))
         self.fs_btn.pack(side=tk.RIGHT)
 
+        if self.display_mode != "classic":
+            self._mount_embedded_mode(self.display_mode)
+
+    @staticmethod
+    def _mode_label(mode: str) -> str:
+        return {"classic": "Classic", "etcs": "ETCS DMI", "e233": "E233 TIMS"}.get(mode, "Classic")
+
+    @staticmethod
+    def _label_to_mode(label: str) -> str:
+        return {"Classic": "classic", "ETCS DMI": "etcs", "E233 TIMS": "e233"}.get(label, "classic")
+
+    def _auto_doors_enabled(self) -> bool:
+        return bool(self.door_on and self.goa_ctrl.auto_doors_enabled)
+
+    def _apply_window_alpha(self, alpha: float) -> None:
+        clamped = max(MIN_WINDOW_ALPHA, min(MAX_WINDOW_ALPHA, float(alpha)))
+        self.window_alpha = clamped
+        try:
+            self.root.attributes("-alpha", clamped)
+        except tk.TclError:
+            pass
+        if self._popout_win is not None:
+            try:
+                if self._popout_win.winfo_exists():
+                    self._popout_win.set_alpha(clamped)
+            except tk.TclError:
+                pass
+
+    def _on_main_alpha_slide(self, val_str: str) -> None:
+        try:
+            pct = float(val_str)
+        except ValueError:
+            return
+        self._set_window_alpha(pct / 100.0)
+
+    def _set_window_alpha(self, alpha: float) -> None:
+        clamped = max(MIN_WINDOW_ALPHA, min(MAX_WINDOW_ALPHA, float(alpha)))
+        self._apply_window_alpha(clamped)
+        if hasattr(self, "_alpha_var"):
+            self._alpha_var.set(round(clamped * 100))
+        self.app_settings.window_alpha = clamped
+        if self._alpha_save_after_id is not None:
+            try:
+                self.root.after_cancel(self._alpha_save_after_id)
+            except tk.TclError:
+                pass
+
+        def _flush_alpha_save():
+            self._alpha_save_after_id = None
+            try:
+                save_app_settings(self.app_settings)
+            except OSError:
+                pass
+
+        try:
+            self._alpha_save_after_id = self.root.after(400, _flush_alpha_save)
+        except (tk.TclError, RuntimeError):
+            _flush_alpha_save()
+
+    def _mount_embedded_mode(self, mode: str) -> None:
+        if self._embedded_cab_panel is not None:
+            self._embedded_cab_panel.destroy()
+            self._embedded_cab_panel = None
+
+        if mode == "classic":
+            self._classic_frame.grid(row=0, column=0, sticky="nsew")
+        else:
+            self._classic_frame.grid_remove()
+            panel_cls = ETCSDMIPanel if mode == "etcs" else E233TIMSPanel
+            self._embedded_cab_panel = panel_cls(self._content_host, self._cab_actions)
+            self._embedded_cab_panel.grid(row=0, column=0, sticky="nsew")
+            self._embedded_cab_panel.update_telemetry(self._build_cab_telemetry())
+
+    def _on_display_mode_selected(self, _event=None) -> None:
+        self._set_display_mode(self._label_to_mode(self._mode_var.get()))
+
+    def _set_display_mode(self, mode: str) -> None:
+        norm = mode if mode in VALID_DISPLAY_MODES else "classic"
+        self.display_mode = norm
+        self.app_settings.display_mode = norm
+        if hasattr(self, "_mode_var"):
+            self._mode_var.set(self._mode_label(norm))
+        self._mount_embedded_mode(norm)
+        if self._popout_win is not None and norm in ("etcs", "e233"):
+            try:
+                if self._popout_win.winfo_exists():
+                    self._popout_win.set_mode(norm)
+            except tk.TclError:
+                pass
+        try:
+            save_app_settings(self.app_settings)
+        except OSError:
+            pass
+        self._log_status(f"已切換儀表顯示模式：{self._mode_label(norm)}", level="action")
+
+    def _cycle_display_mode(self) -> None:
+        order = ("classic", "etcs", "e233")
+        nxt = order[(order.index(self.display_mode) + 1) % len(order)] if self.display_mode in order else "etcs"
+        self._set_display_mode(nxt)
+
+    def _toggle_popout(self) -> None:
+        if self._popout_win is not None:
+            try:
+                if self._popout_win.winfo_exists():
+                    self._popout_win._handle_close()
+                    return
+            except tk.TclError:
+                pass
+            self._popout_win = None
+
+        init_mode = self.display_mode if self.display_mode in ("etcs", "e233") else "etcs"
+        self._popout_win = CabDisplayWindow(
+            self.root,
+            self._cab_actions,
+            initial_mode=init_mode,
+            initial_alpha=self.window_alpha,
+            initial_goa=self.goa_ctrl.mode.value,
+            on_close=self._on_popout_closed,
+        )
+        self._hotkey_listener.bind_tk_widget(self._popout_win)
+        self._popout_win.update_telemetry(self._build_cab_telemetry())
+        self._popout_btn.config(text="收回儀表", bg="#0284c7", fg="#ffffff")
+        self._log_status(f"已開啟獨立彈出儀表視窗（{self._mode_label(init_mode)}）", level="action")
+
+    def _on_popout_closed(self) -> None:
+        self._popout_win = None
+        try:
+            self._popout_btn.config(text="彈出儀表", bg="#334155", fg="#f1f5f9")
+        except tk.TclError:
+            pass
+
+    def _set_goa_mode(self, mode: str) -> None:
+        parsed = GoAMode.parse(mode)
+        self.goa_ctrl.set_mode(parsed)
+        self.app_settings.goa_mode = parsed.value
+        if hasattr(self, "_goa_var"):
+            self._goa_var.set(parsed.value)
+        if self._popout_win is not None:
+            try:
+                if self._popout_win.winfo_exists():
+                    self._popout_win.set_goa_mode(parsed.value)
+            except tk.TclError:
+                pass
+        try:
+            save_app_settings(self.app_settings)
+        except OSError:
+            pass
+        if parsed == GoAMode.GOA2:
+            self._log_status(
+                f"已切換至 GoA2（手動開關車門，出發須按 ATO START 或 {self.app_settings.ato_start_hotkey}）",
+                level="action",
+            )
+        else:
+            self._log_status("已切換至 GoA3（自動開關車門與自動發車）", level="action")
+        self._push_cab_telemetry(force=True)
+
+    def _on_global_ato_start_hotkey(self) -> None:
+        if not self.stop_ev.is_set():
+            try:
+                self.root.after(0, self._trigger_ato_start)
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def _trigger_ato_start(self) -> None:
+        if not self.goa_ctrl.confirm_departure():
+            return
+        with self.lock:
+            self.door_prompt_seen = False
+            self.door_closed_fast_start = True
+            for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
+                self.read_times.pop(k, None)
+        self._log_status("GoA2 ATO START 已確認，解除停車保持並出發", level="action")
+        self._push_cab_telemetry(force=True)
+
+    def _build_cab_telemetry(self) -> CabTelemetry:
+        dec = self.adv_ctrl.last_decision
+        flags = self._live_flags
+        if self.signal_bell_ready:
+            door_st = "bell"
+        elif self.close_doors_ready:
+            door_st = "close_ready"
+        elif self.doors_open:
+            door_st = "open"
+        elif self.open_doors_ready:
+            door_st = "open_ready"
+        else:
+            door_st = "closed"
+
+        hdl_pos = (
+            self.adv_ctrl.handle_pos
+            if self.throttle_mode == "advanced"
+            else (dec.handle if dec is not None else 0.0)
+        )
+        hdl_lbl = self.adv_ctrl.format_handle() if self.throttle_mode == "advanced" else "--"
+        recent = tuple(e.format() for e in self._status_log.entries[-3:])
+
+        return CabTelemetry(
+            now_speed_mph=float(self.prev_spd) if self.prev_spd is not None else None,
+            civil_limit_mph=self.last_white_lim,
+            yellow_limit_mph=self.last_yel_lim,
+            sig_cap_mph=flags["sig_cap"],
+            v_ref_mph=dec.v_ref_mph if dec is not None else None,
+            v_env_mph=dec.v_env_mph if dec is not None else None,
+            a_hat_mps2=dec.a_hat if dec is not None else 0.0,
+            a_cmd_mps2=dec.a_cmd if dec is not None else 0.0,
+            regime=dec.regime if dec is not None else "coast",
+            handle_pos=float(hdl_pos),
+            handle_label=hdl_lbl,
+            signal_aspect=self._last_sig_aspect,
+            target_dist_m=self._last_target_dist_m,
+            arr_mi=flags["arr_mi"],
+            at_plat=bool(flags["at_plat"]),
+            stop_mark=bool(flags["stop_mark"]),
+            is_pass_station=self._is_pass_station,
+            doors_closed=not self.doors_open,
+            door_state=door_st,
+            aws_trig=self.aws_trig,
+            monitoring=self.monitoring,
+            auto_drive=self.auto_drive,
+            auto_limit=self.auto_limit,
+            throttle_mode=self.throttle_mode,
+            goa_mode=self.goa_ctrl.mode,
+            ready_to_depart=self.goa_ctrl.ready_to_depart,
+            ato_start_hotkey=self.app_settings.ato_start_hotkey,
+            depart_hm=self._last_target_hm,
+            current_hms=self._last_curr_hms,
+            train_name=self.train_profile.name,
+            power_notches=self.train_profile.power_notches,
+            brake_notches=self.train_profile.brake_notches,
+            recent_logs=recent,
+        )
+
+    def _push_cab_telemetry(self, force: bool = False) -> None:
+        has_embedded = self._embedded_cab_panel is not None
+        has_popout = self._popout_win is not None
+        if not (has_embedded or has_popout):
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_cab_push_t) < 0.10:
+            return
+        self._last_cab_push_t = now
+        tel = self._build_cab_telemetry()
+
+        def _apply():
+            if self._embedded_cab_panel is not None:
+                try:
+                    if self._embedded_cab_panel.winfo_exists():
+                        self._embedded_cab_panel.update_telemetry(tel)
+                except tk.TclError:
+                    pass
+            if self._popout_win is not None:
+                try:
+                    if self._popout_win.winfo_exists():
+                        self._popout_win.update_telemetry(tel)
+                except tk.TclError:
+                    pass
+
+        if not self.stop_ev.is_set():
+            try:
+                self.root.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
+
     def _apply_settings(self, settings: AppSettings) -> None:
         self.app_settings = settings
         self.adv_ctrl.set_ato_params(settings.to_ato_params())
+        self.goa_ctrl.set_mode(settings.goa_mode)
+        self._apply_window_alpha(settings.window_alpha)
+        if hasattr(self, "_goa_var"):
+            self._goa_var.set(settings.goa_mode)
+        if hasattr(self, "_alpha_var"):
+            self._alpha_var.set(round(settings.window_alpha * 100))
+        if hasattr(self, "_hotkey_listener"):
+            self._hotkey_listener.set_chord(settings.ato_start_hotkey)
+        if settings.display_mode != self.display_mode:
+            self.display_mode = settings.display_mode
+            if hasattr(self, "_mode_var"):
+                self._mode_var.set(self._mode_label(settings.display_mode))
+            self._mount_embedded_mode(settings.display_mode)
         try:
             save_app_settings(settings)
             self._log_status("已套用並儲存參數設定", level="action")
@@ -450,6 +833,30 @@ class BRMonitorApp:
                     anchor="w",
                 ).grid(row=row, column=3, sticky="w", pady=5)
 
+        # Display & GoA tab
+        disp_tab = tk.Frame(nb, bg=card, padx=12, pady=10)
+        nb.add(disp_tab, text="顯示與 GoA (Display/GoA)")
+        disp_mode_v = tk.StringVar(value=self.app_settings.display_mode)
+        goa_mode_v = tk.StringVar(value=self.app_settings.goa_mode)
+        alpha_v = tk.StringVar(value=f"{self.app_settings.window_alpha:.2f}")
+        hotkey_v = tk.StringVar(value=self.app_settings.ato_start_hotkey)
+
+        tk.Label(disp_tab, text="儀表顯示模式 (display_mode)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=6)
+        ttk.Combobox(disp_tab, textvariable=disp_mode_v, values=list(VALID_DISPLAY_MODES), state="readonly", width=14).grid(row=0, column=1, sticky="w", pady=6)
+        tk.Label(disp_tab, text="classic / etcs / e233", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=0, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(disp_tab, text="自動化等級 (goa_mode)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=6)
+        ttk.Combobox(disp_tab, textvariable=goa_mode_v, values=list(VALID_GOA_MODES), state="readonly", width=14).grid(row=1, column=1, sticky="w", pady=6)
+        tk.Label(disp_tab, text="GoA2=手動開關門+ATO START出發；GoA3=全自動", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=1, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(disp_tab, text="視窗透明度 (window_alpha)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=2, column=0, sticky="w", padx=(0, 10), pady=6)
+        tk.Entry(disp_tab, textvariable=alpha_v, width=14, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=2, column=1, sticky="w", pady=6, ipady=3)
+        tk.Label(disp_tab, text=f"範圍 [{MIN_WINDOW_ALPHA:g}..{MAX_WINDOW_ALPHA:g}]", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=2, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(disp_tab, text="ATO START 熱鍵 (ato_start_hotkey)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=3, column=0, sticky="w", padx=(0, 10), pady=6)
+        tk.Entry(disp_tab, textvariable=hotkey_v, width=14, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=3, column=1, sticky="w", pady=6, ipady=3)
+        tk.Label(disp_tab, text="預設 LAlt+RAlt（以 + 串接多鍵同時按下）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
+
         err_v = tk.StringVar(value="")
         tk.Label(dlg, textvariable=err_v, font=(UI_FONT, 9), bg=bg, fg="#f87171", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 4))
 
@@ -457,10 +864,14 @@ class BRMonitorApp:
             defaults = AppSettings()
             for k, sv in vars_by_key.items():
                 sv.set(f"{getattr(defaults, k):g}")
+            disp_mode_v.set(defaults.display_mode)
+            goa_mode_v.set(defaults.goa_mode)
+            alpha_v.set(f"{defaults.window_alpha:.2f}")
+            hotkey_v.set(defaults.ato_start_hotkey)
             err_v.set("已填入預設值，請點選「套用並儲存」生效")
 
         def _save_and_apply():
-            parsed: dict[str, float] = {}
+            parsed: dict[str, object] = {}
             for spec in SETTING_SPECS:
                 val, err = validate_setting_value(spec.key, vars_by_key[spec.key].get())
                 if err is not None:
@@ -468,6 +879,18 @@ class BRMonitorApp:
                     return
                 assert val is not None
                 parsed[spec.key] = val
+            try:
+                a_val = float(alpha_v.get().strip())
+                if not (MIN_WINDOW_ALPHA <= a_val <= MAX_WINDOW_ALPHA):
+                    raise ValueError
+            except ValueError:
+                err_v.set(f"視窗透明度必須介於 {MIN_WINDOW_ALPHA:g} 與 {MAX_WINDOW_ALPHA:g} 之間")
+                return
+            hk = hotkey_v.get().strip() or DEFAULT_ATO_START_HOTKEY
+            parsed["display_mode"] = disp_mode_v.get()
+            parsed["goa_mode"] = goa_mode_v.get()
+            parsed["window_alpha"] = a_val
+            parsed["ato_start_hotkey"] = hk
             new_settings = AppSettings.from_dict(parsed)
             self._apply_settings(new_settings)
             _close_dlg()
@@ -546,6 +969,7 @@ class BRMonitorApp:
         )
         self.handle_v.set(f"Handle: {self.adv_ctrl.format_handle()}" if is_adv else "Handle: --")
         self._refresh_status_badges()
+        self._push_cab_telemetry(force=True)
         self._log_status(
             f"已切換至進階油門模式（{self.train_profile.name}）"
             if is_adv
@@ -795,6 +1219,7 @@ class BRMonitorApp:
                 fg="white" if self.auto_drive else "#f1f5f9",
             )
             self._refresh_status_badges()
+            self._push_cab_telemetry(force=True)
             if reason:
                 self._log_status(reason)
             else:
@@ -835,6 +1260,7 @@ class BRMonitorApp:
             self.badge.config(text="已暫停 (AWS/關門:關)", bg="#78350f", fg="#fef3c7")
             self.detail_v.set("偵測已暫停（AWS 與自動關門已同步關閉）")
         self._refresh_status_badges()
+        self._push_cab_telemetry(force=True)
 
     def _build_status_snapshot(self) -> StatusSnapshot:
         dec = self.adv_ctrl.last_decision
@@ -929,6 +1355,10 @@ class BRMonitorApp:
         self.status_log_text.configure(state=tk.DISABLED)
 
     def _ui(self, **kw):
+        if kw.get("target") is not None:
+            self._last_target_hm = str(kw["target"])
+        if kw.get("curr") is not None:
+            self._last_curr_hms = str(kw["curr"])
         mapping = {
             "target": self.target_v,
             "curr": self.curr_v,
@@ -1316,19 +1746,27 @@ class BRMonitorApp:
         plat_start_dist_m = (arr_mi * METERS_PER_MILE) if (arr_act and arr_mi is not None and not at_plat) else None
         red_dist_m = (dist_mi * METERS_PER_MILE) if (lim["has_red"] and dist_mi is not None) else None
 
+        departing_goa2 = self.goa_ctrl.is_departing
+        eff_at_plat = False if departing_goa2 else at_plat
+        if departing_goa2:
+            stop_dist_m = None
+            mark_force_stop = False
+            eff_no_accel = False
+
         force_stop = False if creep_forward else bool(
             lim["red_hold"]
+            or self.goa_ctrl.is_holding_departure
             or (lim["target"] == 0)
             or (lim["has_red"] and spd == 0)
             or (lim["has_red"] and red_dist_m is None)
             or mark_force_stop
-            or (at_plat and (is_stopped or self.door_prompt_seen))
+            or (eff_at_plat and (is_stopped or self.door_prompt_seen))
         )
 
         # Platform creep curve inside ATOController caps and decays target speed when at_plat=True.
         eff_target = lim["target"]
 
-        if no_accel or force_stop:
+        if (no_accel and not departing_goa2) or force_stop:
             eff_no_accel = True
 
         desired = self.adv_ctrl.compute_desired_position(
@@ -1341,8 +1779,8 @@ class BRMonitorApp:
             stop_dist_m=stop_dist_m,
             red_dist_m=red_dist_m,
             plat_start_dist_m=plat_start_dist_m,
-            at_plat=at_plat,
-            stop_mark=stop_mark,
+            at_plat=eff_at_plat,
+            stop_mark=False if departing_goa2 else stop_mark,
             creep_forward=creep_forward,
         )
         dec = self.adv_ctrl.last_decision
@@ -1466,7 +1904,7 @@ class BRMonitorApp:
                                 self.open_doors_ready = True
                                 self.doors_open = False
                                 self.close_doors_ready = False
-                                if self.door_on and not self.open_doors_trig:
+                                if self._auto_doors_enabled() and not self.open_doors_trig:
                                     self.open_doors_trig = True
                                     self.plat_t_done = True
                                     threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
@@ -1491,7 +1929,7 @@ class BRMonitorApp:
                                 if not self.close_doors_ready:
                                     self.close_doors_ready = True
                                     self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
-                                if self.door_on and not self.close_doors_trig and not self._has_depart:
+                                if self._auto_doors_enabled() and not self.close_doors_trig and not self._has_depart:
                                     self.close_doors_trig = True
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
                                     threading.Thread(target=press_t3, daemon=True).start()
@@ -1504,7 +1942,7 @@ class BRMonitorApp:
                                 self.doors_open = False
                                 self.close_doors_ready = False
                                 self.signal_bell_ready = True
-                                if self.door_on and not self.signal_bell_trig:
+                                if self._auto_doors_enabled() and not self.signal_bell_trig:
                                     self.signal_bell_trig = True
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
                                     threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
@@ -1537,14 +1975,20 @@ class BRMonitorApp:
                                     self._last_stop_mark_t = 0.0
                                     self._stop_mark_nodist_since = 0.0
                                     self._reset_targets(True, False)
-                                    with self.lock:
-                                        self.door_closed_fast_start = True
-                                        for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
-                                            self.read_times.pop(k, None)
-                                    if not self.auto_drive:
-                                        self._set_auto_drive(True, f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
+                                    if self.goa_ctrl.mode == GoAMode.GOA2:
+                                        self.goa_ctrl.on_doors_closed_detected()
+                                        self._ui(
+                                            alt=f"GoA2：偵測到 Door Closed（{remind_raw}），請按 ATO START（或 {self.app_settings.ato_start_hotkey}）發車"
+                                        )
                                     else:
-                                        self._ui(alt=f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
+                                        with self.lock:
+                                            self.door_closed_fast_start = True
+                                            for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
+                                                self.read_times.pop(k, None)
+                                        if not self.auto_drive:
+                                            self._set_auto_drive(True, f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
+                                        else:
+                                            self._ui(alt=f"remindUI 偵測到 Door Closed（{remind_raw}），立即監測限速並開始加速")
                             else:
                                 self.door_closed_trig = False
 
@@ -1736,6 +2180,36 @@ class BRMonitorApp:
                         "arr_mi": arr_mi,
                         "sig_cap": lim["sig_cap"],
                     }
+                    # Update GoA2 state machine & cab display telemetry fields
+                    self.goa_ctrl.update(
+                        auto_drive=self.auto_drive,
+                        speed_mph=float(spd) if spd is not None else None,
+                        at_plat=bool(at_plat),
+                        doors_open=self.doors_open,
+                        open_doors_ready=self.open_doors_ready,
+                        close_doors_ready=self.close_doors_ready,
+                        signal_bell_ready=self.signal_bell_ready,
+                        has_red=bool(lim["has_red"]),
+                        red_hold=bool(lim["red_hold"]),
+                    )
+                    if lim["has_red"]:
+                        self._last_sig_aspect = "RED"
+                    elif y_dots >= 2:
+                        self._last_sig_aspect = "YY"
+                    elif y_dots >= 1:
+                        self._last_sig_aspect = "Y"
+                    elif g_dots >= 1:
+                        self._last_sig_aspect = "GREEN"
+                    else:
+                        self._last_sig_aspect = "UNKNOWN"
+
+                    dist_cands = []
+                    if dist_mi is not None and dist_mi >= 0.0:
+                        dist_cands.append(dist_mi * METERS_PER_MILE)
+                    if arr_act and arr_mi is not None and arr_mi >= 0.0:
+                        dist_cands.append(arr_mi * METERS_PER_MILE)
+                    self._last_target_dist_m = min(dist_cands) if dist_cands else None
+
                     self._ui(
                         now=now_disp if spd_ok else None,
                         spd=lim["disp"],
@@ -1743,6 +2217,7 @@ class BRMonitorApp:
                         sig=sig_disp if dist_read is not None else None,
                         badges=compute_status_badges(self._build_status_snapshot()),
                     )
+                    self._push_cab_telemetry()
 
                     arr_started = plat_started = False
                     idle_key = None
@@ -1768,7 +2243,7 @@ class BRMonitorApp:
                         if is_stopped:
                             self.plat_braked = False
                             self.red_braked = False
-                            if at_plat and not self.plat_t_done:
+                            if at_plat and not self.plat_t_done and self._auto_doors_enabled():
                                 self.plat_t_done = True
                                 threading.Thread(target=press_key, args=("t", 0.04), daemon=True).start()
                                 self._ui(alt="At platform 且確認車輛已停定，已立即按 T 鍵開門")
@@ -1884,7 +2359,11 @@ class BRMonitorApp:
 
                         tgt, src = lim["target"], lim["src"]
                         allow_drv = self.auto_drive and self.auto_limit
-                        blocking_stop = (lim["red_hold"] and not fast_accel_trigger) or (at_plat and self.plat_braked and not fast_accel_trigger)
+                        blocking_stop = (
+                            self.goa_ctrl.is_holding_departure
+                            or (lim["red_hold"] and not fast_accel_trigger)
+                            or (at_plat and self.plat_braked and not fast_accel_trigger)
+                        )
                         allow_spd_adj = not (arr_started or plat_started or blocking_stop or spd_moving_down)
                         if allow_spd_adj and allow_drv and tgt is not None and spd is not None:
                             has_low = src == "lower"
@@ -1996,7 +2475,7 @@ class BRMonitorApp:
                             else:
                                 diff_s = raw_diff
                             closed = self.notified_hm == n_tgt
-                            if self.door_on and diff_s >= 1 and not closed and not self.doors_open:
+                            if self._auto_doors_enabled() and diff_s >= 1 and not closed and not self.doors_open:
                                 self.notified_hm = n_tgt
                                 self.plat_braked = self.plat_decel = self.plat_t_done = False
                                 self.close_doors_ready = False
@@ -2023,5 +2502,13 @@ class BRMonitorApp:
     def _close(self):
         self._save_learned_brake_curve()
         self.stop_ev.set()
+        if hasattr(self, "_hotkey_listener"):
+            self._hotkey_listener.stop()
+        if self._popout_win is not None:
+            try:
+                self._popout_win.destroy()
+            except tk.TclError:
+                pass
+            self._popout_win = None
         close_key_sender()
         self.root.destroy()

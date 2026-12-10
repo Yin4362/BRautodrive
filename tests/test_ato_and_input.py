@@ -1059,6 +1059,68 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertEqual(s.a_service, defaults.a_service)
         self.assertEqual(s.kp, defaults.kp)
 
+    def test_kwin_focuser_serializes_threads_and_waits_settle_on_journal_miss(self) -> None:
+        import threading
+        import time
+        from brautodrive.input_backend import KWinWindowFocuser
+
+        focuser = KWinWindowFocuser(restore_focus=True, settle_sec=0.06, restore_delay_sec=0.01)
+        focuser._available = True
+
+        events: list[str] = []
+        focus_started = threading.Event()
+
+        def fake_focus():
+            events.append("focus_start")
+            focus_started.set()
+            time.sleep(0.06)
+            events.append("focus_done")
+            focuser._switched = True
+            return "prev-win", "desk-1"
+
+        def fake_restore(prev_id, prev_desk=None):
+            events.append(f"restore:{prev_id}:{prev_desk}")
+
+        focuser._focus_target_and_capture_prev = fake_focus  # type: ignore[method-assign]
+        focuser._restore_window = fake_restore  # type: ignore[method-assign]
+
+        def worker(tag: str) -> None:
+            with focuser.focused():
+                # Nested same-thread re-entry must not re-focus or deadlock
+                with focuser.focused():
+                    events.append(f"send:{tag}")
+
+        t1 = threading.Thread(target=worker, args=("A",))
+        t2 = threading.Thread(target=worker, args=("B",))
+        t1.start()
+        focus_started.wait(timeout=1.0)
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        # Thread B must not send before Thread A finishes focusing and restoring
+        self.assertEqual(
+            events,
+            [
+                "focus_start",
+                "focus_done",
+                "send:A",
+                "restore:prev-win:desk-1",
+                "focus_start",
+                "focus_done",
+                "send:B",
+                "restore:prev-win:desk-1",
+            ],
+        )
+
+        # If journalctl misses the nonce, settle_sec must still be awaited
+        focuser2 = KWinWindowFocuser(restore_focus=True, settle_sec=0.06, restore_delay_sec=0.01)
+        focuser2._run_kwin_js = lambda js, wait_sec=0.015: True  # type: ignore[method-assign]
+        focuser2._poll_journal_for_nonce = lambda nonce, max_wait_sec=0.12: None  # type: ignore[method-assign]
+        t0 = time.monotonic()
+        focuser2._focus_target_and_capture_prev()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

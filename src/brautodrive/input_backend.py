@@ -41,9 +41,9 @@ class KWinWindowFocuser:
         self.restore_focus = restore_focus
         if settle_sec is None:
             try:
-                settle_sec = max(0.02, float(os.environ.get("BRAUTODRIVE_FOCUS_SETTLE_MS", "160")) / 1000.0)
+                settle_sec = max(0.02, float(os.environ.get("BRAUTODRIVE_FOCUS_SETTLE_MS", "220")) / 1000.0)
             except ValueError:
-                settle_sec = 0.16
+                settle_sec = 0.22
         if restore_delay_sec is None:
             try:
                 restore_delay_sec = max(0.02, float(os.environ.get("BRAUTODRIVE_RESTORE_DELAY_MS", "100")) / 1000.0)
@@ -51,9 +51,10 @@ class KWinWindowFocuser:
                 restore_delay_sec = 0.10
         self.settle_sec = settle_sec
         self.restore_delay_sec = restore_delay_sec
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._depth = 0
         self._saved_prev_id: Optional[str] = None
+        self._saved_prev_desktop: Optional[str] = None
         self._switched = False
         self._available: Optional[bool] = None
         self._script_counter = 0
@@ -116,8 +117,38 @@ class KWinWindowFocuser:
         except Exception:
             return False
 
-    def _focus_target_and_capture_prev(self) -> Optional[str]:
-        """Activate target window if not already active and return the previous window's internalId."""
+    def _poll_journal_for_nonce(self, nonce: str, max_wait_sec: float = 0.12) -> Optional[str]:
+        """Poll kwin_wayland journal briefly until the script's nonce line is flushed."""
+        deadline = time.monotonic() + max_wait_sec
+        while True:
+            try:
+                out = subprocess.run(
+                    [
+                        "journalctl",
+                        "--user",
+                        "-u",
+                        "plasma-kwin_wayland.service",
+                        "-n",
+                        "30",
+                        "--no-pager",
+                        "-o",
+                        "cat",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                for line in reversed(out.stdout.splitlines()):
+                    if nonce in line:
+                        return line.split(nonce + ":", 1)[1].strip()
+            except Exception:
+                return None
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+
+    def _focus_target_and_capture_prev(self) -> tuple[Optional[str], Optional[str]]:
+        """Activate target window if not already active and return ``(prev_id, prev_desktop_id)``."""
         nonce = f"BRPREV_{os.getpid()}_{time.monotonic_ns()}"
         targets_js = json.dumps(list(self.target_classes))
         js = f"""
@@ -132,71 +163,96 @@ function matchesTarget(w) {{
     return false;
 }}
 const act = workspace.activeWindow;
-if (matchesTarget(act)) {{
+if (matchesTarget(act) && !act.minimized) {{
     print("{nonce}:ALREADY_ACTIVE");
 }} else {{
     const wins = workspace.windowList();
     let target = null;
     for (let i = 0; i < wins.length; i++) {{
-        if (matchesTarget(wins[i])) {{
-            target = wins[i];
+        const w = wins[i];
+        if (matchesTarget(w) && !w.skipTaskbar && w.normalWindow) {{
+            target = w;
             break;
+        }}
+    }}
+    if (!target) {{
+        for (let i = 0; i < wins.length; i++) {{
+            if (matchesTarget(wins[i])) {{
+                target = wins[i];
+                break;
+            }}
         }}
     }}
     if (target) {{
         const prevId = act ? String(act.internalId) : "";
-        print("{nonce}:SWITCHED:" + prevId);
+        const prevDesk = workspace.currentDesktop ? String(workspace.currentDesktop.id) : "";
+        if (target.minimized) {{
+            target.minimized = false;
+        }}
+        if (!target.onAllDesktops && target.desktops && target.desktops.length > 0) {{
+            const td = target.desktops[0];
+            if (td && workspace.currentDesktop !== td) {{
+                workspace.currentDesktop = td;
+            }}
+        }}
+        if (typeof workspace.raiseWindow === "function") {{
+            workspace.raiseWindow(target);
+        }}
         workspace.activeWindow = target;
+        print("{nonce}:SWITCHED:" + prevId + "|" + prevDesk);
     }} else {{
         print("{nonce}:NOT_FOUND");
     }}
 }}
 """
+        t_switch = time.monotonic()
         if not self._run_kwin_js(js, wait_sec=0.015):
-            return None
+            return None, None
 
         if not self.restore_focus:
             time.sleep(self.settle_sec)
-            return None
+            return None, None
 
-        try:
-            out = subprocess.run(
-                [
-                    "journalctl",
-                    "--user",
-                    "-u",
-                    "plasma-kwin_wayland.service",
-                    "-n",
-                    "25",
-                    "--no-pager",
-                    "-o",
-                    "cat",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=1.0,
-            )
-            for line in reversed(out.stdout.splitlines()):
-                if nonce in line:
-                    payload = line.split(nonce + ":", 1)[1].strip()
-                    if payload.startswith("SWITCHED:"):
-                        self._switched = True
-                        time.sleep(self.settle_sec)
-                        prev_id = payload[len("SWITCHED:") :].strip()
-                        return prev_id or None
-                    return None
-        except Exception:
-            time.sleep(self.settle_sec)
-        return None
+        payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.12)
+        if payload is None:
+            # Journal flush missed or unavailable: still wait settle_sec so keys do not fire prematurely
+            rem = self.settle_sec - (time.monotonic() - t_switch)
+            if rem > 0:
+                time.sleep(rem)
+            return None, None
 
-    def _restore_window(self, prev_id: str) -> None:
+        if payload.startswith("SWITCHED:"):
+            self._switched = True
+            rem = self.settle_sec - (time.monotonic() - t_switch)
+            if rem > 0:
+                time.sleep(rem)
+            rest = payload[len("SWITCHED:") :].strip()
+            if "|" in rest:
+                prev_id, prev_desk = rest.split("|", 1)
+                return (prev_id.strip() or None), (prev_desk.strip() or None)
+            return (rest or None), None
+        return None, None
+
+    def _restore_window(self, prev_id: str, prev_desktop: Optional[str] = None) -> None:
         if not prev_id:
             return
-        safe_id = prev_id.replace("\\", "\\\\").replace('"', '\\"')
+        safe_id = json.dumps(prev_id)
+        safe_desk = json.dumps(prev_desktop or "")
         js = f"""
+const prevDesk = {safe_desk};
+if (prevDesk && workspace.desktops) {{
+    for (let i = 0; i < workspace.desktops.length; i++) {{
+        if (String(workspace.desktops[i].id) === prevDesk) {{
+            if (workspace.currentDesktop !== workspace.desktops[i]) {{
+                workspace.currentDesktop = workspace.desktops[i];
+            }}
+            break;
+        }}
+    }}
+}}
 const wins = workspace.windowList();
 for (let i = 0; i < wins.length; i++) {{
-    if (String(wins[i].internalId) === "{safe_id}") {{
+    if (String(wins[i].internalId) === {safe_id}) {{
         workspace.activeWindow = wins[i];
         break;
     }}
@@ -214,24 +270,22 @@ for (let i = 0; i < wins.length; i++) {{
         with self._lock:
             self._depth += 1
             entered_outer = self._depth == 1
-        try:
-            if entered_outer:
-                with self._lock:
+            try:
+                if entered_outer:
                     self._switched = False
-                    self._saved_prev_id = self._focus_target_and_capture_prev()
-            yield
-        finally:
-            prev_id = None
-            switched = False
-            with self._lock:
+                    self._saved_prev_id, self._saved_prev_desktop = self._focus_target_and_capture_prev()
+                yield
+            finally:
                 self._depth = max(0, self._depth - 1)
                 if self._depth == 0:
                     prev_id = self._saved_prev_id
+                    prev_desk = self._saved_prev_desktop
                     switched = self._switched
                     self._saved_prev_id = None
+                    self._saved_prev_desktop = None
                     self._switched = False
-            if switched and self.restore_focus and prev_id:
-                self._restore_window(prev_id)
+                    if switched and self.restore_focus and prev_id:
+                        self._restore_window(prev_id, prev_desk)
 
 
 class KeySender:
