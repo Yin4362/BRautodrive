@@ -15,7 +15,7 @@ Key capabilities:
 1. **In-window mode switching:** Switch seamlessly between `Classic`, `ETCS DMI`, and `E233 TIMS` inside the main `BRMonitorApp` window.
 2. **Standalone Pop-Out Cab HUD:** Pop out the active cab display (`ETCS DMI` or `E233 TIMS`) into a standalone `tk.Toplevel` window containing all primary driving controls so the user can minimize the main window or place the cab display on a second monitor / over the game.
 3. **Window Transparency:** Adjustable opacity (`35%–100%`) via native Tk `-alpha` on both the main window and pop-out HUD, plus always-on-top pinning and optional frameless HUD mode.
-4. **GoA2 vs. GoA3 Operation & Dual `ATO START`:** Support **GoA2 (Semi-Automatic Train Operation)** where ATO holds the train at platforms until the driver confirms departure via either illuminated `ATO START` UI button (single click) or a global 2-key keyboard chord (**`LAlt + RAlt`** by default). Preserve **GoA3** automatic departure and structure the mode enum cleanly for future **GoA4** (auto route selection and turnaround).
+4. **GoA2 vs. GoA3 Operation & Dual `ATO START`:** Support **GoA2 (Semi-Automatic Train Operation / STO)** where **doors are operated manually by the driver** (automatic door open/close key presses are disabled, while OCR still tracks door state) and ATO holds the train at platforms until the driver closes the doors and confirms departure via either illuminated `ATO START` UI button (single click) or a global 2-key keyboard chord (**`LAlt + RAlt`** by default). Preserve **GoA3** automatic door operation and automatic departure, and structure the mode enum cleanly for future **GoA4** (auto route selection and turnaround).
 
 ---
 
@@ -58,8 +58,8 @@ This guarantees embedded and pop-out views share 100% identical state and contro
 ### `GoAMode`
 ```python
 class GoAMode(str, Enum):
-    GOA2 = "GoA2"  # Semi-automatic: requires ATO START confirmation to depart platforms
-    GOA3 = "GoA3"  # Driverless departure: auto-departs on door-close / target time (existing behavior)
+    GOA2 = "GoA2"  # Semi-automatic (STO): driver operates doors manually & presses ATO START to depart
+    GOA3 = "GoA3"  # Driverless (DTO): automatic door open/close & automatic departure (existing behavior)
     # GOA4 = "GoA4"  # Reserved for future unattended auto-route & turnaround
 ```
 
@@ -161,8 +161,9 @@ Both displays use **2× Pillow supersampling (`PIL.Image` + `ImageDraw` + `Image
 ### `GoADepartureController`
 Tracks station departure authorization cleanly without tangling `ui.py`:
 
-1. **In `GoA3`:** `is_holding_departure()` is always `False`; `ready_to_depart` is always `False`. Existing automatic departure behavior is 100% unchanged.
+1. **In `GoA3`:** `is_holding_departure()` is always `False`, `ready_to_depart` is always `False`, and `auto_doors_enabled` is `True`. Existing automatic door open/close and automatic departure behavior is 100% unchanged.
 2. **In `GoA2`:**
+   - **Manual Doors (`auto_doors_enabled = False`):** Automatic `T` key presses for opening doors, closing doors, and signal-bell door-close triggers are **disabled**. OCR still reads `remindUI` so the cab display accurately shows `Open Doors` / `Doors Open` / `Close Doors` / `Doors Closed` status and knows when the driver has closed the doors. (AWS acknowledgement `Q` remains active.)
    - **Arm Hold:** When `auto_drive` is enabled and the train comes to a standstill (`speed <= 0.5 mph`) at a platform (`at_plat` or `doors_open` or `open_doors_ready` or `close_doors_ready` or `signal_bell_ready`), set `departure_hold = True`.
    - **Ready to Depart (`ready_to_depart = True`):** While `departure_hold` is `True`, `auto_drive` is `True`, `doors_closed` is `True` (and not `open_doors_ready`/`doors_open`), and no red signal is blocking (`not has_red and not red_hold`):
      - `ready_to_depart` becomes `True`.
@@ -209,7 +210,7 @@ Update `AppSettings.from_dict()` and `to_dict()` to handle both numeric (`SETTIN
 
 Pure-Python unit tests (headless, no display server required):
 1. **Telemetry & Math:** `etcs_supervision_state` transitions (`normal`, `indication`, `warning`, `overspeed`, `intervention`), `log_distance_ratio` edge cases (`None`, `0`, `100`, `1000`, `5000`), `e233_bc_kpa` mapping and `BC < 200` standstill warning logic.
-2. **GoA2 State Machine:** Holding at platform when `GoA2` + doors closed + green signal -> `ready_to_depart == True`; single `confirm_departure()` releases hold; red signal suppresses `ready_to_depart`; `GoA3` never holds departure; toggling `auto_drive` resets state.
+2. **GoA2 State Machine:** `auto_doors_enabled` is `False` in `GoA2` and `True` in `GoA3`; holding at platform when `GoA2` + doors closed + green signal -> `ready_to_depart == True`; single `confirm_departure()` releases hold; red signal suppresses `ready_to_depart`; `GoA3` never holds departure; toggling `auto_drive` resets state.
 3. **Hotkey Chord Parser & Edge-Trigger:** `parse_hotkey_chord("LAlt+RAlt")`, simultaneous key-down fires once, holding does not re-fire, releasing one key and pressing again re-fires.
 4. **Settings Round-Trip:** `AppSettings` serialization/deserialization of `display_mode`, `window_alpha` clamping, `goa_mode`, and `ato_start_hotkey`, plus backwards compatibility with existing `profiles/settings.json` files lacking the new keys.
 5. **Existing Test Suite:** All existing tests (`pytest`) continue to pass.
