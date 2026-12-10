@@ -85,6 +85,76 @@ class TestAppSettings(unittest.TestCase):
         self.assertIsNone(val_unk)
         self.assertIsNotNone(err_unk)
 
+    def test_goa4_settings_roundtrip_and_sanitization(self) -> None:
+        from brautodrive.settings import AppSettings, GoA4Settings
+
+        raw = {
+            "goa_mode": "GoA4",
+            "goa4": {
+                "policy": "highest_coins",
+                "service_types": ["Intercity", "Shuttle", "invalid", "regional"],
+                "allowed_destinations": ["Pencarn", "Cuffley"],
+                "excluded_destinations": ["Brynmouth"],
+                "spread_mode": True,
+                "min_duration_mins": 15,
+                "max_duration_mins": 60,
+                "min_stops": 2,
+                "max_stops": 12,
+                "filter_fallback": "stop",
+                "max_scrolls": 4,
+            },
+        }
+        s = AppSettings.from_dict(raw)
+        self.assertEqual(s.goa_mode, "GoA4")
+        self.assertEqual(s.goa4.policy, "highest_coins")
+        self.assertEqual(s.goa4.service_types, ["Intercity", "Shuttle", "Regional"])
+        self.assertEqual(s.goa4.allowed_destinations, ["Pencarn", "Cuffley"])
+        self.assertEqual(s.goa4.excluded_destinations, ["Brynmouth"])
+        self.assertTrue(s.goa4.spread_mode)
+        self.assertEqual(s.goa4.min_duration_mins, 15)
+        self.assertEqual(s.goa4.max_duration_mins, 60)
+        self.assertEqual(s.goa4.min_stops, 2)
+        self.assertEqual(s.goa4.max_stops, 12)
+        self.assertEqual(s.goa4.filter_fallback, "stop")
+        self.assertEqual(s.goa4.max_scrolls, 4)
+
+        d = s.to_dict()
+        s2 = AppSettings.from_dict(d)
+        self.assertEqual(s2.goa4, s.goa4)
+
+        bad = AppSettings.from_dict({"goa4": {"policy": "bogus", "filter_fallback": "nope", "max_scrolls": -5}})
+        self.assertEqual(bad.goa4.policy, GoA4Settings().policy)
+        self.assertEqual(bad.goa4.filter_fallback, "relax")
+        self.assertEqual(bad.goa4.max_scrolls, 0)
+
+        edge = AppSettings.from_dict(
+            {
+                "goa4": {
+                    "service_types": ["ecs", "ECS", "semifast"],
+                    "max_scrolls": 99,
+                    "max_retries": 0,
+                    "poll_interval_sec": 0.01,
+                    "click_cooldown_sec": float("nan"),
+                    "hud_missing_grace_sec": -1.0,
+                    "hud_ready_timeout_sec": 999.0,
+                    "min_duration_mins": -3,
+                    "max_stops": True,
+                }
+            }
+        )
+        self.assertEqual(edge.goa4.service_types, ["ECS", "Semifast"])
+        self.assertEqual(edge.goa4.max_scrolls, 10)
+        self.assertEqual(edge.goa4.max_retries, 1)
+        self.assertAlmostEqual(edge.goa4.poll_interval_sec, 0.1)
+        self.assertAlmostEqual(edge.goa4.click_cooldown_sec, GoA4Settings().click_cooldown_sec)
+        self.assertAlmostEqual(edge.goa4.hud_missing_grace_sec, 0.0)
+        self.assertAlmostEqual(edge.goa4.hud_ready_timeout_sec, 120.0)
+        self.assertEqual(edge.goa4.min_duration_mins, 0)
+        self.assertIsNone(edge.goa4.max_stops)
+
+        non_dict = AppSettings.from_dict({"goa4": "not-a-dict"})
+        self.assertEqual(non_dict.goa4, GoA4Settings())
+
 
 if __name__ == "__main__":
     unittest.main()

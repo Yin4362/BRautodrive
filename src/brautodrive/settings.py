@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
@@ -39,10 +39,56 @@ SETTING_GROUPS: tuple[tuple[str, str], ...] = (
 )
 
 VALID_DISPLAY_MODES: tuple[str, ...] = ("classic", "etcs", "e233")
-VALID_GOA_MODES: tuple[str, ...] = ("GoA2", "GoA3")
+VALID_GOA_MODES: tuple[str, ...] = ("GoA2", "GoA3", "GoA4")
+VALID_GOA4_POLICIES: tuple[str, ...] = ("coins_per_min", "highest_coins", "shortest", "random")
+VALID_SERVICE_TYPES: tuple[str, ...] = ("ECS", "Intercity", "Semifast", "Regional", "Shuttle")
+VALID_FILTER_FALLBACKS: tuple[str, ...] = ("relax", "stop")
+_SERVICE_TYPE_BY_UPPER: dict[str, str] = {s.upper(): s for s in VALID_SERVICE_TYPES}
 DEFAULT_ATO_START_HOTKEY = "LAlt+RAlt"
 MIN_WINDOW_ALPHA = 0.35
 MAX_WINDOW_ALPHA = 1.00
+
+
+def _parse_clamped_float(raw: object, default: float, min_val: float, max_val: float) -> float:
+    try:
+        val = float(raw)  # type: ignore[arg-type]
+        if not math.isfinite(val):
+            val = default
+    except (TypeError, ValueError):
+        val = default
+    return max(min_val, min(max_val, val))
+
+
+def _parse_clamped_int(raw: object, default: int, min_val: int, max_val: int) -> int:
+    if isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, val))
+
+
+def _parse_optional_nonneg_int(raw: object) -> Optional[int]:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        return max(0, int(raw))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_str_list(raw: object) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if item is None:
+            continue
+        s = str(item).strip()
+        if s:
+            out.append(s)
+    return out
 
 SETTING_SPECS: tuple[SettingSpec, ...] = (
     # Physics & Braking
@@ -79,6 +125,81 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
 )
 
 SPECS_BY_KEY: dict[str, SettingSpec] = {s.key: s for s in SETTING_SPECS}
+
+
+@dataclass
+class GoA4Settings:
+    """Configuration for GoA4 unattended route selection and continuation."""
+
+    policy: str = "coins_per_min"
+    service_types: list[str] = field(default_factory=list)
+    allowed_destinations: list[str] = field(default_factory=list)
+    excluded_destinations: list[str] = field(default_factory=list)
+    spread_mode: bool = False
+    min_duration_mins: Optional[int] = None
+    max_duration_mins: Optional[int] = None
+    min_stops: Optional[int] = None
+    max_stops: Optional[int] = None
+    filter_fallback: str = "relax"
+    max_scrolls: int = 2
+    poll_interval_sec: float = 0.7
+    click_cooldown_sec: float = 1.5
+    max_retries: int = 3
+    hud_missing_grace_sec: float = 1.2
+    hud_ready_timeout_sec: float = 15.0
+
+    @classmethod
+    def from_dict(cls, data: object) -> "GoA4Settings":
+        defaults = cls()
+        if not isinstance(data, dict):
+            return defaults
+
+        policy = str(data.get("policy", defaults.policy)).strip()
+        if policy not in VALID_GOA4_POLICIES:
+            policy = defaults.policy
+
+        service_types: list[str] = []
+        raw_types = data.get("service_types")
+        if isinstance(raw_types, (list, tuple)):
+            for item in raw_types:
+                if item is None:
+                    continue
+                canonical = _SERVICE_TYPE_BY_UPPER.get(str(item).strip().upper())
+                if canonical is not None and canonical not in service_types:
+                    service_types.append(canonical)
+
+        filter_fallback = str(data.get("filter_fallback", defaults.filter_fallback)).strip().lower()
+        if filter_fallback not in VALID_FILTER_FALLBACKS:
+            filter_fallback = defaults.filter_fallback
+
+        return cls(
+            policy=policy,
+            service_types=service_types,
+            allowed_destinations=_parse_str_list(data.get("allowed_destinations")),
+            excluded_destinations=_parse_str_list(data.get("excluded_destinations")),
+            spread_mode=bool(data.get("spread_mode", defaults.spread_mode)),
+            min_duration_mins=_parse_optional_nonneg_int(data.get("min_duration_mins")),
+            max_duration_mins=_parse_optional_nonneg_int(data.get("max_duration_mins")),
+            min_stops=_parse_optional_nonneg_int(data.get("min_stops")),
+            max_stops=_parse_optional_nonneg_int(data.get("max_stops")),
+            filter_fallback=filter_fallback,
+            max_scrolls=_parse_clamped_int(data.get("max_scrolls"), defaults.max_scrolls, 0, 10),
+            poll_interval_sec=_parse_clamped_float(data.get("poll_interval_sec"), defaults.poll_interval_sec, 0.1, 10.0),
+            click_cooldown_sec=_parse_clamped_float(data.get("click_cooldown_sec"), defaults.click_cooldown_sec, 0.2, 10.0),
+            max_retries=_parse_clamped_int(data.get("max_retries"), defaults.max_retries, 1, 20),
+            hud_missing_grace_sec=_parse_clamped_float(
+                data.get("hud_missing_grace_sec"), defaults.hud_missing_grace_sec, 0.0, 10.0
+            ),
+            hud_ready_timeout_sec=_parse_clamped_float(
+                data.get("hud_ready_timeout_sec"), defaults.hud_ready_timeout_sec, 2.0, 120.0
+            ),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            k: round(v, 4) if isinstance(v, float) else v
+            for k, v in asdict(self).items()
+        }
 
 
 @dataclass
@@ -125,6 +246,7 @@ class AppSettings:
     window_alpha: float = 0.95
     goa_mode: str = "GoA3"
     ato_start_hotkey: str = DEFAULT_ATO_START_HOTKEY
+    goa4: GoA4Settings = field(default_factory=GoA4Settings)
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppSettings":
@@ -132,25 +254,17 @@ class AppSettings:
         kwargs: dict[str, object] = {}
         for key, spec in SPECS_BY_KEY.items():
             if key in data:
-                try:
-                    val = float(data[key])
-                    if not math.isfinite(val):
-                        val = getattr(defaults, key)
-                except (TypeError, ValueError):
-                    val = getattr(defaults, key)
-                val = max(spec.min_val, min(spec.max_val, val))
-                kwargs[key] = val
+                kwargs[key] = _parse_clamped_float(data[key], getattr(defaults, key), spec.min_val, spec.max_val)
 
         dm = str(data.get("display_mode", defaults.display_mode)).strip().lower()
         kwargs["display_mode"] = dm if dm in VALID_DISPLAY_MODES else defaults.display_mode
 
-        try:
-            alpha = float(data.get("window_alpha", defaults.window_alpha))
-            if not math.isfinite(alpha):
-                alpha = defaults.window_alpha
-        except (TypeError, ValueError):
-            alpha = defaults.window_alpha
-        kwargs["window_alpha"] = max(MIN_WINDOW_ALPHA, min(MAX_WINDOW_ALPHA, alpha))
+        kwargs["window_alpha"] = _parse_clamped_float(
+            data.get("window_alpha", defaults.window_alpha),
+            defaults.window_alpha,
+            MIN_WINDOW_ALPHA,
+            MAX_WINDOW_ALPHA,
+        )
 
         gm = str(data.get("goa_mode", defaults.goa_mode)).strip()
         kwargs["goa_mode"] = gm if gm in VALID_GOA_MODES else defaults.goa_mode
@@ -158,12 +272,16 @@ class AppSettings:
         hk = str(data.get("ato_start_hotkey", defaults.ato_start_hotkey)).strip()
         kwargs["ato_start_hotkey"] = hk if hk else defaults.ato_start_hotkey
 
+        kwargs["goa4"] = GoA4Settings.from_dict(data.get("goa4"))
+
         return cls(**kwargs)
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {}
         for k, v in asdict(self).items():
-            if isinstance(v, float):
+            if k == "goa4":
+                out[k] = self.goa4.to_dict()
+            elif isinstance(v, float):
                 out[k] = round(v, 4)
             else:
                 out[k] = v

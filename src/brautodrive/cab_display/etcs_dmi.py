@@ -27,6 +27,7 @@ from .telemetry import (
     GoAMode,
     etcs_supervision_colors,
     etcs_supervision_state,
+    goa_standby_hint,
     log_distance_ratio,
 )
 
@@ -528,8 +529,7 @@ class ETCSDMIPanel(tk.Frame):
         else:
             for btn in (self.ato_start_l, self.ato_start_r):
                 btn.config(bg="#071f17", fg="#4b7a62", cursor="arrow")
-            hint = "AUTO (GoA3)" if tel.goa_mode == GoAMode.GOA3 else "STANDBY"
-            self.ato_hint_lbl.config(text=hint, fg=ETCS_MEDIUM_GREY)
+            self.ato_hint_lbl.config(text=goa_standby_hint(tel), fg=ETCS_MEDIUM_GREY)
 
         if tel.aws_trig:
             self.c_cells["aws"].config(
