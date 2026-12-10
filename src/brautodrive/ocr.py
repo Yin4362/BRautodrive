@@ -413,6 +413,13 @@ def parse_signal_distance(txt, allow_plain_meters=False):
             return val_m / METERS_PER_MILE, "m", val_m
         return None, None, None
 
+    m_cm = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*cm(?![a-z])", s)
+    if m_cm:
+        val_m = float(m_cm.group(1)) / 100.0
+        if 0.0 <= val_m <= 5000.0:
+            return val_m / METERS_PER_MILE, "m", val_m
+        return None, None, None
+
     m_m = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*m(?![a-z])", s)
     if m_m:
         val_m = float(m_m.group(1))
@@ -519,7 +526,7 @@ def count_digit_groups(img):
     hi = vals[-1]
     if hi - bg < 30:
         return 0
-    th = bg + max(18, int((hi - bg) * 0.30))
+    th = bg + max(18, int((hi - bg) * 0.45))
     # Ignore 1px outer top/bottom border if tall enough, to avoid dial bezel edge specks
     y_lo = 1 if h >= 12 else 0
     y_hi = h - 1 if h >= 12 else h
@@ -560,8 +567,9 @@ def _prep_soft_value(img, scale=6, border=24):
     hi = vals[-1]
     if hi - bg < 25:
         return None
-    scale_f = 255.0 / max(1, hi - bg)
-    v_norm = v.point(lambda p: 0 if p <= bg + 12 else min(255, int((p - bg) * scale_f)))
+    lo = bg + max(12, int((hi - bg) * 0.16))
+    scale_f = 255.0 / max(1, hi - lo)
+    v_norm = v.point(lambda p: 0 if p <= lo else min(255, int((p - lo) * scale_f)))
     v_up = v_norm.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
     inv = ImageOps.invert(v_up)
     return ImageOps.expand(inv, border=border, fill=255)
@@ -611,7 +619,7 @@ def ocr_speed_digits(
     if inv:
         soft_im = _prep_soft_value(img, scale=6, border=max(20, border))
         if soft_im is not None:
-            soft_psms = (10, 7, 8) if min_digits == 1 else (7, 8)
+            soft_psms = (7, 8, 10) if min_digits == 1 else (7, 8)
             for psm in soft_psms:
                 raw = pytesseract.image_to_string(
                     soft_im, config=f"--psm {psm} -c tessedit_char_whitelist=0123456789"
@@ -718,3 +726,45 @@ def extract_expt_time(txt):
     if not m:
         return None
     return parse_hm_with_half(m.group(1))
+
+
+def classify_remind_ui(text: str) -> dict[str, bool]:
+    """Classify British Railway remindUI banner OCR text into structured flags.
+
+    Detects:
+      - ``open_doors``: '[T] Open doors' (stopped at platform, ready to open)
+      - ``doors_open``: 'Doors open' (boarding / loading progress bar)
+      - ``close_doors``: '[T] Close doors' / 'loading complete'
+      - ``door_closed``: 'Door Closed' / 'Doors closed'
+      - ``cancel_aws``: 'Cancel AWS'
+      - ``door_prompt``: any door-related prompt (including 'Press T')
+    """
+    norm = " ".join((text or "").lower().split())
+    open_doors = bool(re.search(r"\bopen\s+doors?\b", norm))
+    doors_open = bool(not open_doors and re.search(r"\bdoors?\s+open\b", norm))
+    close_doors = bool(
+        re.search(r"\bclose\s+doors?\b", norm)
+        or "loading complete" in norm
+        or ("loading" in norm and "complete" in norm)
+    )
+    door_closed = bool(
+        re.search(r"\bdoors?\s+closed\b", norm)
+        or ("door" in norm and "closed" in norm)
+    )
+    cancel_aws = bool("cancel aws" in norm or ("cancel" in norm and "aws" in norm))
+    door_prompt = bool(
+        open_doors
+        or doors_open
+        or close_doors
+        or door_closed
+        or "door" in norm
+        or ("press" in norm and "t" in norm)
+    )
+    return {
+        "open_doors": open_doors,
+        "doors_open": doors_open,
+        "close_doors": close_doors,
+        "door_closed": door_closed,
+        "cancel_aws": cancel_aws,
+        "door_prompt": door_prompt,
+    }

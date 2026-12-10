@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import threading
 import time
 from typing import Optional
 
-from .ato import ATOController, ATODecision, ATOParams, BrakeCurveRecorder
+from .ato import (
+    ATOController,
+    ATODecision,
+    ATOParams,
+    BrakeCurveRecorder,
+    TractionCurveRecorder,
+)
 from .input_backend import KeySender, get_key_sender
 from .profiles import TrainProfile
 
@@ -39,11 +46,31 @@ class AdvancedThrottleController:
         self.brake_pos: float = 0.0  # 0.0 .. +1.0 (magnitude of braking)
         self.busy: bool = False
         self.last_cmd_time: float = 0.0
+        self._base_ato_params: ATOParams = ato_params or ATOParams()
         self.ato = ATOController(
-            params=ato_params,
+            params=self._params_with_profile_priors(self._base_ato_params, profile),
             brake_curve=BrakeCurveRecorder(profile.brake_curve),
+            tract_curve=TractionCurveRecorder(profile.tract_curve),
         )
         self.last_decision: Optional[ATODecision] = None
+
+    @staticmethod
+    def _params_with_profile_priors(base: ATOParams, profile: TrainProfile) -> ATOParams:
+        """Apply per-train Fandom wiki acceleration/braking priors when base is at defaults."""
+        defaults = ATOParams()
+        a_tract = (
+            float(profile.a_max_tract)
+            if (profile.a_max_tract is not None and abs(base.a_max_tract - defaults.a_max_tract) < 1e-6)
+            else base.a_max_tract
+        )
+        a_brake = (
+            float(profile.a_max_brake)
+            if (profile.a_max_brake is not None and abs(base.a_max_brake - defaults.a_max_brake) < 1e-6)
+            else base.a_max_brake
+        )
+        if a_tract == base.a_max_tract and a_brake == base.a_max_brake:
+            return base
+        return replace(base, a_max_tract=a_tract, a_max_brake=a_brake)
 
     @property
     def sender(self) -> KeySender:
@@ -59,11 +86,28 @@ class AdvancedThrottleController:
     def set_profile(self, profile: TrainProfile) -> None:
         with self._lock:
             self.profile = profile
+            self.ato.params = self._params_with_profile_priors(self._base_ato_params, profile)
             self.ato.brake_curve = BrakeCurveRecorder(profile.brake_curve)
+            self.ato.tract_curve = TractionCurveRecorder(profile.tract_curve)
+
+    def set_ato_params(self, params: ATOParams) -> None:
+        with self._lock:
+            self._base_ato_params = params
+            self.ato.params = self._params_with_profile_priors(params, self.profile)
 
     def export_brake_curve(self) -> Optional[dict]:
         data = self.ato.brake_curve.to_dict()
         return data if data else None
+
+    def export_tract_curve(self) -> Optional[dict]:
+        data = self.ato.tract_curve.to_dict()
+        return data if data else None
+
+    def reset_learned_dynamics(self) -> None:
+        """Clear learned brake & traction curves for the active consist."""
+        with self._lock:
+            self.ato.brake_curve = BrakeCurveRecorder()
+            self.ato.tract_curve = TractionCurveRecorder()
 
     def reset_state(self, power_pos: float = 0.0, brake_pos: float = 0.0) -> None:
         with self._lock:

@@ -22,7 +22,7 @@ REGIONS = {
 }
 
 # Window dimensions
-WIN_W, WIN_H = 840, 580
+WIN_W, WIN_H = 880, 580
 
 # Advanced throttle closed-loop update interval (seconds)
 ADV_CONTROL_INTERVAL = 0.45

@@ -713,6 +713,242 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertIsNone(stop_dist_m4)
         self.assertTrue(eff_no_accel4)
 
+    def test_ocr_red_15_with_glow_bridge_not_misread_as_5(self) -> None:
+        from PIL import Image, ImageDraw, ImageFilter, ImageFont
+        from brautodrive.ocr import count_digit_groups, ocr_speed_digits
+
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 12)
+        except Exception:
+            font = ImageFont.load_default()
+
+        # Reproduce British Railway's soft anti-aliased red '15' speed limit on dark dial
+        # where a faint glow bridge (~35% contrast) spans the 1px gap between '1' and '5'
+        im = Image.new("RGB", (32, 16), (57, 56, 62))
+        d = ImageDraw.Draw(im)
+        d.text((8, 1), "15", fill=(199, 105, 105), font=font)
+        # Add realistic 1-2px anti-alias glow bridge in the valley between '1' and '5'
+        v_ch = im.convert("HSV").getchannel("V")
+        px_v = v_ch.load()
+        gap_x = next(
+            (x for x in range(10, 22) if max(px_v[x, y] for y in range(2, 14)) < 90
+             and max(px_v[x - 1, y] for y in range(2, 14)) > 120
+             and max(px_v[x + 1, y] for y in range(2, 14)) > 120),
+            None,
+        )
+        if gap_x is not None:
+            for y in (5, 6):
+                im.putpixel((gap_x, y), (108, 68, 70))
+        im_soft = im.filter(ImageFilter.GaussianBlur(radius=0.5))
+
+        self.assertEqual(count_digit_groups(im_soft), 2)
+        val, raw = ocr_speed_digits(
+            im_soft,
+            inv=True,
+            scale=4,
+            border=16,
+            median_filter=False,
+            min_val=5,
+            max_val=250,
+            multiples_of_5=True,
+        )
+        self.assertEqual(val, 15, f"Expected 15, got {val} (raw={raw!r})")
+
+    def test_integral_resets_on_error_sign_flip(self) -> None:
+        ato = ATOController()
+        # Simulate braking from 26 mph down to 4 mph while already at_plat=True
+        t = 0.0
+        for spd in (26, 20, 14, 9, 6, 4):
+            ato.step(now_speed_mph=spd, target_speed_mph=15, now_t=t, at_plat=True)
+            t += 2.0
+
+        # Once speed drops below target (err_v > 0), integral windup must reset >= 0
+        dec = ato.step(now_speed_mph=2, target_speed_mph=5, now_t=t, at_plat=True)
+        self.assertGreater(dec.handle, 0.0)
+        self.assertGreaterEqual(ato._integral, 0.0)
+
+    def test_creep_targets_ocr_stop_mark_or_signal_and_nonsense_is_0cm(self) -> None:
+        from brautodrive.ato import resolve_stop_mark_control
+        from brautodrive.ocr import parse_signal_distance
+
+        # 1. cm unit parsing
+        mi_cm, unit_cm, m_cm = parse_signal_distance("in 50cm")
+        self.assertEqual(unit_cm, "m")
+        self.assertAlmostEqual(m_cm, 0.5, places=3)
+        self.assertAlmostEqual(mi_cm, 0.5 / 1609.344, places=6)
+
+        # 2. Signal distance at platform (even when stop_mark=False) resolves as stop_dist_m
+        stop_m, force_stop, _ = resolve_stop_mark_control(
+            stop_mark=False,
+            dist_mi=25.0 / 1609.344,
+            at_plat=True,
+            now=10.0,
+            spd_mph=5.0,
+            last_stop_mark_m=None,
+            last_stop_mark_t=0.0,
+            nodist_since=0.0,
+        )
+        self.assertIsNotNone(stop_m)
+        self.assertAlmostEqual(stop_m, 25.0, places=2)
+        self.assertFalse(force_stop)
+
+        # 3. Nonsense distance OCR (dist_mi=None) while at_plat or creeping -> treated as 0 cm (0.0 m) & force_stop
+        stop_m0, force_stop0, no_acc0 = resolve_stop_mark_control(
+            stop_mark=False,
+            dist_mi=None,
+            at_plat=True,
+            now=10.0,
+            spd_mph=4.0,
+            last_stop_mark_m=None,
+            last_stop_mark_t=0.0,
+            nodist_since=0.0,
+            creep_forward=True,
+        )
+        self.assertEqual(stop_m0, 0.0)
+        self.assertTrue(force_stop0)
+        self.assertTrue(no_acc0)
+
+        # 4. Creep forward with positive OCR distance creeps gently, and stops/holds at 0 cm
+        ato = ATOController()
+        dec_far = ato.step(0, 15, 1.0, at_plat=True, stop_dist_m=18.0, creep_forward=True)
+        self.assertEqual(dec_far.regime, "creep")
+        self.assertGreater(dec_far.handle, 0.0)
+        self.assertLessEqual(dec_far.handle, 0.25)
+
+        dec_zero_stopped = ato.step(0, 15, 2.0, at_plat=True, stop_dist_m=0.0, creep_forward=True)
+        self.assertEqual(dec_zero_stopped.regime, "hold")
+        self.assertLess(dec_zero_stopped.handle, 0.0)
+
+        dec_zero_moving = ato.step(3, 15, 3.0, at_plat=True, stop_dist_m=0.0, creep_forward=True)
+        self.assertEqual(dec_zero_moving.regime, "brake")
+        self.assertLess(dec_zero_moving.handle, 0.0)
+
+    def test_classify_remind_ui_doors_open_and_close_doors_loading_complete(self) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        from brautodrive.ocr import classify_remind_ui, ocr_img
+
+        f_open_btn = classify_remind_ui("Open doors")
+        self.assertTrue(f_open_btn["open_doors"])
+        self.assertFalse(f_open_btn["doors_open"])
+        self.assertFalse(f_open_btn["close_doors"])
+        self.assertTrue(f_open_btn["door_prompt"])
+
+        f_open = classify_remind_ui("Doors open")
+        self.assertFalse(f_open["open_doors"])
+        self.assertTrue(f_open["doors_open"])
+        self.assertFalse(f_open["close_doors"])
+        self.assertFalse(f_open["door_closed"])
+        self.assertTrue(f_open["door_prompt"])
+
+        f_close = classify_remind_ui("Close doors\nloading complete _")
+        self.assertFalse(f_close["doors_open"])
+        self.assertTrue(f_close["close_doors"])
+        self.assertFalse(f_close["door_closed"])
+        self.assertTrue(f_close["door_prompt"])
+
+        f_closed = classify_remind_ui("Doors closed")
+        self.assertTrue(f_closed["door_closed"])
+        self.assertFalse(f_closed["close_doors"])
+        self.assertFalse(f_closed["doors_open"])
+
+        # Synthetic dark rounded pill OCR round-trip
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 18)
+            font_sm = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 14)
+        except Exception:
+            font = font_sm = ImageFont.load_default()
+
+        im_open = Image.new("RGB", (220, 73), (32, 33, 42))
+        ImageDraw.Draw(im_open).text((52, 18), "Doors open", fill=(245, 245, 248), font=font)
+        raw_open = ocr_img(im_open, psm=6, inv=True, scale=4, border=16, median_filter=False)
+        self.assertTrue(classify_remind_ui(raw_open)["doors_open"], f"raw={raw_open!r}")
+
+        im_close = Image.new("RGB", (212, 90), (32, 33, 42))
+        d = ImageDraw.Draw(im_close)
+        d.text((68, 20), "Close doors", fill=(245, 245, 248), font=font)
+        d.text((38, 56), "loading complete", fill=(240, 240, 245), font=font_sm)
+        raw_close = ocr_img(im_close, psm=6, inv=True, scale=4, border=16, median_filter=False)
+        self.assertTrue(classify_remind_ui(raw_close)["close_doors"], f"raw={raw_close!r}")
+
+    def test_at_platform_with_distant_stop_mark_does_not_brake_early(self) -> None:
+        ato = ATOController()
+        # Even after 20 seconds at_plat=True, with stop mark still 0.16 mi (257m) ahead
+        # and a 15 mph speed limit, target must stay near line speed (~13.5 mph), NOT 5 mph
+        for i in range(20):
+            dec = ato.step(
+                now_speed_mph=12,
+                target_speed_mph=15,
+                now_t=float(i),
+                stop_dist_m=257.0 - i * 4.0,
+                at_plat=True,
+                stop_mark=True,
+            )
+        self.assertIsNotNone(dec.v_ref_mph)
+        self.assertGreaterEqual(dec.v_ref_mph, 13.0, f"Braked too early at 0.16 mi: {dec}")
+        self.assertGreaterEqual(dec.handle, 0.0, f"Should not brake at 12 mph with >180m left: {dec}")
+
+        # Once close to the stop mark (e.g. 15 m), braking envelope takes over smoothly
+        dec_near = ato.step(
+            now_speed_mph=12,
+            target_speed_mph=15,
+            now_t=25.0,
+            stop_dist_m=15.0,
+            at_plat=True,
+            stop_mark=True,
+        )
+        self.assertLess(dec_near.v_ref_mph, 10.0)
+        self.assertLess(dec_near.handle, 0.0)
+
+    def test_traction_curve_recorder_and_per_train_wiki_priors(self) -> None:
+        from brautodrive.ato import TractionCurveRecorder
+        from brautodrive.profiles import load_train_profiles
+
+        rec = TractionCurveRecorder()
+        # Brief traction (< 0.8s) must not record yet
+        self.assertIsNone(rec.observe(15.0, 0.50, 0.02, 0.80, now_t=1.0))
+        # Sustained traction (>= 0.8s): (0.50 + 0.02) / 0.80 = 0.65 m/s^2
+        for i in range(5):
+            est = rec.observe(15.0 + i, 0.50, 0.02, 0.80, now_t=2.0 + i * 0.5)
+            self.assertIsNotNone(est)
+        self.assertAlmostEqual(rec.effective_max_tract(20.0, default=1.3), 0.65, places=3)
+
+        # Switching to a heavier consist (0.35 m/s^2) adapts rapidly within 3 samples
+        for i in range(3):
+            rec.observe(20.0, 0.26, 0.02, 0.80, now_t=5.0 + i * 0.5)
+        self.assertLess(rec.effective_max_tract(20.0, default=1.3), 0.45)
+
+        # Built-in train profiles carry Fandom wiki priors and apply to AdvancedThrottleController
+        trains, _ = load_train_profiles()
+        by_id = {t.id: t for t in trains}
+        self.assertAlmostEqual(by_id["class_43"].a_max_tract, 1.3)
+        self.assertAlmostEqual(by_id["class_43"].a_max_brake, 1.2)
+        self.assertAlmostEqual(by_id["class_90"].a_max_tract, 2.1)
+        self.assertAlmostEqual(by_id["class_800"].a_max_tract, 0.7)
+
+        ctrl = AdvancedThrottleController(by_id["class_43"])
+        self.assertAlmostEqual(ctrl.ato.params.a_max_tract, 1.3)
+        self.assertAlmostEqual(ctrl.ato.params.a_max_brake, 1.2)
+
+        ctrl.set_profile(by_id["class_800"])
+        self.assertAlmostEqual(ctrl.ato.params.a_max_tract, 0.7)
+        self.assertAlmostEqual(ctrl.ato.params.a_max_brake, 1.2)
+
+        ctrl.reset_learned_dynamics()
+        self.assertIsNone(ctrl.export_brake_curve())
+        self.assertIsNone(ctrl.export_tract_curve())
+
+    def test_close_red_signal_never_accelerates_and_missing_dist_forces_stop(self) -> None:
+        ato = ATOController()
+        # Within 45m of a red signal at 7 mph -> must NEVER accelerate (no P5/5!)
+        dec_close = ato.step(now_speed_mph=7, target_speed_mph=100, now_t=1.0, red_dist_m=35.0)
+        self.assertLessEqual(dec_close.handle, 0.0, f"Accelerated close to red signal: {dec_close}")
+
+        # Red signal with missing/unreadable distance (force_stop=True, red_dist_m=None) ->
+        # must brake to 0, NEVER accelerate to 100 mph!
+        dec_nodist = ato.step(now_speed_mph=7, target_speed_mph=100, now_t=3.0, force_stop=True, red_dist_m=None)
+        self.assertLess(dec_nodist.handle, 0.0)
+        self.assertEqual(dec_nodist.v_ref_mph, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

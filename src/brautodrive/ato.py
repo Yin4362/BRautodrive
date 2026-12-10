@@ -145,7 +145,11 @@ def resolve_stop_mark_control(
     briefly drops out or disappears close to the board, and prevents acceleration
     whenever a stop mark is visible without a distance reading or within 45 m.
     """
-    stop_dist_m: Optional[float] = (dist_mi * MI_TO_M) if (stop_mark and dist_mi is not None) else None
+    stop_dist_m: Optional[float] = (
+        max(0.0, dist_mi * MI_TO_M)
+        if ((stop_mark or at_plat or creep_forward) and dist_mi is not None)
+        else None
+    )
     force_stop = False
 
     has_recent_mark = (
@@ -155,6 +159,8 @@ def resolve_stop_mark_control(
     )
 
     if stop_dist_m is not None:
+        if stop_dist_m <= 0.0:
+            force_stop = True
         eff_no_accel = stop_dist_m <= 45.0
     elif has_recent_mark and (stop_mark or (at_plat and last_stop_mark_m <= 60.0) or last_stop_mark_m <= 30.0):
         elapsed = max(0.0, now - last_stop_mark_t)
@@ -165,6 +171,11 @@ def resolve_stop_mark_control(
         if est_m <= 5.0 or (not stop_mark and est_m <= 20.0) or over_nodist:
             force_stop = True
         eff_no_accel = (est_m <= 45.0) or stop_mark or force_stop
+    elif at_plat or creep_forward:
+        # Unparseable/nonsense distance OCR while creeping or at platform -> treat as 0 cm
+        stop_dist_m = 0.0
+        force_stop = True
+        eff_no_accel = True
     elif stop_mark:
         # Stop mark is visible but distance is unreadable -> never accelerate; stop after 0.5s
         if nodist_since > 0.0 and (now - nodist_since) >= 0.5:
@@ -173,7 +184,7 @@ def resolve_stop_mark_control(
     else:
         eff_no_accel = at_plat and door_prompt_seen
 
-    if creep_forward:
+    if creep_forward and (stop_dist_m is None or stop_dist_m > 0.0):
         force_stop = False
 
     return stop_dist_m, force_stop, eff_no_accel
@@ -262,7 +273,8 @@ class BrakeCurveRecorder:
         if cnt <= 0.0:
             ema = est_max
         else:
-            alpha = 0.20
+            # Fast session EMA so switching consists adapts within 1-2 brake events
+            alpha = 0.35
             ema = alpha * est_max + (1.0 - alpha) * ema
         self._bands[band] = [ema, cnt + 1.0]
         return ema
@@ -307,6 +319,98 @@ class BrakeCurveRecorder:
                 self._bands[b] = [a_val, cnt]
 
 
+class TractionCurveRecorder:
+    """Online traction-curve estimator that records actual acceleration per speed band.
+
+    Measures net specific traction acceleration ``a_max_tract = (a_hat + drag) / u_tract``
+    across low (<35 mph), mid (35-70 mph), and high (>70 mph) speed bands so throttle
+    mapping adapts rapidly to each consist's weight and power mode (AC/DC/diesel).
+    """
+
+    BANDS = ("low", "mid", "high")
+
+    def __init__(self, data: Optional[dict] = None) -> None:
+        self._bands: dict[str, list[float]] = {b: [0.0, 0.0] for b in self.BANDS}
+        self._tract_since: Optional[float] = None
+        self._last_mag: float = 0.0
+        if data:
+            self.load_dict(data)
+
+    @staticmethod
+    def _band_for(v_mph: float) -> str:
+        if v_mph < 35.0:
+            return "low"
+        if v_mph < 70.0:
+            return "mid"
+        return "high"
+
+    def observe(
+        self,
+        v_mph: float,
+        a_hat: float,
+        drag: float,
+        handle_pos: float,
+        now_t: float,
+    ) -> Optional[float]:
+        """Record an acceleration sample when sustained steady traction is active."""
+        tract_mag = handle_pos
+        if tract_mag < 0.25 or a_hat <= 0.10:
+            self._tract_since = None
+            self._last_mag = 0.0
+            return None
+        if self._tract_since is None or abs(tract_mag - self._last_mag) > 0.12:
+            self._tract_since = now_t
+            self._last_mag = tract_mag
+            return None
+        # Wait >= 0.8s at steady throttle so actuator/tractive-effort lag has settled
+        if (now_t - self._tract_since) < 0.8:
+            return None
+
+        net_tract = max(0.0, a_hat + drag)
+        est_max = _clamp(net_tract / tract_mag, 0.25, 2.50)
+        band = self._band_for(v_mph)
+        ema, cnt = self._bands[band]
+        if cnt <= 0.0:
+            ema = est_max
+        else:
+            alpha = 0.35
+            ema = alpha * est_max + (1.0 - alpha) * ema
+        self._bands[band] = [ema, cnt + 1.0]
+        return ema
+
+    def effective_max_tract(self, v_mph: float, default: float) -> float:
+        """Return learned full-traction acceleration (m/s^2) blended smoothly with default."""
+        band = self._band_for(v_mph)
+        ema, cnt = self._bands[band]
+        if cnt <= 0.0:
+            tot_cnt = sum(c for _, c in self._bands.values())
+            if tot_cnt <= 0.0:
+                return default
+            ema = sum(e * c for e, c in self._bands.values()) / tot_cnt
+            cnt = tot_cnt
+        weight = min(1.0, cnt / 4.0)
+        return weight * ema + (1.0 - weight) * default
+
+    @property
+    def total_samples(self) -> int:
+        return int(sum(c for _, c in self._bands.values()))
+
+    def to_dict(self) -> dict:
+        return {
+            b: {"a_max": round(ema, 4), "samples": int(cnt)}
+            for b, (ema, cnt) in self._bands.items()
+            if cnt > 0
+        }
+
+    def load_dict(self, data: dict) -> None:
+        for b in self.BANDS:
+            entry = data.get(b)
+            if isinstance(entry, dict) and "a_max" in entry and "samples" in entry:
+                a_val = _clamp(float(entry["a_max"]), 0.25, 2.50)
+                cnt = max(0.0, float(entry["samples"]))
+                self._bands[b] = [a_val, cnt]
+
+
 class ATOController:
     """Closed-loop physics-based ATO controller."""
 
@@ -314,9 +418,11 @@ class ATOController:
         self,
         params: Optional[ATOParams] = None,
         brake_curve: Optional[BrakeCurveRecorder] = None,
+        tract_curve: Optional[TractionCurveRecorder] = None,
     ) -> None:
         self.params = params or ATOParams()
         self.brake_curve = brake_curve or BrakeCurveRecorder()
+        self.tract_curve = tract_curve or TractionCurveRecorder()
         self._last_v_mps: Optional[float] = None
         self._last_t: Optional[float] = None
         self._last_v_change_t: Optional[float] = None
@@ -398,20 +504,22 @@ class ATOController:
         a_hat = self._update_accel_estimate(v_mps, now_t)
         drag = davis_decel(v_mps, p)
 
-        # Online brake-curve recording using observed handle position (or last commanded handle)
+        # Online brake & traction curve recording using observed handle position
         obs_handle = actual_handle if actual_handle is not None else (
             self.last_decision.handle if self.last_decision is not None else 0.0
         )
         self.brake_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
+        self.tract_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
         eff_max_brake = self.brake_curve.effective_max_brake(float(now_speed_mph), p.a_max_brake)
         eff_service = self.brake_curve.effective_service_decel(
             float(now_speed_mph), p.a_service, p.a_max_brake
         )
+        eff_max_tract = self.tract_curve.effective_max_tract(float(now_speed_mph), p.a_max_tract)
         eff_params = (
             ATOParams(
                 a_service=eff_service,
                 a_max_brake=eff_max_brake,
-                a_max_tract=p.a_max_tract,
+                a_max_tract=eff_max_tract,
                 j_max=p.j_max,
                 t_delay=p.t_delay,
                 stop_margin_m=p.stop_margin_m,
@@ -437,13 +545,52 @@ class ATOController:
                 accel_stale_sec=p.accel_stale_sec,
                 hold_brake_pos=p.hold_brake_pos,
             )
-            if self.brake_curve.total_samples > 0
+            if (self.brake_curve.total_samples > 0 or self.tract_curve.total_samples > 0)
             else p
         )
 
-        # Gentle self-correction creep when stopped short of platform / no door prompt
+        # Gentle self-correction creep targeting the OCR stop mark / signal position
         if creep_forward and red_dist_m is None:
             self._integral = 0.0
+            if stop_dist_m is not None:
+                if stop_dist_m <= 0.0:
+                    if now_speed_mph <= 0.5:
+                        u, reg = p.hold_brake_pos, "hold"
+                    else:
+                        u, reg = -0.45, "brake"
+                    dec = ATODecision(
+                        handle=u,
+                        v_ref_mph=0.0,
+                        v_env_mph=0.0,
+                        a_cmd=u * p.a_max_brake,
+                        a_hat=a_hat,
+                        regime=reg,
+                    )
+                    self.last_decision = dec
+                    return dec
+                v_env_creep_mps, _, _ = braking_envelope(
+                    stop_dist_m, v_mps, eff_params, stop_margin_m=0.0
+                )
+                v_env_creep_mph = v_env_creep_mps * MPS_TO_MPH
+                v_tgt_mph = min(4.0, v_env_creep_mph)
+                if v_tgt_mph <= 0.5:
+                    u, reg = (p.hold_brake_pos, "hold") if now_speed_mph <= 0.5 else (-0.40, "brake")
+                elif now_speed_mph < max(1.0, v_tgt_mph - 1.0):
+                    u, reg = 0.25, "creep"
+                elif now_speed_mph <= v_tgt_mph + 0.5:
+                    u, reg = 0.0, "creep"
+                else:
+                    u, reg = -0.30, "brake"
+                dec = ATODecision(
+                    handle=u,
+                    v_ref_mph=v_tgt_mph,
+                    v_env_mph=v_env_creep_mph,
+                    a_cmd=u * (p.a_max_tract if u >= 0 else p.a_max_brake),
+                    a_hat=a_hat,
+                    regime=reg,
+                )
+                self.last_decision = dec
+                return dec
             if now_speed_mph < 3.0:
                 u, reg = 0.25, "creep"
             elif now_speed_mph <= 4.5:
@@ -484,7 +631,7 @@ class ATOController:
         if stop_dist_m is not None and stop_dist_m >= 0.0:
             if active_stop_m is None or stop_dist_m < active_stop_m:
                 active_stop_m = stop_dist_m
-                margin_m = p.stop_mark_margin_m if stop_mark else p.stop_margin_m
+                margin_m = p.stop_mark_margin_m if (stop_mark or at_plat) else p.stop_margin_m
 
         v_env_mps: Optional[float] = None
         a_ff_brake: float = 0.0
@@ -541,24 +688,31 @@ class ATOController:
             v_ceil_mps = v_entry_mps if v_ceil_mps is None else min(v_ceil_mps, v_entry_mps)
             eff_limit_mph = v_entry_mph if eff_limit_mph is None else min(eff_limit_mph, v_entry_mph)
 
-        # In-platform decreasing creep curve: once already in the platform, smoothly decay
-        # the target speed ceiling from plat_in_start_mph down to plat_creep_min_mph so the
-        # train never sticks to a high line-speed target while rolling down the platform.
+        # In-platform speed cap:
+        # - When OCR stop_dist_m is known (e.g. stop mark / buffer stop 0.16 mi ahead),
+        #   cap at plat_in_start_mph and let braking_envelope(stop_dist_m) handle the
+        #   deceleration curve so we do not brake down to 5 mph hundreds of meters early.
+        # - Only fall back to the time/distance decay curve when stop_dist_m is unknown.
         if at_plat:
-            if self._plat_entered_t is None:
-                self._plat_entered_t = now_t
+            if stop_dist_m is not None:
+                self._plat_entered_t = None
                 self._plat_dist_m = 0.0
+                v_plat_cap_mph = p.plat_in_start_mph
             else:
-                self._plat_dist_m += v_mps * dt
-            elapsed_plat_s = max(0.0, now_t - self._plat_entered_t)
-            decay_mph = max(
-                elapsed_plat_s * p.plat_creep_decay_mph_per_s,
-                self._plat_dist_m * p.plat_creep_decay_mph_per_m,
-            )
-            v_plat_creep_mph = max(p.plat_creep_min_mph, p.plat_in_start_mph - decay_mph)
-            v_plat_creep_mps = v_plat_creep_mph * MPH_TO_MPS
-            v_ceil_mps = v_plat_creep_mps if v_ceil_mps is None else min(v_ceil_mps, v_plat_creep_mps)
-            eff_limit_mph = v_plat_creep_mph if eff_limit_mph is None else min(eff_limit_mph, v_plat_creep_mph)
+                if self._plat_entered_t is None:
+                    self._plat_entered_t = now_t
+                    self._plat_dist_m = 0.0
+                else:
+                    self._plat_dist_m += v_mps * dt
+                elapsed_plat_s = max(0.0, now_t - self._plat_entered_t)
+                decay_mph = max(
+                    elapsed_plat_s * p.plat_creep_decay_mph_per_s,
+                    self._plat_dist_m * p.plat_creep_decay_mph_per_m,
+                )
+                v_plat_cap_mph = max(p.plat_creep_min_mph, p.plat_in_start_mph - decay_mph)
+            v_plat_cap_mps = v_plat_cap_mph * MPH_TO_MPS
+            v_ceil_mps = v_plat_cap_mps if v_ceil_mps is None else min(v_ceil_mps, v_plat_cap_mps)
+            eff_limit_mph = v_plat_cap_mph if eff_limit_mph is None else min(eff_limit_mph, v_plat_cap_mph)
         else:
             self._plat_entered_t = None
             self._plat_dist_m = 0.0
@@ -635,26 +789,29 @@ class ATOController:
             # Cruise / traction feedforward cancels running resistance
             a_ff = drag
 
-        # Integral update with conditional anti-windup
+        # Integral update with conditional anti-windup & sign-flip reset
+        if (err_v > 0.0 and self._integral < 0.0) or (err_v < 0.0 and self._integral > 0.0):
+            self._integral = 0.0
         if not (no_accel and err_v > 0.0):
             self._integral = _clamp(self._integral + p.ki * err_v * dt, -p.i_clamp, p.i_clamp)
 
         # PID + feedforward (derivative on measurement -kd * a_hat avoids kick on limit step)
         a_cmd = a_ff + p.kp * err_v + self._integral - p.kd * a_hat
 
-        # Enforce no_accel (e.g. within 0.20 mi of station or at platform)
-        if no_accel and a_cmd > 0.0:
+        # Enforce no_accel (e.g. within 45 m of stop mark or red signal, or at platform)
+        eff_no_accel = no_accel or (red_dist_m is not None and red_dist_m <= 45.0)
+        if eff_no_accel and a_cmd > 0.0:
             a_cmd = 0.0
             self._integral = min(0.0, self._integral)
 
         # Map commanded acceleration to normalized handle position in [-1.0, +1.0]
         if a_cmd >= 0.0:
-            if no_accel:
+            if eff_no_accel:
                 u = 0.0
                 regime = "coast"
             else:
                 # Include drag compensation for traction side
-                u = _clamp((a_cmd + (0.0 if a_ff >= drag else drag)) / max(0.2, p.a_max_tract), 0.0, 1.0)
+                u = _clamp((a_cmd + (0.0 if a_ff >= drag else drag)) / max(0.2, eff_max_tract), 0.0, 1.0)
                 # Avoid tiny meaningless micro-throttle commands
                 if u < 0.08:
                     u = 0.0

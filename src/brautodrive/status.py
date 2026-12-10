@@ -34,6 +34,9 @@ class StatusSnapshot:
     arr_mi: Optional[float] = None
     is_pass_station: bool = False
     creep_active: bool = False
+    open_doors_ready: bool = False
+    doors_open: bool = False
+    close_doors_ready: bool = False
     door_prompt_seen: bool = False
     aws_trig: bool = False
     yellow_limit: Optional[int] = None
@@ -66,7 +69,13 @@ def compute_status_badges(snap: StatusSnapshot) -> tuple[StatusBadge, ...]:
     if snap.creep_active:
         badges.append(StatusBadge("creep", "微調前進", "#7c3aed", "#f3e8ff"))
 
-    if snap.door_prompt_seen:
+    if snap.close_doors_ready:
+        badges.append(StatusBadge("close_doors", "上客完成 / 可關門", "#0f766e", "#ccfbf1"))
+    elif snap.doors_open:
+        badges.append(StatusBadge("doors_open", "車門開啟 (上客中)", "#0284c7", "#e0f2fe"))
+    elif snap.open_doors_ready:
+        badges.append(StatusBadge("open_doors", "可開門 (Open Doors)", "#0369a1", "#e0f2fe"))
+    elif snap.door_prompt_seen:
         badges.append(StatusBadge("door_prompt", "車門提示", "#0369a1", "#e0f2fe"))
 
     if snap.stop_mark:

@@ -28,7 +28,10 @@ class TrainProfile:
     brake_apply_key: str = "a"
     brake_release_key: str = "d"
     eb_key: str = "e"
+    a_max_tract: Optional[float] = None
+    a_max_brake: Optional[float] = None
     brake_curve: Optional[dict] = None
+    tract_curve: Optional[dict] = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "TrainProfile":
@@ -50,6 +53,12 @@ class TrainProfile:
                 d.pop(k, None)
         if not d.get("brake_curve"):
             d.pop("brake_curve", None)
+        if not d.get("tract_curve"):
+            d.pop("tract_curve", None)
+        if d.get("a_max_tract") is None:
+            d.pop("a_max_tract", None)
+        if d.get("a_max_brake") is None:
+            d.pop("a_max_brake", None)
         return d
 
 

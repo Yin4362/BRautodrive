@@ -53,6 +53,7 @@ from .controls import (
 )
 from .input_backend import close_key_sender, get_key_sender
 from .ocr import (
+    classify_remind_ui,
     count_dots,
     extract_expt_time,
     get_uk_time_hms,
@@ -80,6 +81,14 @@ from .profiles import (
     upsert_train_profile,
 )
 from .region_editor import RegionEditorWindow
+from .settings import (
+    AppSettings,
+    SETTING_GROUPS,
+    SETTING_SPECS,
+    load_app_settings,
+    save_app_settings,
+    validate_setting_value,
+)
 from .status import StatusBadge, StatusLogBuffer, StatusSnapshot, compute_status_badges
 from .throttle import AdvancedThrottleController
 
@@ -114,6 +123,11 @@ class BRMonitorApp:
         self._has_depart = False
         self._is_pass_station = False
         self.door_prompt_seen = False
+        self.open_doors_ready = False
+        self.open_doors_trig = False
+        self.doors_open = False
+        self.close_doors_ready = False
+        self.close_doors_trig = False
         self._stop_wait_since = 0.0
         self._creep_active = False
         self._creep_pulse_start = 0.0
@@ -122,6 +136,7 @@ class BRMonitorApp:
         self._last_stop_mark_m = None
         self._last_stop_mark_t = 0.0
         self._stop_mark_nodist_since = 0.0
+        self._dist_nonsense_streak = 0
         self.spd_change_dir = self.zero_streak = self.cand_cnt = self.same_spd_cnt = self.arr_streak = self.spd_change_streak = 0
         self.last_act_t = self.last_sig_save_t = self.last_spd_change_t = self.key_busy_since = 0.0
         self.read_times = {}
@@ -135,12 +150,17 @@ class BRMonitorApp:
             (t for t in self.train_profiles if t.id == default_train_id),
             self.train_profiles[0],
         )
+        self.app_settings = load_app_settings()
         self.throttle_mode = "arcade"  # "arcade" or "advanced"
-        self.adv_ctrl = AdvancedThrottleController(self.train_profile)
+        self.adv_ctrl = AdvancedThrottleController(
+            self.train_profile,
+            ato_params=self.app_settings.to_ato_params(),
+        )
         self.last_adv_t = 0.0
         self._latest_frame = None
         self._capturer = None
         self._region_editor = None
+        self._settings_dialog = None
         self._status_log = StatusLogBuffer(max_entries=100, dedup_window_s=5.0)
         self._rendered_badges: tuple[StatusBadge, ...] = ()
         self._badge_wrap_w = WIN_W - 64
@@ -227,7 +247,7 @@ class BRMonitorApp:
             textvariable=self.train_var,
             values=[t.name for t in self.train_profiles],
             state="readonly",
-            width=20,
+            width=15,
         )
         self.train_cb.pack(side=tk.LEFT)
         self.train_cb.bind("<<ComboboxSelected>>", self._on_train_selected)
@@ -265,7 +285,7 @@ class BRMonitorApp:
             textvariable=self.reg_var,
             values=list(self.region_profiles.keys()),
             state="readonly",
-            width=16,
+            width=14,
         )
         self.reg_cb.pack(side=tk.RIGHT)
         self.reg_cb.bind("<<ComboboxSelected>>", self._on_region_selected)
@@ -335,8 +355,185 @@ class BRMonitorApp:
         self.drv_btn.pack(side=tk.LEFT, padx=(8, 0))
         self.top_btn = tk.Button(ctrl, text="置頂: 關", font=(UI_FONT, 10, "bold"), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=self._toggle_top)
         self.top_btn.pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(ctrl, text="參數設定", font=(UI_FONT, 10, "bold"), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=self._open_settings_dialog).pack(side=tk.LEFT, padx=(8, 0))
         self.fs_btn = tk.Button(ctrl, text="全螢幕", font=(UI_FONT, 10), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=lambda: self._set_fs(not self.fullscreen))
         self.fs_btn.pack(side=tk.RIGHT)
+
+    def _apply_settings(self, settings: AppSettings) -> None:
+        self.app_settings = settings
+        self.adv_ctrl.set_ato_params(settings.to_ato_params())
+        try:
+            save_app_settings(settings)
+            self._log_status("已套用並儲存參數設定", level="action")
+        except OSError as e:
+            self._log_status(f"參數已套用但儲存失敗：{e}", level="error")
+
+    def _open_settings_dialog(self):
+        if self._settings_dialog is not None:
+            try:
+                if self._settings_dialog.winfo_exists():
+                    self._settings_dialog.lift()
+                    self._settings_dialog.focus_force()
+                    return
+            except tk.TclError:
+                pass
+            self._settings_dialog = None
+
+        dlg = tk.Toplevel(self.root)
+        self._settings_dialog = dlg
+        dlg.title("參數設定 (Parameters)")
+        dlg.geometry("720x520")
+        dlg.minsize(640, 440)
+        bg, card, fg, mut = "#141820", "#1e293b", "#f1f5f9", "#94a3b8"
+        dlg.configure(bg=bg)
+        dlg.transient(self.root)
+
+        style = ttk.Style(dlg)
+        style.configure("Settings.TNotebook", background=bg, borderwidth=0)
+        style.configure("Settings.TNotebook.Tab", padding=(10, 5), font=(UI_FONT, 9, "bold"))
+
+        hdr = tk.Frame(dlg, bg=bg, padx=14, pady=10)
+        hdr.pack(fill=tk.X)
+        tk.Label(hdr, text="系統與 ATO 參數設定", font=(UI_FONT, 12, "bold"), bg=bg, fg=fg).pack(side=tk.LEFT)
+        tk.Label(hdr, text="修改後點選「套用並儲存」立即生效", font=(UI_FONT, 9), bg=bg, fg=mut).pack(side=tk.RIGHT)
+
+        nb = ttk.Notebook(dlg, style="Settings.TNotebook")
+        nb.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
+
+        vars_by_key: dict[str, tk.StringVar] = {}
+        for grp_id, grp_title in SETTING_GROUPS:
+            tab = tk.Frame(nb, bg=card, padx=12, pady=10)
+            nb.add(tab, text=grp_title)
+            tab.columnconfigure(1, weight=0)
+            tab.columnconfigure(3, weight=1)
+
+            specs = [s for s in SETTING_SPECS if s.group == grp_id]
+            for row, spec in enumerate(specs):
+                cur_val = getattr(self.app_settings, spec.key)
+                sv = tk.StringVar(value=f"{cur_val:g}")
+                vars_by_key[spec.key] = sv
+                tk.Label(
+                    tab,
+                    text=spec.label,
+                    font=(UI_FONT, 9, "bold"),
+                    bg=card,
+                    fg=fg,
+                    anchor="w",
+                ).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=5)
+                ent = tk.Entry(
+                    tab,
+                    textvariable=sv,
+                    width=10,
+                    font=(MONO_FONT, 9),
+                    bg="#0f172a",
+                    fg="#f8fafc",
+                    insertbackground="#f8fafc",
+                    relief=tk.FLAT,
+                    justify=tk.RIGHT,
+                )
+                ent.grid(row=row, column=1, sticky="ew", padx=(0, 6), pady=5, ipady=3)
+                tk.Label(
+                    tab,
+                    text=spec.unit,
+                    font=(MONO_FONT, 8),
+                    bg=card,
+                    fg="#38bdf8",
+                    width=6,
+                    anchor="w",
+                ).grid(row=row, column=2, sticky="w", padx=(0, 8), pady=5)
+                tk.Label(
+                    tab,
+                    text=f"{spec.hint} [{spec.min_val:g}..{spec.max_val:g}]",
+                    font=(UI_FONT, 8),
+                    bg=card,
+                    fg=mut,
+                    anchor="w",
+                ).grid(row=row, column=3, sticky="w", pady=5)
+
+        err_v = tk.StringVar(value="")
+        tk.Label(dlg, textvariable=err_v, font=(UI_FONT, 9), bg=bg, fg="#f87171", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 4))
+
+        def _reset_defaults():
+            defaults = AppSettings()
+            for k, sv in vars_by_key.items():
+                sv.set(f"{getattr(defaults, k):g}")
+            err_v.set("已填入預設值，請點選「套用並儲存」生效")
+
+        def _save_and_apply():
+            parsed: dict[str, float] = {}
+            for spec in SETTING_SPECS:
+                val, err = validate_setting_value(spec.key, vars_by_key[spec.key].get())
+                if err is not None:
+                    err_v.set(err)
+                    return
+                assert val is not None
+                parsed[spec.key] = val
+            new_settings = AppSettings.from_dict(parsed)
+            self._apply_settings(new_settings)
+            _close_dlg()
+
+        def _close_dlg():
+            self._settings_dialog = None
+            dlg.destroy()
+
+        def _reset_learned():
+            self.adv_ctrl.reset_learned_dynamics()
+            self.train_profile.brake_curve = None
+            self.train_profile.tract_curve = None
+            try:
+                upsert_train_profile(self.train_profile)
+            except OSError:
+                pass
+            self._log_status(f"已重設 {self.train_profile.name} 的線上學習加減速曲線", level="action")
+            err_v.set(f"已重設 {self.train_profile.name} 的學習曲線（將依新編組重新學習）")
+
+        btn_bar = tk.Frame(dlg, bg=bg, padx=14, pady=10)
+        btn_bar.pack(fill=tk.X)
+        tk.Button(
+            btn_bar,
+            text="重設預設值",
+            font=(UI_FONT, 9),
+            bg="#475569",
+            fg="#fff",
+            relief=tk.FLAT,
+            padx=10,
+            pady=5,
+            command=_reset_defaults,
+        ).pack(side=tk.LEFT)
+        tk.Button(
+            btn_bar,
+            text="重設學習曲線",
+            font=(UI_FONT, 9),
+            bg="#7c2d12",
+            fg="#ffedd5",
+            relief=tk.FLAT,
+            padx=10,
+            pady=5,
+            command=_reset_learned,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        tk.Button(
+            btn_bar,
+            text="取消",
+            font=(UI_FONT, 9),
+            bg="#334155",
+            fg=fg,
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            command=_close_dlg,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        tk.Button(
+            btn_bar,
+            text="套用並儲存",
+            font=(UI_FONT, 9, "bold"),
+            bg="#0d9488",
+            fg="#fff",
+            relief=tk.FLAT,
+            padx=14,
+            pady=5,
+            command=_save_and_apply,
+        ).pack(side=tk.RIGHT)
+        dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
 
     def _toggle_throttle_mode(self):
         self.throttle_mode = "advanced" if self.throttle_mode == "arcade" else "arcade"
@@ -356,9 +553,16 @@ class BRMonitorApp:
         )
 
     def _save_learned_brake_curve(self):
-        curve = self.adv_ctrl.export_brake_curve()
-        if curve and curve != self.train_profile.brake_curve:
-            self.train_profile.brake_curve = curve
+        b_curve = self.adv_ctrl.export_brake_curve()
+        t_curve = self.adv_ctrl.export_tract_curve()
+        changed = False
+        if b_curve and b_curve != self.train_profile.brake_curve:
+            self.train_profile.brake_curve = b_curve
+            changed = True
+        if t_curve and t_curve != self.train_profile.tract_curve:
+            self.train_profile.tract_curve = t_curve
+            changed = True
+        if changed:
             try:
                 upsert_train_profile(self.train_profile)
             except OSError:
@@ -594,6 +798,11 @@ class BRMonitorApp:
         else:
             self.aws_trig = False
             self.door_closed_trig = False
+            self.open_doors_ready = False
+            self.open_doors_trig = False
+            self.doors_open = False
+            self.close_doors_ready = False
+            self.close_doors_trig = False
             self.mon_btn.config(text="繼續偵測", bg="#d97706")
             self.badge.config(text="已暫停 (AWS/關門:關)", bg="#78350f", fg="#fef3c7")
             self.detail_v.set("偵測已暫停（AWS 與自動關門已同步關閉）")
@@ -615,6 +824,9 @@ class BRMonitorApp:
             arr_mi=flags["arr_mi"],
             is_pass_station=self._is_pass_station,
             creep_active=self._creep_active,
+            open_doors_ready=self.open_doors_ready,
+            doors_open=self.doors_open,
+            close_doors_ready=self.close_doors_ready,
             door_prompt_seen=self.door_prompt_seen,
             aws_trig=self.aws_trig,
             yellow_limit=self.last_yel_lim,
@@ -714,8 +926,9 @@ class BRMonitorApp:
         if not self.stop_ev.is_set():
             self.root.after(0, apply)
 
-    def _poll(self, key, now, fn, default=None, interval=READ_INTERVAL):
-        if (now - self.read_times.get(key, -1e9)) < interval:
+    def _poll(self, key, now, fn, default=None, interval=None):
+        eff_int = self.app_settings.read_interval if interval is None else interval
+        if (now - self.read_times.get(key, -1e9)) < eff_int:
             return default
         self.read_times[key] = now
         return fn()
@@ -911,7 +1124,7 @@ class BRMonitorApp:
             ocr_lim = raw_n if (raw_n is not None and MIN_LIMIT <= raw_n <= MAX_LIMIT) else None
             return raw_n, is_yel, ocr_lim
 
-        lim_read = self._poll("speed_limit", now, _read_spd_lim, interval=SPEED_LIMIT_READ_INTERVAL)
+        lim_read = self._poll("speed_limit", now, _read_spd_lim, interval=self.app_settings.speed_limit_read_interval)
         if lim_read is not None:
             raw_n, raw_yel, raw_lim = lim_read
             ocr_lim, is_yel = self._lim_debouncer.update(raw_lim, raw_yel)
@@ -1024,7 +1237,7 @@ class BRMonitorApp:
         stop_mark=False,
         creep_forward=False,
     ):
-        if (now - self.last_adv_t) < ADV_CONTROL_INTERVAL or self.adv_ctrl.busy:
+        if (now - self.last_adv_t) < self.app_settings.adv_control_interval or self.adv_ctrl.busy:
             return
         self.last_adv_t = now
 
@@ -1050,7 +1263,7 @@ class BRMonitorApp:
             lim["red_hold"]
             or (lim["target"] == 0)
             or (lim["has_red"] and spd == 0)
-            or (lim["has_red"] and red_dist_m is None and self.red_braked)
+            or (lim["has_red"] and red_dist_m is None)
             or mark_force_stop
             or (at_plat and (is_stopped or self.door_prompt_seen))
         )
@@ -1175,14 +1388,52 @@ class BRMonitorApp:
                                 lambda: grab_ocr(sct, regs["remindUI"], psm=6, inv=True, frame=frame, **okw),
                             )
                             if remind_raw is not None:
-                                remind_n = " ".join(remind_raw.lower().split())
-                                if "door" in remind_n or ("press" in remind_n and "t" in remind_n):
+                                rflags = classify_remind_ui(remind_raw)
+                                if rflags["door_prompt"]:
                                     self.door_prompt_seen = True
                                     if self._creep_active:
                                         self._creep_active = False
                                         self._creep_cooldown_until = now + 2.0
                                         self._ui(alt=f"已偵測到車門提示（{remind_raw}），停止微調前進")
-                                if "cancel aws" in remind_n or ("cancel" in remind_n and "aws" in remind_n):
+
+                                if rflags["open_doors"]:
+                                    self.open_doors_ready = True
+                                    self.doors_open = False
+                                    self.close_doors_ready = False
+                                    if self.door_on and not self.open_doors_trig:
+                                        self.open_doors_trig = True
+                                        self.plat_t_done = True
+                                        threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
+                                        self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門")
+                                else:
+                                    self.open_doors_ready = False
+                                    self.open_doors_trig = False
+
+                                if rflags["doors_open"]:
+                                    if not self.doors_open:
+                                        self.doors_open = True
+                                        self.open_doors_ready = False
+                                        self.close_doors_ready = False
+                                        self.close_doors_trig = False
+                                        self._ui(alt=f"remindUI 偵測到 Doors open（上客中：{remind_raw}）")
+                                elif self.doors_open and not rflags["close_doors"]:
+                                    self.doors_open = False
+
+                                if rflags["close_doors"]:
+                                    self.open_doors_ready = False
+                                    self.doors_open = False
+                                    if not self.close_doors_ready:
+                                        self.close_doors_ready = True
+                                        self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
+                                    if self.door_on and not self.close_doors_trig and not self._has_depart:
+                                        self.close_doors_trig = True
+                                        self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                        threading.Thread(target=press_t3, daemon=True).start()
+                                        self._ui(alt="上客完成（Close doors），按 T 鍵關門")
+                                else:
+                                    self.close_doors_trig = False
+
+                                if rflags["cancel_aws"]:
                                     if not self.aws_trig:
                                         self.aws_trig = True
                                         threading.Thread(target=press_key, args=("q", 0.06), daemon=True).start()
@@ -1190,7 +1441,12 @@ class BRMonitorApp:
                                 else:
                                     self.aws_trig = False
 
-                                if "door closed" in remind_n or ("door" in remind_n and "closed" in remind_n):
+                                if rflags["door_closed"]:
+                                    self.open_doors_ready = False
+                                    self.open_doors_trig = False
+                                    self.doors_open = False
+                                    self.close_doors_ready = False
+                                    self.close_doors_trig = False
                                     if not self.door_closed_trig:
                                         self.door_closed_trig = True
                                         self.plat_braked = self.plat_decel = self.plat_t_done = False
@@ -1258,7 +1514,8 @@ class BRMonitorApp:
                         y_dots, r_dots, l_dots, g_dots = last_dots
                         stop_mark = last_stop_mark
 
-                        allow_plain_m = bool(arr_act or at_plat or stop_mark)
+                        has_red_sig = bool(not stop_mark and r_dots >= 1)
+                        allow_plain_m = bool(arr_act or at_plat or stop_mark or has_red_sig or self._creep_active)
                         dist_read = self._poll(
                             "distance",
                             now,
@@ -1267,20 +1524,33 @@ class BRMonitorApp:
                                 regs["distance"],
                                 frame=frame,
                                 validator=lambda t: parse_signal_distance(t, allow_plain_meters=allow_plain_m)[0] is not None,
-                                whitelist="0123456789.inmlesydftOoYDMILES",
+                                whitelist="0123456789.inmlesydftcCoOYDMILES",
                             ),
                         )
                         if dist_read is not None:
                             p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=allow_plain_m)
-                            last_dist_mi = p_mi
-                            if p_unit == "m" and p_m is not None:
-                                last_sig_disp = f"Signal: {p_m:g} m"
-                            elif p_unit == "mi" and p_mi is not None:
-                                last_sig_disp = f"Signal: {p_mi:g} mi"
-                            elif dist_read:
-                                last_sig_disp = f"Signal: -- [{dist_read[:14]}]"
+                            if p_mi is None and (at_plat or stop_mark or has_red_sig or self._creep_active):
+                                self._dist_nonsense_streak += 1
+                                far_prev = (
+                                    not self._creep_active
+                                    and last_dist_mi is not None
+                                    and last_dist_mi > 0.03
+                                )
+                                if not far_prev or self._dist_nonsense_streak >= 2:
+                                    # Nonsense / unparseable distance OCR near stop mark, red signal, or while creeping -> 0 cm
+                                    last_dist_mi = 0.0
+                                    last_sig_disp = f"Signal: 0 cm [{dist_read[:14]}]" if dist_read else "Signal: 0 cm"
                             else:
-                                last_sig_disp = "Signal: --"
+                                self._dist_nonsense_streak = 0
+                                last_dist_mi = p_mi
+                                if p_unit == "m" and p_m is not None:
+                                    last_sig_disp = f"Signal: {p_m:g} m"
+                                elif p_unit == "mi" and p_mi is not None:
+                                    last_sig_disp = f"Signal: {p_mi:g} mi"
+                                elif dist_read:
+                                    last_sig_disp = f"Signal: -- [{dist_read[:14]}]"
+                                else:
+                                    last_sig_disp = "Signal: --"
                         dist_mi = last_dist_mi
                         sig_disp = last_sig_disp
 
@@ -1412,21 +1682,27 @@ class BRMonitorApp:
                         # Reset door/creep state once train is clearly moving away from a station
                         if spd is not None and spd > 6:
                             self.door_prompt_seen = False
+                            self.open_doors_ready = False
+                            self.open_doors_trig = False
+                            self.doors_open = False
+                            self.close_doors_ready = False
+                            self.close_doors_trig = False
                             self._stop_wait_since = 0.0
                             self._creep_active = False
                             self._creep_pulses = 0
 
-                        # Self-correction creep when stopped at/near stop mark without door prompt
+                        # Self-correction creep targeting OCR stop mark / signal position
                         near_stop = at_plat or stop_mark or (arr_act and arr_mi is not None and arr_mi <= 0.06)
+                        at_zero_dist = dist_mi is not None and dist_mi <= 0.0
                         if self.auto_drive and not lim["has_red"]:
                             if self._creep_active:
-                                if self.door_prompt_seen or (now - self._creep_pulse_start) >= 2.0 or (spd is not None and spd >= 6):
+                                if self.door_prompt_seen or at_zero_dist or (now - self._creep_pulse_start) >= 2.0 or (spd is not None and spd >= 6):
                                     self._creep_active = False
                                     self._creep_cooldown_until = now + 1.8
                                     self._stop_wait_since = 0.0
                                     if self.throttle_mode == "arcade" and not self.key_busy and spd is not None and spd > 0:
                                         self._start_keys(BRAKE_KEY, 0, spd)
-                            elif is_stopped and near_stop and not self.door_prompt_seen and self._creep_pulses < 3 and now >= self._creep_cooldown_until:
+                            elif is_stopped and near_stop and (dist_mi is not None and dist_mi > 0.0) and not self.door_prompt_seen and self._creep_pulses < 3 and now >= self._creep_cooldown_until:
                                 if self._stop_wait_since == 0.0:
                                     self._stop_wait_since = now
                                 elif (now - self._stop_wait_since) >= 1.5:
@@ -1461,7 +1737,7 @@ class BRMonitorApp:
                                     creep_forward=self._creep_active,
                                 )
                         else:
-                            if not red_started and not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > (lim["target"] + OVERSPEED_BRAKE_MARGIN_MPH):
+                            if not red_started and not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > (lim["target"] + self.app_settings.overspeed_brake_margin_mph):
                                 fkey = f"{lim['low_tag']}:{lim['target']}"
                                 with self.lock:
                                     can_run = not self.key_busy and (fkey != self.last_arr_key or (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN * 1.5) and (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN
@@ -1506,7 +1782,7 @@ class BRMonitorApp:
                                         cooldown_ok = fast_accel_trigger or ((now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN)
                                         if not near_tgt_skip and not ((not zero_spd_now and self.key_busy) or ramping_under or handled) and self.cand_cnt >= min_r and cooldown_ok:
                                             close_stop_mark = stop_mark and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 45.0)
-                                            if (tgt == 0 and spd > 0) or (tgt > 0 and spd > tgt + OVERSPEED_BRAKE_MARGIN_MPH):
+                                            if (tgt == 0 and spd > 0) or (tgt > 0 and spd > tgt + self.app_settings.overspeed_brake_margin_mph):
                                                 act_k = BRAKE_KEY
                                             elif spd < tgt and not self.limit_init_adj and (door_closed_now or (not close_stop_mark and (fast_accel_trigger or (not arr_act and not no_accel)))) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
                                                 act_k = ACCEL_KEY
@@ -1582,9 +1858,10 @@ class BRMonitorApp:
                                 n_tgt = f"{hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{hh:02d}:{mm:02d}"
                                 diff_s = c_sec - t_sec + (86400 if c_sec - t_sec < -43200 else 0)
                                 closed = self.notified_hm == n_tgt
-                                if self.door_on and diff_s >= 1 and not closed:
+                                if self.door_on and diff_s >= 1 and not closed and not self.doors_open:
                                     self.notified_hm = n_tgt
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
+                                    self.close_doors_ready = False
                                     threading.Thread(target=press_t3, daemon=True).start()
                                     self._ui(target=n_tgt, curr=c_hms, det=f"時間已同步，延遲 0.5 秒後按 T 鍵 3 次（目標 {n_tgt}，來源 {'Expt.' if use_ex else 'target_hm'}），持續偵測 Current 時間", alt=f"上次按 T：{n_tgt}（於 {c_hms}，延遲 0.5 秒）")
                                 else:

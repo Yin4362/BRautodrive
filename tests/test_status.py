@@ -72,6 +72,18 @@ class TestComputeStatusBadges(unittest.TestCase):
         passing = compute_status_badges(StatusSnapshot(is_pass_station=True))
         self.assertEqual([b.key for b in passing], ["pass_sta"])
 
+    def test_doors_open_and_close_doors_badges(self) -> None:
+        b_open_btn = compute_status_badges(StatusSnapshot(open_doors_ready=True, door_prompt_seen=True))
+        self.assertEqual([b.key for b in b_open_btn], ["open_doors"])
+
+        b_open = compute_status_badges(StatusSnapshot(doors_open=True, door_prompt_seen=True))
+        self.assertEqual([b.key for b in b_open], ["doors_open"])
+
+        b_close = compute_status_badges(
+            StatusSnapshot(doors_open=True, close_doors_ready=True, door_prompt_seen=True)
+        )
+        self.assertEqual([b.key for b in b_close], ["close_doors"])
+
     def test_ato_regime_hidden_in_arcade_mode(self) -> None:
         snap = StatusSnapshot(
             auto_drive=True,
