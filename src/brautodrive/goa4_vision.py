@@ -538,7 +538,8 @@ def _segment_cards_by_borders(
             is_ridge[y] = True
 
     runs = _contiguous_runs(is_ridge, max_gap=1)
-    lines = [int(round((a + b - 1) / 2.0)) for a, b in runs if (b - a) <= 4]
+    max_ridge_h = max(4, int(round(frame_h * 0.008)))
+    lines = [int(round((a + b - 1) / 2.0)) for a, b in runs if (b - a) <= max_ridge_h]
     if len(lines) < 2:
         return []
 
@@ -554,6 +555,7 @@ def _segment_cards_by_borders(
         if min_card_h <= dh <= max_card_h and 2 <= gap <= max_gap_px:
             tight_hs.append(dh)
     est_h = int(round(float(np.median(tight_hs)))) if tight_hs else None
+    est_tol = max(2, int(round(est_h * 0.05))) if est_h is not None else 2
 
     boxes: list[tuple[int, int, int, int]] = []
     i = 0
@@ -569,9 +571,9 @@ def _segment_cards_by_borders(
             if interior_med >= 85.0:
                 break
             # If this card's bottom border was faint/missed, lines[j] may be the next card's top border.
-            if est_h is not None and bh >= est_h + 2 and j + 1 < len(lines):
+            if est_h is not None and bh >= est_h + est_tol and j + 1 < len(lines):
                 next_bh = lines[j + 1] - lines[j]
-                if abs(next_bh - est_h) <= 2:
+                if abs(next_bh - est_h) <= est_tol:
                     boxes.append((ox, oy + lines[i], ox + rw, oy + lines[i] + est_h))
                     i = j
                     matched = True
@@ -882,18 +884,51 @@ def _detect_consist_service_pills(panel_rgb: Image.Image, panel_text: str) -> tu
 
     blue_m = sat & (b >= 140) & (r <= 115) & ((b - r) >= 45)
     if int(blue_m.sum()) >= min_px:
-        # Blue pill is either SEMIFAST or REGIONAL; black text on bright pill -> invert=False
-        pill_txt = _ocr_crop(strip, psm=7, invert=False, scale=4).lower()
-        combo = f"{pill_txt} {panel_text.lower()}"
-        bx = int(np.where(blue_m)[1].min())
-        if ("regional" in combo or "recional" in combo) and "semifast" not in combo:
-            found.append((bx, "Regional"))
-        elif "semifast" in combo or "semi-fast" in combo:
-            found.append((bx, "Semifast"))
+        # Blue pills can be SEMIFAST, REGIONAL, or BOTH side-by-side.
+        # Inspect each horizontal blue pill component independently first.
+        col_has_blue = blue_m.sum(axis=0) >= max(2, strip.height // 5)
+        blue_runs = _contiguous_runs(col_has_blue, max_gap=2)
+        blue_found: list[tuple[int, str]] = []
+        for x1, x2 in blue_runs:
+            sub_blue = blue_m[:, x1:x2]
+            if int(sub_blue.sum()) < min_px:
+                continue
+            ys = np.where(sub_blue)[0]
+            py1 = max(0, int(ys.min()))
+            py2 = min(strip.height, int(ys.max()) + 1)
+            px1 = max(0, x1)
+            px2 = min(strip.width, x2)
+            pill_crop = strip.crop((px1, py1, px2, py2))
+            ptxt = _ocr_crop(pill_crop, psm=7, invert=False, scale=4).lower()
+            if not any(k in ptxt for k in ("regional", "recional", "semifast", "semi-fast", "semi fast")):
+                ptxt = _ocr_crop(pill_crop, psm=8, invert=False, scale=4).lower()
+            has_reg = ("regional" in ptxt) or ("recional" in ptxt)
+            has_semi = ("semifast" in ptxt) or ("semi-fast" in ptxt) or ("semi fast" in ptxt)
+            if has_reg:
+                blue_found.append((x1, "Regional"))
+            if has_semi:
+                blue_found.append((x1 + 1, "Semifast"))
+
+        if blue_found:
+            found.extend(blue_found)
         else:
-            # Try inverted strip OCR as tie-breaker
+            # Fallback: check whole strip (both non-inverted & inverted) + panel text independently
+            pill_txt = _ocr_crop(strip, psm=7, invert=False, scale=4).lower()
             pill_inv = _ocr_crop(strip, psm=7, invert=True, scale=4).lower()
-            if "regional" in pill_inv or "recional" in pill_inv:
+            combo = f"{pill_txt} {pill_inv} {panel_text.lower()}"
+            bx = int(np.where(blue_m)[1].min())
+            has_reg = ("regional" in combo) or ("recional" in combo)
+            has_semi = ("semifast" in combo) or ("semi-fast" in combo) or ("semi fast" in combo)
+            if has_semi and has_reg:
+                semi_pos = combo.find("semi")
+                reg_pos = combo.find("regional") if "regional" in combo else combo.find("recional")
+                if reg_pos <= semi_pos:
+                    found.append((bx, "Regional"))
+                    found.append((bx + 1, "Semifast"))
+                else:
+                    found.append((bx, "Semifast"))
+                    found.append((bx + 1, "Regional"))
+            elif has_reg:
                 found.append((bx, "Regional"))
             else:
                 found.append((bx, "Semifast"))
@@ -933,6 +968,45 @@ def _ocr_gray_row(
         return ""
 
 
+def _select_consensus_int(
+    candidates: Sequence[str],
+    *,
+    min_val: int = 1,
+    max_val: int = 999,
+) -> Optional[int]:
+    """Select an integer from OCR candidates via consensus while recovering dropped leading ``1``s.
+
+    Prevents a single hallucinated extra-digit outlier (e.g. ``"600"`` among ``"60"``s) from
+    overriding majority consensus, while still recovering thin leading ``"1"`` drops
+    (e.g. ``"125"`` when other passes read ``"25"``, or ``"126"`` when other passes read ``"26"``).
+    """
+    valid: list[str] = []
+    for raw in candidates:
+        s = str(raw).strip()
+        if not s.isdigit():
+            continue
+        val = int(s)
+        if min_val <= val <= max_val:
+            valid.append(s)
+    if not valid:
+        return None
+
+    counts: dict[str, int] = {}
+    for s in valid:
+        counts[s] = counts.get(s, 0) + 1
+
+    # Majority / highest-frequency candidate first (ties broken by length then numeric value)
+    mode = max(counts, key=lambda s: (counts[s], len(s), int(s)))
+
+    # Recover a thin leading "1" dropped by some passes (e.g. "125" vs "25", "126" vs "26", "132" vs "32")
+    if len(mode) == 2:
+        prefixed = f"1{mode}"
+        if prefixed in counts:
+            return int(prefixed)
+
+    return int(mode)
+
+
 def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
     """Row-level Consist Stats extractor that suppresses horizontal progress bars."""
     gray = np.asarray(ImageOps.grayscale(panel_rgb), dtype=np.float32)
@@ -940,8 +1014,9 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
         return None
     bg = float(np.percentile(gray, 25))
     cleaned = gray.copy()
+    max_bar_h = max(2, int(round(gray.shape[0] * 0.015)))
     for y1, y2 in _contiguous_runs((gray > bg + 18.0).mean(axis=1) >= 0.55, max_gap=0):
-        if (y2 - y1) <= 2:
+        if (y2 - y1) <= max_bar_h:
             cleaned[y1:y2, :] = bg
 
     rows = [
@@ -979,7 +1054,7 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
             m_full = re.search(r"(\d{2,3})\s*mph\b", full_txt, re.IGNORECASE)
             if m_full:
                 speed_cands.append(m_full.group(1))
-            scales = (4, 6) if small else (2, 3)
+            scales = (6, 4) if small else (3, 2)
             for sc in scales:
                 for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
                     t_sub = _ocr_gray_row(
@@ -991,8 +1066,15 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
                     m_sub = re.search(r"(\d{1,3})", t_sub)
                     if m_sub:
                         speed_cands.append(m_sub.group(1))
-            if speed_cands:
-                top_speed = int(max(speed_cands, key=lambda s: (len(s), int(s))))
+                # Stop early once a 3-digit consensus or 3-vote 2-digit consensus is reached
+                if len(speed_cands) >= 2:
+                    cur = _select_consensus_int(speed_cands, min_val=1, max_val=250)
+                    if cur is not None and (
+                        (cur >= 100 and speed_cands.count(str(cur)) >= 2)
+                        or speed_cands.count(str(cur)) >= 3
+                    ):
+                        break
+            top_speed = _select_consensus_int(speed_cands, min_val=1, max_val=250)
         elif "accel" in low and accel is None:
             sub = row[:, int(rw * 0.50) : int(rw * 0.97)]
             for th in (165, None):
@@ -1028,7 +1110,8 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
             m_full = re.search(r"(\d{1,3})\s*m\b", full_txt, re.IGNORECASE)
             if m_full:
                 candidates.append(m_full.group(1))
-            scales = (4, 6) if small else (2, 3)
+            scales = (6, 4) if small else (3, 2)
+            consensus_done = False
             if len(runs) >= 2:
                 nx1 = max(0, runs[0][0] - 3)
                 nx2 = min(sub.shape[1], runs[-2][1] + 2)
@@ -1043,20 +1126,25 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
                         )
                         if t.isdigit() and len(t) <= 3:
                             candidates.append(t)
-            for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
-                t = _ocr_gray_row(
-                    sub,
-                    scale=4 if small else 2,
-                    resamp=resamp,
-                    whitelist="0123456789m ",
-                )
-                m = re.search(r"(\d{1,3})\s*m", t)
-                if m:
-                    candidates.append(m.group(1))
-            if candidates:
-                # Thin leading "1" is occasionally dropped by one resampler; prefer the longer suffix match.
-                best = max(candidates, key=lambda s: (len(s), int(s)))
-                length_m = int(best)
+                    cur = _select_consensus_int(candidates, min_val=1, max_val=500)
+                    if cur is not None and (
+                        (cur >= 100 and candidates.count(str(cur)) >= 2)
+                        or candidates.count(str(cur)) >= 3
+                    ):
+                        consensus_done = True
+                        break
+            if not consensus_done:
+                for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
+                    t = _ocr_gray_row(
+                        sub,
+                        scale=4 if small else 2,
+                        resamp=resamp,
+                        whitelist="0123456789m ",
+                    )
+                    m = re.search(r"(\d{1,3})\s*m", t)
+                    if m:
+                        candidates.append(m.group(1))
+            length_m = _select_consensus_int(candidates, min_val=1, max_val=500)
         elif "coach" in low and coaches is None:
             sub = row[:, int(rw * 0.60) : int(rw * 0.97)]
             for psm in (8, 10, 7):

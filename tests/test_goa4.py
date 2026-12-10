@@ -12,6 +12,7 @@ from brautodrive.goa4_vision import (
     RouteScreen,
     ScreenDetection,
     _classify_badges,
+    _select_consensus_int,
     detect_consist_stats,
     detect_screen,
     parse_card_text,
@@ -1139,6 +1140,57 @@ class TestGoA4VisionRegressions(unittest.TestCase):
         det_spawn = detect_screen(spawn_img)
         self.assertEqual(det_spawn.screen, RouteScreen.NONE)
         self.assertIsNone(det_spawn.action_button)
+
+    def test_consist_stats_multi_blue_pills_semifast_and_regional(self):
+        # Consist supporting BOTH Semifast and Regional renders two blue pills side-by-side
+        w, h = 1920, 1080
+        img = Image.new("RGB", (w, h), (30, 32, 38))
+        draw = ImageDraw.Draw(img)
+        hdr_font = _load_font(20)
+        pill_font = _load_font(14)
+        row_font = _load_font(18)
+        px1, py1, px2, py2 = int(w * 0.858), int(h * 0.09), int(w * 0.990), int(h * 0.41)
+        draw.rectangle((px1, py1, px2, py2), fill=(36, 38, 46), outline=(75, 78, 88), width=2)
+        draw.text((px1 + 12, py1 + 10), "Consist Stats", fill=(245, 245, 250), font=hdr_font)
+
+        # Two separate blue pills: SEMIFAST and REGIONAL
+        draw.rounded_rectangle((px1 + 14, py1 + 44, px1 + 118, py1 + 68), radius=8, fill=(66, 161, 216))
+        _draw_centered_text(draw, (px1 + 14, py1 + 44, px1 + 118, py1 + 68), "SEMIFAST", pill_font, fill=(25, 25, 25))
+        draw.rounded_rectangle((px1 + 128, py1 + 44, px1 + 232, py1 + 68), radius=8, fill=(66, 161, 216))
+        _draw_centered_text(draw, (px1 + 128, py1 + 44, px1 + 232, py1 + 68), "REGIONAL", pill_font, fill=(25, 25, 25))
+
+        draw.text((px1 + 80, py1 + 80), "Diesel", fill=(235, 238, 245), font=row_font)
+        rows = [
+            ("Top Speed", "90 mph"),
+            ("Acceleration", "0.8 m/s2"),
+            ("Braking", "1.0 m/s2"),
+            ("Length", "70 m"),
+            ("Coaches", "3"),
+        ]
+        y = py1 + 115
+        for label, val in rows:
+            draw.text((px1 + 10, y), label, fill=(235, 238, 245), font=row_font)
+            draw.text((px1 + 150, y), val, fill=(250, 250, 255), font=row_font)
+            draw.line((px1 + 10, y + 25, px2 - 10, y + 25), fill=(195, 200, 210), width=2)
+            y += 38
+
+        stats = detect_consist_stats(img)
+        self.assertIsNotNone(stats)
+        assert stats is not None
+        self.assertEqual(stats.service_types, ("Semifast", "Regional"))
+
+    def test_select_consensus_int_rejects_outliers_and_recovers_leading_one(self):
+        # Single hallucinated extra-digit outlier must NOT override consensus
+        self.assertEqual(_select_consensus_int(["60", "60", "60", "600"], max_val=250), 60)
+        self.assertEqual(_select_consensus_int(["60", "60", "60", "600"], max_val=999), 60)
+        self.assertEqual(_select_consensus_int(["54", "54", "541"], max_val=500), 54)
+        # Dropped thin leading "1" recovery still works
+        self.assertEqual(_select_consensus_int(["25", "25", "125", "25"], max_val=250), 125)
+        self.assertEqual(_select_consensus_int(["26", "26", "126"], max_val=500), 126)
+        self.assertEqual(_select_consensus_int(["32", "32", "132", "132"], max_val=500), 132)
+        # Bounds & empty guard
+        self.assertIsNone(_select_consensus_int(["0", "999"], min_val=1, max_val=250))
+        self.assertIsNone(_select_consensus_int([]))
 
 
 if __name__ == "__main__":
