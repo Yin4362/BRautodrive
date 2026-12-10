@@ -1375,6 +1375,17 @@ class BRMonitorApp:
         self._stop_mark_nodist_since = 0.0
         self.last_yel_lim = None
         self.saved_sig_lim = None
+        self.last_white_lim = None
+        self._lim_debouncer.reset()
+        self._last_lim_read = (None, False, None)
+        self.prev_spd = None
+        self._spd_jump_cand = None
+        self._spd_jump_streak = 0
+        self.aws_trig = False
+        self._last_sig_aspect = "UNKNOWN"
+        self._last_target_dist_m = None
+        self._last_idle_alert_key = None
+        self.read_times.clear()
         self._reset_targets(clear_arr=True, clear_red=True)
         self.goa_ctrl.reset()
         self.adv_ctrl.reset_state()
@@ -2478,23 +2489,26 @@ class BRMonitorApp:
                         self._reset_route_state()
                     if act.resume_ato and not self.auto_drive:
                         self._set_auto_drive(True, "GoA4 已完成新路線載入，恢復自動駕駛")
-                    if lim["has_red"]:
-                        self._last_sig_aspect = "RED"
-                    elif y_dots >= 2:
-                        self._last_sig_aspect = "YY"
-                    elif y_dots >= 1:
-                        self._last_sig_aspect = "Y"
-                    elif g_dots >= 1:
-                        self._last_sig_aspect = "GREEN"
-                    else:
-                        self._last_sig_aspect = "UNKNOWN"
 
-                    dist_cands = []
-                    if dist_mi is not None and dist_mi >= 0.0:
-                        dist_cands.append(dist_mi * METERS_PER_MILE)
-                    if arr_act and arr_mi is not None and arr_mi >= 0.0:
-                        dist_cands.append(arr_mi * METERS_PER_MILE)
-                    self._last_target_dist_m = min(dist_cands) if dist_cands else None
+                    goa4_blocking = bool(act.pause_ato or self.goa4_ctrl.state != "idle")
+                    if not goa4_blocking:
+                        if lim["has_red"]:
+                            self._last_sig_aspect = "RED"
+                        elif y_dots >= 2:
+                            self._last_sig_aspect = "YY"
+                        elif y_dots >= 1:
+                            self._last_sig_aspect = "Y"
+                        elif g_dots >= 1:
+                            self._last_sig_aspect = "GREEN"
+                        else:
+                            self._last_sig_aspect = "UNKNOWN"
+
+                        dist_cands = []
+                        if dist_mi is not None and dist_mi >= 0.0:
+                            dist_cands.append(dist_mi * METERS_PER_MILE)
+                        if arr_act and arr_mi is not None and arr_mi >= 0.0:
+                            dist_cands.append(arr_mi * METERS_PER_MILE)
+                        self._last_target_dist_m = min(dist_cands) if dist_cands else None
 
                     self._ui(
                         now=now_disp if spd_ok else None,
@@ -2504,6 +2518,10 @@ class BRMonitorApp:
                         badges=compute_status_badges(self._build_status_snapshot()),
                     )
                     self._push_cab_telemetry()
+
+                    if goa4_blocking:
+                        time.sleep(LOOP_SLEEP)
+                        continue
 
                     arr_started = plat_started = False
                     idle_key = None

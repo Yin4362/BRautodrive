@@ -287,6 +287,8 @@ def _card_identity_key(card: RouteCard) -> tuple[str, Optional[int], Optional[in
 def _cards_match(a: RouteCard, b: RouteCard) -> bool:
     if a.coins_min != b.coins_min or a.mins_min != b.mins_min:
         return False
+    if a.stops is not None and b.stops is not None and a.stops != b.stops:
+        return False
     na = _normalize_station(a.title)
     nb = _normalize_station(b.title)
     if na == nb:
@@ -361,6 +363,8 @@ class GoA4Controller:
         self._state_retries = 0
         self._backoff_until = None
         self._stopped_by_filter = False
+        if new_state in (STATE_IDLE, STATE_ROUTE_COMPLETED):
+            self._pending_destination = None
         self._reset_scroll_scan()
 
     def _record_visit(self, destination: str) -> None:
@@ -387,7 +391,25 @@ class GoA4Controller:
         )
         return stats, msg
 
-    def _step_wait_hud_ready(self, frame: Image.Image, hud_visible: bool, now: float) -> GoA4Action:
+    def _step_wait_hud_ready(
+        self,
+        frame: Image.Image,
+        hud_visible: bool,
+        now: float,
+        *,
+        active: bool = True,
+    ) -> GoA4Action:
+        if not active:
+            self._hud_ready_ticks = 0
+            self._wait_hud_since = None
+            self._transition_to(STATE_IDLE)
+            return GoA4Action(
+                pause_ato=False,
+                reset_route_state=False,
+                resume_ato=False,
+                state=STATE_IDLE,
+                log_message="GoA4: mode deactivated while waiting for HUD; returning to idle",
+            )
         if hud_visible:
             self._hud_ready_ticks += 1
             if self._hud_ready_ticks >= 2:
@@ -562,7 +584,7 @@ class GoA4Controller:
         """Advance the GoA4 state machine by one monitor tick."""
         # 1. WAIT_HUD_READY state
         if self.state == STATE_WAIT_HUD_READY:
-            return self._step_wait_hud_ready(frame, hud_visible, now)
+            return self._step_wait_hud_ready(frame, hud_visible, now, active=active)
 
         # 2. Fast-path HUD gate: zero OCR overhead while driving normally in IDLE
         if self.state == STATE_IDLE:

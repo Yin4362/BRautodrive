@@ -223,6 +223,29 @@ class TestPointerBackend(unittest.TestCase):
         # MOUSEEVENTF_WHEEL = 0x0800, mouseData = (-2 * 120) & 0xFFFFFFFF
         self.assertEqual(recorded_inputs[1][:5], (0, 0, 0, (-240) & 0xFFFFFFFF, 0x0800))
 
+    def test_win32_pointer_sender_without_geometry_provider_omits_virtualdesk(self) -> None:
+        recorded_inputs = []
+
+        def fake_send_input(count, inp_ptr, cb_size):
+            self.assertEqual(count, 1)
+            mi = inp_ptr._obj.mi
+            recorded_inputs.append((inp_ptr._obj.type, mi.dx, mi.dy, mi.mouseData, mi.dwFlags, cb_size))
+            return 1
+
+        fake_user32 = MagicMock()
+        fake_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
+        fake_user32.SendInput.side_effect = fake_send_input
+        sender = Win32PointerSender(user32=fake_user32)
+
+        expected_ax = round(0.5 * 65535)
+        expected_ay = round(0.5 * 65535)
+        expected_move_flags = 0x0001 | 0x8000  # MOVE | ABSOLUTE without VIRTUALDESK (0x4000)
+
+        self.assertTrue(sender.click(960, 540, (1920, 1080), hold=0.0))
+        self.assertEqual(len(recorded_inputs), 3)
+        self.assertEqual(recorded_inputs[0][:5], (0, expected_ax, expected_ay, 0, expected_move_flags))
+        self.assertEqual(recorded_inputs[0][4] & 0x4000, 0)
+
     def test_create_pointer_sender_auto_falls_back_to_null_on_headless_linux(self) -> None:
         with (
             patch("brautodrive.pointer_backend.sys.platform", "linux"),

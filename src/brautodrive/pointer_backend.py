@@ -426,8 +426,9 @@ class Win32PointerSender(PointerSender):
         self._geometry_provider = geometry_provider
         self._lock = threading.Lock()
 
-    def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
+    def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int, bool]:
         geom = self._geometry_provider() if self._geometry_provider is not None else None
+        use_virtual_desk = geom is not None
         if geom is None:
             screen_w = float(self._user32.GetSystemMetrics(0) or frame_size[0] or 1920)
             screen_h = float(self._user32.GetSystemMetrics(1) or frame_size[1] or 1080)
@@ -440,7 +441,8 @@ class Win32PointerSender(PointerSender):
                 desktop_height=screen_h,
             )
         dx, dy = map_frame_to_desktop(frame_x, frame_y, frame_size, geom)
-        return map_desktop_to_abs(dx, dy, geom.desktop_width, geom.desktop_height, max_abs=65535)
+        ax, ay = map_desktop_to_abs(dx, dy, geom.desktop_width, geom.desktop_height, max_abs=65535)
+        return ax, ay, use_virtual_desk
 
     def _send_mouse_input_locked(self, dx: int, dy: int, mouse_data: int, flags: int) -> bool:
         inp = _Win32Input(
@@ -458,8 +460,10 @@ class Win32PointerSender(PointerSender):
         return int(sent) >= 1
 
     def _move_locked(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
-        ax, ay = self._resolve_abs(frame_x, frame_y, frame_size)
-        move_flags = self._MOUSEEVENTF_MOVE | self._MOUSEEVENTF_ABSOLUTE | self._MOUSEEVENTF_VIRTUALDESK
+        ax, ay, use_virtual_desk = self._resolve_abs(frame_x, frame_y, frame_size)
+        move_flags = self._MOUSEEVENTF_MOVE | self._MOUSEEVENTF_ABSOLUTE
+        if use_virtual_desk:
+            move_flags |= self._MOUSEEVENTF_VIRTUALDESK
         return self._send_mouse_input_locked(ax, ay, 0, move_flags)
 
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
