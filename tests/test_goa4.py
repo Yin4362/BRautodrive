@@ -893,6 +893,59 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual(len(clicks), 1)
         self.assertEqual((clicks[0]["x"], clicks[0]["y"]), (150.0, 280.0))
 
+    def test_scroll_back_exhaustion_clicks_visible_card_without_infinite_loop(self):
+        frame = self._dummy_frame()
+        settings = GoA4Settings(
+            policy="highest_coins",
+            max_scrolls=1,
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+        )
+        # Page 0 initially shows a high-coin card "Cuffley", then after scroll-down/scroll-up
+        # OCR flickers / no longer matches "Cuffley" and only shows "Stonebrook" & "Pencarn".
+        page0_initial = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(
+                _make_card(0, "Cuffley", coins=(800, 800), mins=(40, 40), center=(150.0, 280.0)),
+                _make_card(1, "Pencarn", coins=(300, 300), mins=(25, 25), center=(150.0, 390.0)),
+            ),
+            sidebar_center=(150.0, 500.0),
+        )
+        page_other = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(
+                _make_card(0, "Pencarn", coins=(300, 300), mins=(25, 25), center=(150.0, 280.0)),
+                _make_card(1, "Stonebrook", coins=(450, 450), mins=(30, 30), center=(150.0, 390.0)),
+            ),
+            sidebar_center=(150.0, 500.0),
+        )
+        tick = [0]
+
+        def flaky_detector(_f):
+            tick[0] += 1
+            return page0_initial if tick[0] == 1 else page_other
+
+        sp = NullPointerSender()
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=sp,
+            detector=flaky_detector,
+            consist_detector=lambda _f: None,
+        )
+
+        # Tick 1: scans page 0 (sees Cuffley 800), scrolls down
+        ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        # Tick 2: sees page_other (max_scrolls=1 reached), winner Cuffley not visible -> scrolls up (step 1)
+        ctrl.step(frame, hud_visible=False, now=2.0, active=True)
+        # Tick 3: still page_other, scroll-back step 2 (<= scrolls_done=1 -> scrolls up once more)
+        ctrl.step(frame, hud_visible=False, now=3.0, active=True)
+        # Tick 4: scroll-back exhausted -> must select & click visible Stonebrook (450) instead of re-scrolling
+        ctrl.step(frame, hud_visible=False, now=4.0, active=True)
+
+        clicks = [e for e in sp.events if e["action"] == "click"]
+        self.assertEqual(len(clicks), 1)
+        self.assertEqual((clicks[0]["x"], clicks[0]["y"]), (150.0, 390.0))
+
     def test_wait_hud_ready_timeout_rechecks_screen(self):
         frame = self._dummy_frame()
         pointer = NullPointerSender()

@@ -492,6 +492,7 @@ class GoA4Controller:
                 return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
             # Exhausted scroll-back without finding exact match; select from currently visible cards
             self._reset_scroll_scan()
+            can_scroll = False
 
         # Merge visible cards into seen union
         for card in det.cards:
