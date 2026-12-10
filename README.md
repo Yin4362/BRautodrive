@@ -1,5 +1,7 @@
 # BRautodrive
 
+[English](README.md) | [繁體中文](README.zh-TW.md)
+
 An automated driving assistant for **British Railway** (Roblox), built with Python, Tkinter, screen capture (`mss`), OCR (`pytesseract`), and DirectInput key simulation (`pydirectinput`).
 
 ## Features
@@ -102,7 +104,8 @@ BRautodrive/
 ├── build.ps1                      # Windows PowerShell PyInstaller --onefile build script
 ├── LICENSE                        # Mozilla Public License 2.0 (MPL-2.0)
 ├── .gitignore                     # Git ignore rules for Python & PyInstaller artifacts
-├── README.md                      # Project documentation
+├── README.md                      # Project documentation (English)
+├── README.zh-TW.md                # Project documentation (Traditional Chinese)
 └── src/
     └── brautodrive/
         ├── __init__.py            # Package version
