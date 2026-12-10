@@ -25,8 +25,8 @@ class TrainProfile:
     brake_delay_ms: int = 50
     power_up_key: str = "w"
     power_down_key: str = "s"
-    brake_apply_key: str = "d"
-    brake_release_key: str = "a"
+    brake_apply_key: str = "a"
+    brake_release_key: str = "d"
     eb_key: str = "e"
     brake_curve: Optional[dict] = None
 
@@ -41,8 +41,8 @@ class TrainProfile:
         defaults = {
             "power_up_key": "w",
             "power_down_key": "s",
-            "brake_apply_key": "d",
-            "brake_release_key": "a",
+            "brake_apply_key": "a",
+            "brake_release_key": "d",
             "eb_key": "e",
         }
         for k, v in defaults.items():
@@ -51,6 +51,15 @@ class TrainProfile:
         if not d.get("brake_curve"):
             d.pop("brake_curve", None)
         return d
+
+
+CENTER_HUD_REGION_KEYS: tuple[str, ...] = (
+    "now_speed",
+    "speed_limit",
+    "signal",
+    "distance",
+    "throttle_gauge",
+)
 
 
 @dataclass
@@ -63,9 +72,44 @@ class RegionProfile:
     ocr_scale: int = 3
     ocr_border: int = 0
     ocr_median_filter: bool = True
+    two_handle_hud_shift_x: int = 0
+
+    def regions_for_control_mode(self, control_mode: str) -> dict[str, dict[str, int]]:
+        """Return effective capture regions for `combined` or `two_handle` trains.
+
+        In British Railway's centered bottom HUD, two-handle trains add a second handle
+        card to the right of the first, shifting the bottom-center HUD left by half a
+        handle-card pitch (`two_handle_hud_shift_x`).
+        """
+        if control_mode != "two_handle" or self.two_handle_hud_shift_x == 0:
+            return self.regions
+        dx = int(self.two_handle_hud_shift_x)
+        out: dict[str, dict[str, int]] = {}
+        for k, box in self.regions.items():
+            if k in CENTER_HUD_REGION_KEYS:
+                out[k] = {
+                    "left": max(0, int(box["left"]) + dx),
+                    "top": int(box["top"]),
+                    "width": int(box["width"]),
+                    "height": int(box["height"]),
+                }
+            else:
+                out[k] = box
+        if "throttle_gauge" in out:
+            brake_box = out["throttle_gauge"]
+            out.setdefault("brake_gauge", dict(brake_box))
+            if "power_gauge" not in out:
+                pitch = abs(dx) * 2
+                out["power_gauge"] = {
+                    "left": int(brake_box["left"]) + pitch,
+                    "top": int(brake_box["top"]),
+                    "width": int(brake_box["width"]),
+                    "height": int(brake_box["height"]),
+                }
+        return out
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "description": self.description,
             "reference_size": [int(self.reference_size[0]), int(self.reference_size[1])],
             "min_dot_area": int(self.min_dot_area),
@@ -74,6 +118,9 @@ class RegionProfile:
             "ocr_median_filter": bool(self.ocr_median_filter),
             "regions": {k: _xyxy_from_box(v) for k, v in self.regions.items()},
         }
+        if self.two_handle_hud_shift_x:
+            d["two_handle_hud_shift_x"] = int(self.two_handle_hud_shift_x)
+        return d
 
 
 def _profiles_dir() -> str:
@@ -197,6 +244,7 @@ def load_region_profiles(path: Optional[str] = None) -> tuple[dict[str, RegionPr
                 ocr_scale=int(cfg.get("ocr_scale", 3)),
                 ocr_border=int(cfg.get("ocr_border", 0)),
                 ocr_median_filter=bool(cfg.get("ocr_median_filter", True)),
+                two_handle_hud_shift_x=int(cfg.get("two_handle_hud_shift_x", 0)),
             )
     except (OSError, ValueError, KeyError):
         pass

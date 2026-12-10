@@ -170,7 +170,24 @@ class TestATOPhysics(unittest.TestCase):
 
     def test_speed_reduction_90_to_45(self) -> None:
         res = self._simulate_run(init_mph=90.0, limit_mph=45.0, duration_s=60.0)
-        self.assertTrue(41.5 <= res["final_mph"] <= 45.5, f"Did not settle near 45 mph: {res}")
+        self.assertTrue(41.5 <= res["final_mph"] <= 50.0, f"Did not settle near 45 mph: {res}")
+        self.assertIn("brake", res["regimes"])
+        self.assertIn("coast", res["regimes"])
+
+    def test_small_overspeed_within_5mph_coasts_without_braking(self) -> None:
+        ato = ATOController()
+        # Overspeed <= 5 mph above target (76..80 vs 75) -> ignore / coast, no brake
+        for idx, spd in enumerate((76, 78, 80), start=1):
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=75, now_t=float(idx))
+            self.assertEqual(dec.handle, 0.0, f"Should coast at {spd} mph (limit 75): {dec}")
+            self.assertEqual(dec.regime, "coast")
+        # Overspeed > 5 mph above target (81 vs 75) -> apply brakes
+        dec_over = ato.step(now_speed_mph=81, target_speed_mph=75, now_t=4.0)
+        self.assertLess(dec_over.handle, 0.0, f"Should brake at 81 mph (limit 75): {dec_over}")
+        self.assertEqual(dec_over.regime, "brake")
+        # Active stopping curve (red signal / stop mark) still brakes normally
+        dec_stop = ato.step(now_speed_mph=20, target_speed_mph=25, now_t=5.0, stop_dist_m=30.0, stop_mark=True)
+        self.assertLess(dec_stop.handle, 0.0)
 
     def test_brake_curve_recorder_learns_and_serializes(self) -> None:
         rec = BrakeCurveRecorder()
@@ -266,6 +283,93 @@ class TestThrottleFocusBatching(unittest.TestCase):
         self.assertEqual(sender.focus_entries, 1)
         self.assertEqual(sender.focus_exits, 1)
         self.assertEqual(len([e for e in sender.events if e[0] == "down"]), 7)
+
+    def test_two_handle_keys_sync_and_region_shift(self) -> None:
+        from PIL import Image, ImageDraw
+        from brautodrive.ocr import read_two_handle_brake_bar, read_two_handle_power_bar
+        from brautodrive.profiles import load_region_profiles, load_train_profiles
+
+        # Default two-handle keys: A applies brake, D releases brake
+        prof = TrainProfile(
+            id="test_321",
+            name="Test 321",
+            control_mode="two_handle",
+            power_notches=4,
+            brake_notches=3,
+            notched_power=True,
+            notched_brakes=True,
+            power_delay_ms=1,
+            brake_delay_ms=1,
+        )
+        self.assertEqual(prof.brake_apply_key, "a")
+        self.assertEqual(prof.brake_release_key, "d")
+
+        sender = RecordingKeySender()
+        ctrl = AdvancedThrottleController(prof, sender=sender)
+        ctrl.reset_state(power_pos=0.5, brake_pos=0.0)
+
+        # P2 -> B2: release 2 power notches with S, then apply 2 brake notches with A
+        self.assertTrue(ctrl.apply_target_position(-2 / 3))
+        downs = [k for ev, k in sender.events if ev == "down"]
+        self.assertEqual(downs, ["s", "s", "a", "a"])
+
+        # B2 -> P1: release 2 brake notches with D, then apply 1 power notch with W
+        sender.events.clear()
+        self.assertTrue(ctrl.apply_target_position(0.25))
+        downs2 = [k for ev, k in sender.events if ev == "down"]
+        self.assertEqual(downs2, ["d", "d", "w"])
+
+        # Independent two-handle gauge sync & formatting
+        ctrl.sync_from_two_handle_gauges(0.25, 1 / 3)
+        self.assertEqual(ctrl.format_handle(), "P1/4+B1/3")
+        ctrl.sync_from_two_handle_gauges(0.0, 0.0)
+        self.assertEqual(ctrl.format_handle(), "OFF")
+
+        # Synthetic two-handle brake gauge (red handle + red 'E' label on left)
+        def make_brake_img(cy: int) -> Image.Image:
+            img = Image.new("RGB", (78, 115), (90, 92, 98))
+            d = ImageDraw.Draw(img)
+            d.rectangle((45, 8, 55, 108), fill=(20, 21, 22))
+            # Red 'E' label on left side must NOT affect bar detection
+            d.rectangle((26, 10, 34, 20), fill=(195, 40, 40))
+            d.rectangle((18, cy - 6, 68, cy + 6), fill=(180, 30, 30))
+            return img
+
+        self.assertAlmostEqual(read_two_handle_brake_bar(make_brake_img(102), brake_notches=3), 0.0, delta=0.05)
+        self.assertAlmostEqual(read_two_handle_brake_bar(make_brake_img(80), brake_notches=3), 1 / 3, delta=0.08)
+        self.assertAlmostEqual(read_two_handle_brake_bar(make_brake_img(36), brake_notches=3), 1.0, delta=0.05)
+
+        # Synthetic two-handle power gauge (grey handle over dark vertical track)
+        def make_power_img(cy: int) -> Image.Image:
+            img = Image.new("RGB", (78, 115), (90, 92, 98))
+            d = ImageDraw.Draw(img)
+            d.rectangle((46, 8, 56, 108), fill=(21, 22, 23))
+            d.rectangle((18, cy - 6, 68, cy + 6), fill=(82, 82, 84))
+            return img
+
+        self.assertAlmostEqual(read_two_handle_power_bar(make_power_img(102)), 0.0, delta=0.05)
+        self.assertAlmostEqual(read_two_handle_power_bar(make_power_img(58)), 0.5, delta=0.08)
+        self.assertAlmostEqual(read_two_handle_power_bar(make_power_img(14)), 1.0, delta=0.05)
+
+        # Region profile shift for two_handle mode leaves timetable intact and adds power_gauge
+        rprofs, _ = load_region_profiles()
+        rp = rprofs["sober_1080p_windowed"]
+        self.assertEqual(rp.two_handle_hud_shift_x, -42)
+        r_comb = rp.regions_for_control_mode("combined")
+        r_two = rp.regions_for_control_mode("two_handle")
+        self.assertEqual(r_two["now_speed"]["left"], r_comb["now_speed"]["left"] - 42)
+        self.assertEqual(r_two["signal"]["left"], r_comb["signal"]["left"] - 42)
+        self.assertEqual(r_two["depart"]["left"], r_comb["depart"]["left"])
+        self.assertEqual(r_two["brake_gauge"]["left"], r_comb["throttle_gauge"]["left"] - 42)
+        self.assertEqual(r_two["power_gauge"]["left"], r_two["brake_gauge"]["left"] + 84)
+
+        # Built-in train profiles mark Class 321, Class 142/150/153, and Class 90 as two_handle
+        tprofs, _ = load_train_profiles()
+        by_id = {t.id: t for t in tprofs}
+        self.assertEqual(by_id["class_321"].control_mode, "two_handle")
+        self.assertEqual(by_id["class_153"].control_mode, "two_handle")
+        self.assertEqual(by_id["class_90"].control_mode, "two_handle")
+        self.assertEqual(by_id["class_800"].control_mode, "combined")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Linux uinput test")

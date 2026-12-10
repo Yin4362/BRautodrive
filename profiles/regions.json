@@ -9,6 +9,7 @@
       "ocr_scale": 4,
       "ocr_border": 16,
       "ocr_median_filter": false,
+      "two_handle_hud_shift_x": -42,
       "regions": {
         "depart": [1648, 920, 1745, 940],
         "expt_depart": [1810, 952, 1912, 976],

@@ -88,6 +88,22 @@ class AdvancedThrottleController:
                 self.power_pos = 0.0
                 self.brake_pos = 0.0
 
+    def sync_from_two_handle_gauges(
+        self,
+        power_pos: Optional[float],
+        brake_pos: Optional[float],
+    ) -> None:
+        """Update independent power and brake handle positions from two-handle HUD gauges."""
+        if (power_pos is None and brake_pos is None) or self.busy:
+            return
+        with self._lock:
+            if power_pos is not None:
+                p = _clamp(power_pos, 0.0, 1.0)
+                self.power_pos = 0.0 if p < 0.05 else self._quantize_power(p)
+            if brake_pos is not None:
+                b = _clamp(brake_pos, 0.0, 1.0)
+                self.brake_pos = 0.0 if b < 0.05 else self._quantize_brake(b)
+
     def _quantize_power(self, pos: float) -> float:
         pos = _clamp(pos, 0.0, 1.0)
         if self.profile.notched_power and self.profile.power_notches > 0:
@@ -103,19 +119,22 @@ class AdvancedThrottleController:
         return mag
 
     def format_handle(self) -> str:
-        """Human-readable handle label, e.g. 'P3/4', 'OFF', 'B50%'."""
+        """Human-readable handle label, e.g. 'P3/4', 'OFF', 'B50%', or 'P1/4+B1/3'."""
         p = self.profile
-        if self.brake_pos > 0.02:
-            if p.notched_brakes and p.brake_notches > 0:
-                n = max(1, round(self.brake_pos * p.brake_notches))
-                return f"B{n}/{p.brake_notches}"
-            return f"B{int(round(self.brake_pos * 100))}%"
+        parts = []
         if self.power_pos > 0.02:
             if p.notched_power and p.power_notches > 0:
                 n = max(1, round(self.power_pos * p.power_notches))
-                return f"P{n}/{p.power_notches}"
-            return f"P{int(round(self.power_pos * 100))}%"
-        return "OFF"
+                parts.append(f"P{n}/{p.power_notches}")
+            else:
+                parts.append(f"P{int(round(self.power_pos * 100))}%")
+        if self.brake_pos > 0.02:
+            if p.notched_brakes and p.brake_notches > 0:
+                n = max(1, round(self.brake_pos * p.brake_notches))
+                parts.append(f"B{n}/{p.brake_notches}")
+            else:
+                parts.append(f"B{int(round(self.brake_pos * 100))}%")
+        return "+".join(parts) if parts else "OFF"
 
     def compute_desired_position(
         self,

@@ -61,6 +61,97 @@ def read_throttle_bar(img):
     return -max(0.0, min(1.0, (cy - off_y) / max(1.0, bot_y - off_y)))
 
 
+def read_two_handle_brake_bar(img, brake_notches=3):
+    """Detect the red brake handle bar on a two-handle British Railway HUD gauge.
+
+    On two-handle trains the left gauge is the brake handle: OFF is at the bottom
+    (~89% height), service notches 1..FULL progress upward, and E-brake is at the
+    top (~12%). Returns brake magnitude in [0.0, 1.0], or None if not visible.
+    """
+    if img is None or img.width < 10 or img.height < 20:
+        return None
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    px = rgb.load()
+    # Scan the track half (right 50%) so the red 'E' label on the left is excluded.
+    x_start = int(w * 0.50)
+    ys = []
+    for y in range(h):
+        for x in range(x_start, w):
+            r, g, b = px[x, y]
+            if r >= 145 and g <= 75 and b <= 75 and (r - g) >= 75 and (r - b) >= 75:
+                ys.append(y)
+    if len(ys) < 6:
+        return None
+    cy = sum(ys) / len(ys)
+    off_y = h * 0.89
+    e_y = h * 0.12
+    full_y = e_y + (off_y - e_y) / (max(1, int(brake_notches)) + 1)
+    return max(0.0, min(1.0, (off_y - cy) / max(1.0, off_y - full_y)))
+
+
+def read_two_handle_power_bar(img):
+    """Detect the grey power handle bar on a two-handle British Railway HUD gauge.
+
+    On two-handle trains the right gauge is the power handle: OFF is at the bottom
+    (~89% height) and FULL power is at the top (~12%). Locates the dark vertical
+    track and finds the grey handle knob interrupting it. Returns [0.0, 1.0] or None.
+    """
+    if img is None or img.width < 10 or img.height < 20:
+        return None
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    px = rgb.load()
+
+    y_scan0 = int(h * 0.10)
+    y_scan1 = max(y_scan0 + 1, int(h * 0.88))
+    x_lo = int(w * 0.45)
+    x_hi = min(w, int(w * 0.85))
+    track_cols = []
+    for x in range(x_lo, x_hi):
+        col_lums = sorted((px[x, y][0] + px[x, y][1] + px[x, y][2]) / 3.0 for y in range(y_scan0, y_scan1))
+        if col_lums and col_lums[int(len(col_lums) * 0.35)] < 42.0:
+            track_cols.append(x)
+    if len(track_cols) < 3:
+        return None
+
+    y_lo = int(h * 0.06)
+    y_hi = min(h, int(h * 0.96))
+    row_lums = []
+    for y in range(y_lo, y_hi):
+        avg = sum((px[x, y][0] + px[x, y][1] + px[x, y][2]) / 3.0 for x in track_cols) / len(track_cols)
+        row_lums.append((y, avg))
+    if not row_lums:
+        return None
+
+    sorted_vals = sorted(v for _, v in row_lums)
+    track_base = sorted_vals[int(len(sorted_vals) * 0.25)]
+    thresh = track_base + 22.0
+
+    best_score = 0.0
+    best_cy = None
+    run_ys = []
+    run_score = 0.0
+    for y, lum in row_lums:
+        if lum >= thresh:
+            run_ys.append(y)
+            run_score += lum - track_base
+        else:
+            if len(run_ys) >= 4 and run_score > best_score:
+                best_score = run_score
+                best_cy = sum(run_ys) / len(run_ys)
+            run_ys = []
+            run_score = 0.0
+    if len(run_ys) >= 4 and run_score > best_score:
+        best_cy = sum(run_ys) / len(run_ys)
+
+    if best_cy is None:
+        return None
+    off_y = h * 0.89
+    full_y = h * 0.12
+    return max(0.0, min(1.0, (off_y - best_cy) / max(1.0, off_y - full_y)))
+
+
 def has_color(img, mode="red", ratio=0.015):
     px = list(img.convert("RGB").getdata())
     if not px:

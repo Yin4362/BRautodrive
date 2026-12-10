@@ -22,13 +22,14 @@ REGIONS = {
 }
 
 # Window dimensions
-WIN_W, WIN_H = 840, 520
+WIN_W, WIN_H = 840, 580
 
 # Advanced throttle closed-loop update interval (seconds)
 ADV_CONTROL_INTERVAL = 0.45
 
 # Speed & distance thresholds
 MIN_LIMIT, MAX_LIMIT = 5, 250
+OVERSPEED_BRAKE_MARGIN_MPH = 5.0  # 超過目標速限 <= 5 mph 時僅滑行不煞車
 MAX_SPD_JUMP = 25  # 單次輪詢允許的最大合理速度跳變（mph）
 PLAT_BRAKE_SPD, PLAT_CLOSE_SPD = 45, 35
 METERS_PER_MILE = 1609.344
@@ -47,6 +48,7 @@ STOP_CONFIRM_READS = 2  # 確認完全停定需連續讀到 0 的次數
 # Polling & timing intervals (seconds)
 SPEED_CHANGE_COOLDOWN, SIG_SAVE_INT = 0.6, 0.8
 READ_INTERVAL = 0.25  # 加快各區域讀取更新間隔（秒）
+SPEED_LIMIT_READ_INTERVAL = 0.12  # 限速區域提高更新頻率（秒）
 LOOP_SLEEP = 0.10  # 主迴圈反應間隔（秒）
 SPD_CHANGING_WINDOW = 0.9  # 判定速度仍在上升/下降的觀察時間窗（秒）
 

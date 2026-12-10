@@ -21,6 +21,7 @@ from .config import (
     MAX_SPD_JUMP,
     METERS_PER_MILE,
     MIN_LIMIT,
+    OVERSPEED_BRAKE_MARGIN_MPH,
     PLAT_50_MI,
     PLAT_60_MI,
     PLAT_BRAKE_SPD,
@@ -32,6 +33,7 @@ from .config import (
     SPD_CHANGING_WINDOW,
     SPEED_CHANGE_COOLDOWN,
     SPEED_HOLD_TIME,
+    SPEED_LIMIT_READ_INTERVAL,
     SPEED_STEP_INTERVAL,
     STABLE_READS,
     STALL_READS,
@@ -67,6 +69,8 @@ from .ocr import (
     parse_sec,
     parse_signal_distance,
     read_throttle_bar,
+    read_two_handle_brake_bar,
+    read_two_handle_power_bar,
 )
 from .profiles import (
     TrainProfile,
@@ -76,6 +80,7 @@ from .profiles import (
     upsert_train_profile,
 )
 from .region_editor import RegionEditorWindow
+from .status import StatusBadge, StatusLogBuffer, StatusSnapshot, compute_status_badges
 from .throttle import AdvancedThrottleController
 
 UI_FONT = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
@@ -87,9 +92,8 @@ class BRMonitorApp:
         self.root = root
         root.title("British Railway 自動駕駛輔助系統")
         root.geometry(f"{WIN_W}x{WIN_H}")
-        root.minsize(WIN_W, WIN_H)
-        root.maxsize(WIN_W, WIN_H)
-        root.resizable(False, False)
+        root.minsize(WIN_W, 520)
+        root.resizable(True, True)
         root.configure(bg="#141820")
 
         self.topmost = False
@@ -137,6 +141,18 @@ class BRMonitorApp:
         self._latest_frame = None
         self._capturer = None
         self._region_editor = None
+        self._status_log = StatusLogBuffer(max_entries=100, dedup_window_s=5.0)
+        self._rendered_badges: tuple[StatusBadge, ...] = ()
+        self._badge_wrap_w = WIN_W - 64
+        self._live_flags = {
+            "has_red": False,
+            "red_hold": False,
+            "stop_mark": False,
+            "at_plat": False,
+            "arr_act": False,
+            "arr_mi": None,
+            "sig_cap": None,
+        }
 
         self._build_ui()
         root.bind("<F11>", lambda _: self._set_fs(not self.fullscreen))
@@ -256,10 +272,59 @@ class BRMonitorApp:
         tk.Label(pbar, text="畫面:", font=(UI_FONT, 9), bg=card, fg=mut).pack(side=tk.RIGHT, padx=(0, 4))
 
         ttk.Separator(cf, orient="horizontal").grid(row=3, column=0, columnspan=3, sticky="ew", pady=4)
+
+        self.badge_bar = tk.Frame(cf, bg=card)
+        self.badge_bar.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+        self.badge_bar.bind("<Configure>", self._on_badge_bar_resize)
+
         self.detail_v = tk.StringVar(value="等待畫面出現 Depart...")
-        tk.Label(cf, textvariable=self.detail_v, font=(UI_FONT, 10), bg=card, fg=fg, anchor="w", justify=tk.LEFT).grid(row=4, column=0, columnspan=3, sticky="ew", pady=(3, 2))
-        self.alert_v = tk.StringVar(value="尚未執行按鍵操作")
-        tk.Label(cf, textvariable=self.alert_v, font=(UI_FONT, 9), bg=card, fg=mut, anchor="w", justify=tk.LEFT).grid(row=5, column=0, columnspan=3, sticky="ew")
+        tk.Label(cf, textvariable=self.detail_v, font=(UI_FONT, 10), bg=card, fg=fg, anchor="w", justify=tk.LEFT).grid(row=5, column=0, columnspan=3, sticky="ew", pady=(2, 4))
+
+        log_hdr = tk.Frame(cf, bg=card)
+        log_hdr.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(2, 2))
+        tk.Label(log_hdr, text="狀態紀錄 (Status Log)", font=(UI_FONT, 8, "bold"), bg=card, fg=mut).pack(side=tk.LEFT)
+        tk.Button(
+            log_hdr,
+            text="清除",
+            font=(UI_FONT, 8),
+            bg="#334155",
+            fg=fg,
+            relief=tk.FLAT,
+            padx=6,
+            pady=1,
+            command=self._clear_status_log,
+        ).pack(side=tk.RIGHT)
+
+        cf.rowconfigure(7, weight=1)
+        log_frame = tk.Frame(cf, bg="#0f172a")
+        log_frame.grid(row=7, column=0, columnspan=3, sticky="nsew")
+        log_frame.columnconfigure(0, weight=1)
+        log_frame.rowconfigure(0, weight=1)
+
+        self.status_log_text = tk.Text(
+            log_frame,
+            height=6,
+            wrap=tk.WORD,
+            bg="#0f172a",
+            fg="#cbd5e1",
+            font=(UI_FONT, 9),
+            relief=tk.FLAT,
+            padx=8,
+            pady=6,
+            state=tk.DISABLED,
+            cursor="arrow",
+        )
+        self.status_log_text.grid(row=0, column=0, sticky="nsew")
+        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.status_log_text.yview)
+        log_scroll.grid(row=0, column=1, sticky="ns")
+        self.status_log_text.configure(yscrollcommand=log_scroll.set)
+        self.status_log_text.tag_configure("info", foreground="#94a3b8")
+        self.status_log_text.tag_configure("action", foreground="#38bdf8")
+        self.status_log_text.tag_configure("warn", foreground="#fbbf24")
+        self.status_log_text.tag_configure("error", foreground="#f87171")
+
+        self._render_status_badges(compute_status_badges(self._build_status_snapshot()))
+        self._log_status("尚未執行按鍵操作", level="info")
 
         ctrl = tk.Frame(self.root, bg=bg, padx=16)
         ctrl.grid(row=2, column=0, sticky="ew", pady=(10, 14))
@@ -283,7 +348,8 @@ class BRMonitorApp:
             fg="white" if is_adv else "#f1f5f9",
         )
         self.handle_v.set(f"Handle: {self.adv_ctrl.format_handle()}" if is_adv else "Handle: --")
-        self.alert_v.set(
+        self._refresh_status_badges()
+        self._log_status(
             f"已切換至進階油門模式（{self.train_profile.name}）"
             if is_adv
             else "已切換至街機油門模式（5 mph W/S 步進）"
@@ -306,7 +372,7 @@ class BRMonitorApp:
                 self.train_profile = t
                 self.adv_ctrl.set_profile(t)
                 self.adv_ctrl.reset_state()
-                self.alert_v.set(
+                self._log_status(
                     f"已切換列車設定：{t.name}（{t.power_notches}P/{t.brake_notches}B, "
                     f"{'單手柄' if t.control_mode == 'combined' else '雙手柄'}）"
                 )
@@ -316,7 +382,7 @@ class BRMonitorApp:
         name = self.reg_var.get()
         if name in self.region_profiles:
             self.region_profile = self.region_profiles[name]
-            self.alert_v.set(f"已切換畫面區域設定：{name}")
+            self._log_status(f"已切換畫面區域設定：{name}")
 
     def _get_latest_frame(self):
         with self.lock:
@@ -348,7 +414,7 @@ class BRMonitorApp:
             if active_name in profiles:
                 self.reg_var.set(active_name)
                 self.region_profile = profiles[active_name]
-                self.alert_v.set(f"已套用畫面區域設定：{active_name}")
+                self._log_status(f"已套用畫面區域設定：{active_name}")
 
         self._region_editor = RegionEditorWindow(
             self.root,
@@ -416,7 +482,7 @@ class BRMonitorApp:
             self.train_profile = prof
             self.adv_ctrl.set_profile(prof)
             self.adv_ctrl.reset_state()
-            self.alert_v.set(f"已儲存列車設定至 profiles/trains.json：{prof.name}")
+            self._log_status(f"已儲存列車設定至 profiles/trains.json：{prof.name}")
             dlg.destroy()
 
         btn_row = tk.Frame(dlg, bg=bg)
@@ -439,13 +505,14 @@ class BRMonitorApp:
         self.auto_limit = not self.auto_limit
         self._reset_targets(True, True)
         self.lim_btn.config(text="自動設定: 開" if self.auto_limit else "自動設定: 關", bg="#0284c7" if self.auto_limit else "#334155", fg="#fff" if self.auto_limit else "#f1f5f9")
-        self.alert_v.set("已開啟「自動設定」（依限速與條件自動判定）" if self.auto_limit else "已關閉「自動設定」（停用自動限速與自動降速）")
+        self._refresh_status_badges()
+        self._log_status("已開啟「自動設定」（依限速與條件自動判定）" if self.auto_limit else "已關閉「自動設定」（停用自動限速與自動降速）")
 
     def _toggle_top(self):
         self.topmost = not self.topmost
         self.root.attributes("-topmost", self.topmost)
         self.top_btn.config(text="置頂: 開" if self.topmost else "置頂: 關", bg="#7c3aed" if self.topmost else "#334155", fg="white" if self.topmost else "#f1f5f9")
-        self.alert_v.set("已開啟視窗永遠置頂" if self.topmost else "已關閉視窗永遠置頂")
+        self._log_status("已開啟視窗永遠置頂" if self.topmost else "已關閉視窗永遠置頂")
 
     def _key_worker(self, k, cnt, interval):
         start_t = time.monotonic()
@@ -477,7 +544,7 @@ class BRMonitorApp:
         return rk, cnt
 
     def _test_btn(self):
-        self.alert_v.set("測試關門/AWS：執行按 T 鍵 3 次並按 Q 鍵 1 次...")
+        self._log_status("測試關門/AWS：執行按 T 鍵 3 次並按 Q 鍵 1 次...")
         threading.Thread(target=test_door_aws, daemon=True).start()
 
     def _set_auto_drive(self, enabled, reason=None):
@@ -500,10 +567,11 @@ class BRMonitorApp:
                 bg="#0d9488" if self.auto_drive else "#334155",
                 fg="white" if self.auto_drive else "#f1f5f9",
             )
+            self._refresh_status_badges()
             if reason:
-                self.alert_v.set(reason)
+                self._log_status(reason)
             else:
-                self.alert_v.set("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
+                self._log_status("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
 
         if not self.stop_ev.is_set():
             self.root.after(0, apply_btn)
@@ -529,6 +597,95 @@ class BRMonitorApp:
             self.mon_btn.config(text="繼續偵測", bg="#d97706")
             self.badge.config(text="已暫停 (AWS/關門:關)", bg="#78350f", fg="#fef3c7")
             self.detail_v.set("偵測已暫停（AWS 與自動關門已同步關閉）")
+        self._refresh_status_badges()
+
+    def _build_status_snapshot(self) -> StatusSnapshot:
+        dec = self.adv_ctrl.last_decision
+        flags = self._live_flags
+        return StatusSnapshot(
+            monitoring=self.monitoring,
+            auto_drive=self.auto_drive,
+            auto_limit=self.auto_limit,
+            throttle_mode=self.throttle_mode,
+            has_red=bool(flags["has_red"]),
+            red_hold=bool(flags["red_hold"]),
+            stop_mark=bool(flags["stop_mark"]),
+            at_plat=bool(flags["at_plat"]),
+            arr_act=bool(flags["arr_act"]),
+            arr_mi=flags["arr_mi"],
+            is_pass_station=self._is_pass_station,
+            creep_active=self._creep_active,
+            door_prompt_seen=self.door_prompt_seen,
+            aws_trig=self.aws_trig,
+            yellow_limit=self.last_yel_lim,
+            sig_cap=flags["sig_cap"],
+            ato_regime=dec.regime if dec is not None else None,
+            key_busy=bool(self.key_busy or self.adv_ctrl.busy),
+        )
+
+    def _on_badge_bar_resize(self, event):
+        new_w = max(240, int(event.width))
+        if abs(new_w - self._badge_wrap_w) >= 24:
+            self._badge_wrap_w = new_w
+            self._render_status_badges(self._rendered_badges, force=True)
+
+    def _render_status_badges(self, badges: tuple[StatusBadge, ...], force: bool = False):
+        if not force and badges == self._rendered_badges:
+            return
+        self._rendered_badges = badges
+        for child in self.badge_bar.winfo_children():
+            child.destroy()
+
+        card_bg = "#1e2430"
+        max_w = max(self._badge_wrap_w, self.badge_bar.winfo_width(), WIN_W - 64)
+        row_frame = tk.Frame(self.badge_bar, bg=card_bg)
+        row_frame.pack(fill=tk.X, anchor="w")
+        used_w = 0
+
+        for b in badges:
+            # Estimate pill width (CJK chars ~14px, ASCII ~8px, plus padding & margin)
+            est_w = sum(14 if ord(ch) > 127 else 8 for ch in b.text) + 22
+            if used_w > 0 and (used_w + est_w) > max_w:
+                row_frame = tk.Frame(self.badge_bar, bg=card_bg)
+                row_frame.pack(fill=tk.X, anchor="w", pady=(3, 0))
+                used_w = 0
+            tk.Label(
+                row_frame,
+                text=b.text,
+                font=(UI_FONT, 8, "bold"),
+                bg=b.bg,
+                fg=b.fg,
+                padx=8,
+                pady=2,
+            ).pack(side=tk.LEFT, padx=(0, 5))
+            used_w += est_w
+
+    def _refresh_status_badges(self):
+        self._render_status_badges(compute_status_badges(self._build_status_snapshot()))
+
+    def _log_status(self, message: str, level: str | None = None):
+        changed, updated_last = self._status_log.append(message, level=level)
+        if not changed:
+            return
+        entry = self._status_log.entries[-1]
+        at_bottom = self.status_log_text.yview()[1] >= 0.99
+        self.status_log_text.configure(state=tk.NORMAL)
+        if updated_last and self.status_log_text.get("1.0", "end-1c"):
+            self.status_log_text.delete("end-2l", "end-1l")
+        self.status_log_text.insert(tk.END, entry.format() + "\n", entry.level)
+        line_count = int(self.status_log_text.index("end-1c").split(".")[0]) - 1
+        overflow = line_count - self._status_log.max_entries
+        if overflow > 0:
+            self.status_log_text.delete("1.0", f"{overflow + 1}.0")
+        self.status_log_text.configure(state=tk.DISABLED)
+        if at_bottom:
+            self.status_log_text.see(tk.END)
+
+    def _clear_status_log(self):
+        self._status_log.clear()
+        self.status_log_text.configure(state=tk.NORMAL)
+        self.status_log_text.delete("1.0", tk.END)
+        self.status_log_text.configure(state=tk.DISABLED)
 
     def _ui(self, **kw):
         mapping = {
@@ -539,14 +696,20 @@ class BRMonitorApp:
             "nxt": self.next_v,
             "sig": self.sig_v,
             "det": self.detail_v,
-            "alt": self.alert_v,
             "hdl": self.handle_v,
         }
 
         def apply():
+            alt = kw.get("alt")
+            alt_level = kw.get("alt_level")
+            badges = kw.get("badges")
             for k, v in kw.items():
                 if v is not None and k in mapping:
                     mapping[k].set(v)
+            if alt is not None:
+                self._log_status(alt, level=alt_level)
+            if badges is not None:
+                self._render_status_badges(badges)
 
         if not self.stop_ev.is_set():
             self.root.after(0, apply)
@@ -565,10 +728,14 @@ class BRMonitorApp:
             "median_filter": rp.ocr_median_filter,
         }
 
+    def _active_regions(self):
+        return self.region_profile.regions_for_control_mode(self.train_profile.control_mode)
+
     def _read_speed(self, sct, now, frame=None):
         def _do():
             rp = self.region_profile
-            img = grab_rgb(sct, rp.regions["now_speed"], frame=frame)
+            regs = self._active_regions()
+            img = grab_rgb(sct, regs["now_speed"], frame=frame)
             kw = self._ocr_kwargs()
             val, raw = ocr_speed_digits(
                 img,
@@ -612,7 +779,7 @@ class BRMonitorApp:
 
     def _read_arrsta(self, sct, now, frame=None, is_pass=False):
         def _do():
-            raw = grab_dist_ocr(sct, self.region_profile.regions["arrsta"], frame=frame)
+            raw = grab_dist_ocr(sct, self._active_regions()["arrsta"], frame=frame)
             norm = " ".join(raw.lower().replace(",", ".").replace(";", ".").replace(":", ".").split())
             at_plat = bool(re.search(r"\b(?:at\s*platform|platform)\b", norm))
             arr_mi, dist_lbl = parse_arrsta_dist(norm)
@@ -730,7 +897,7 @@ class BRMonitorApp:
 
         def _read_spd_lim():
             rp = self.region_profile
-            s_img = grab_rgb(sct, rp.regions["speed_limit"], frame=frame)
+            s_img = grab_rgb(sct, self._active_regions()["speed_limit"], frame=frame)
             kw = self._ocr_kwargs()
             raw_n, _ = ocr_speed_digits(
                 s_img,
@@ -744,7 +911,7 @@ class BRMonitorApp:
             ocr_lim = raw_n if (raw_n is not None and MIN_LIMIT <= raw_n <= MAX_LIMIT) else None
             return raw_n, is_yel, ocr_lim
 
-        lim_read = self._poll("speed_limit", now, _read_spd_lim)
+        lim_read = self._poll("speed_limit", now, _read_spd_lim, interval=SPEED_LIMIT_READ_INTERVAL)
         if lim_read is not None:
             raw_n, raw_yel, raw_lim = lim_read
             ocr_lim, is_yel = self._lim_debouncer.update(raw_lim, raw_yel)
@@ -888,11 +1055,8 @@ class BRMonitorApp:
             or (at_plat and (is_stopped or self.door_prompt_seen))
         )
 
-        # If already at the platform but stop mark is temporarily unreadable, crawl gently
-        # rather than slamming emergency brakes at the start of the platform.
+        # Platform creep curve inside ATOController caps and decays target speed when at_plat=True.
         eff_target = lim["target"]
-        if at_plat and stop_dist_m is None and not force_stop:
-            eff_target = 15 if eff_target is None else min(eff_target, 15)
 
         if force_stop:
             eff_no_accel = True
@@ -913,6 +1077,11 @@ class BRMonitorApp:
         )
         dec = self.adv_ctrl.last_decision
         regime_tag = f" [{dec.regime}]" if dec is not None else ""
+        shown_tgt = (
+            int(round(dec.v_ref_mph))
+            if (dec is not None and dec.v_ref_mph is not None)
+            else lim["target"]
+        )
 
         def _worker():
             moved = self.adv_ctrl.apply_target_position(desired, stop_ev=self.stop_ev)
@@ -920,7 +1089,7 @@ class BRMonitorApp:
             if moved:
                 self._ui(
                     hdl=f"Handle: {hdl}",
-                    alt=f"進階油門（{self.train_profile.name}）{regime_tag}：現速 {spd} -> 目標 {lim['target']}，手柄調整至 {hdl}",
+                    alt=f"進階油門（{self.train_profile.name}）{regime_tag}：現速 {spd} -> 目標 {shown_tgt}，手柄調整至 {hdl}",
                 )
             else:
                 self._ui(hdl=f"Handle: {hdl}")
@@ -941,7 +1110,7 @@ class BRMonitorApp:
         try:
             capturer.open()
         except Exception as e:
-            self._ui(det=f"畫面擷取啟動失敗：{e}")
+            self._ui(det=f"畫面擷取啟動失敗：{e}", alt=f"畫面擷取啟動失敗：{e}", alt_level="error")
             return
 
         try:
@@ -961,7 +1130,7 @@ class BRMonitorApp:
                         with self.lock:
                             self._latest_frame = frame
                         rp = self.region_profile
-                        regs = rp.regions
+                        regs = self._active_regions()
                         okw = self._ocr_kwargs()
                         inv_txt = rp.ocr_border > 0
 
@@ -972,7 +1141,27 @@ class BRMonitorApp:
                                 self.key_busy_since = 0.0
                                 self.last_act_t = now
 
-                        if "throttle_gauge" in regs:
+                        if self.train_profile.control_mode == "two_handle":
+                            brake_box = regs.get("brake_gauge") or regs.get("throttle_gauge")
+                            power_box = regs.get("power_gauge")
+                            b_pos = (
+                                read_two_handle_brake_bar(
+                                    grab_rgb(sct, brake_box, frame=frame),
+                                    brake_notches=self.train_profile.brake_notches,
+                                )
+                                if brake_box is not None
+                                else None
+                            )
+                            p_pos = (
+                                read_two_handle_power_bar(grab_rgb(sct, power_box, frame=frame))
+                                if power_box is not None
+                                else None
+                            )
+                            if p_pos is not None or b_pos is not None:
+                                self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos)
+                                if self.throttle_mode == "advanced":
+                                    self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                        elif "throttle_gauge" in regs:
                             g_pos = read_throttle_bar(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
                             if g_pos is not None:
                                 self.adv_ctrl.sync_from_gauge(g_pos)
@@ -1146,11 +1335,21 @@ class BRMonitorApp:
                             sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots,
                             plat_cap, plat_tag, frame=frame, stop_mark=stop_mark,
                         )
+                        self._live_flags = {
+                            "has_red": bool(lim["has_red"]),
+                            "red_hold": bool(lim["red_hold"]),
+                            "stop_mark": bool(stop_mark),
+                            "at_plat": bool(at_plat),
+                            "arr_act": bool(arr_act),
+                            "arr_mi": arr_mi,
+                            "sig_cap": lim["sig_cap"],
+                        }
                         self._ui(
                             now=now_disp if spd_ok else None,
                             spd=lim["disp"],
                             nxt=nxt_disp if arr_ok else None,
                             sig=sig_disp if dist_read is not None else None,
+                            badges=compute_status_badges(self._build_status_snapshot()),
                         )
 
                         red_started = arr_started = plat_started = False
@@ -1262,7 +1461,7 @@ class BRMonitorApp:
                                     creep_forward=self._creep_active,
                                 )
                         else:
-                            if not red_started and not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > lim["target"]:
+                            if not red_started and not plat_started and not lim["red_hold"] and plat_cap is not None and lim["target"] is not None and spd is not None and spd > (lim["target"] + OVERSPEED_BRAKE_MARGIN_MPH):
                                 fkey = f"{lim['low_tag']}:{lim['target']}"
                                 with self.lock:
                                     can_run = not self.key_busy and (fkey != self.last_arr_key or (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN * 1.5) and (now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN
@@ -1307,7 +1506,7 @@ class BRMonitorApp:
                                         cooldown_ok = fast_accel_trigger or ((now - self.last_act_t) >= SPEED_CHANGE_COOLDOWN)
                                         if not near_tgt_skip and not ((not zero_spd_now and self.key_busy) or ramping_under or handled) and self.cand_cnt >= min_r and cooldown_ok:
                                             close_stop_mark = stop_mark and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 45.0)
-                                            if spd > tgt:
+                                            if (tgt == 0 and spd > 0) or (tgt > 0 and spd > tgt + OVERSPEED_BRAKE_MARGIN_MPH):
                                                 act_k = BRAKE_KEY
                                             elif spd < tgt and not self.limit_init_adj and (door_closed_now or (not close_stop_mark and (fast_accel_trigger or (not arr_act and not no_accel)))) and not lim["has_red"] and not (lim["force_45"] and spd >= 45):
                                                 act_k = ACCEL_KEY
@@ -1401,7 +1600,7 @@ class BRMonitorApp:
                                 det=f"等待畫面出現 Depart...（持續偵測 Current 時間：{c_hms}）" if c_hms else "等待畫面出現 Depart...",
                             )
                     except Exception as e:
-                        self._ui(det=f"讀取錯誤：{e}")
+                        self._ui(det=f"讀取錯誤：{e}", alt=f"讀取錯誤：{e}", alt_level="error")
                     time.sleep(LOOP_SLEEP)
         finally:
             capturer.close()

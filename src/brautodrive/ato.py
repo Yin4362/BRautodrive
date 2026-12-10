@@ -44,6 +44,10 @@ class ATOParams:
     stop_mark_margin_m: float = 1.5  # Tight buffer when signal shows stop mark / buffer stop (m)
     speed_buffer_mph: float = 1.5 # ATO speed margin below civil/signal ceiling (mph)
     plat_entry_speed_mph: float = 25.0  # Target speed at platform start before stop mark appears
+    plat_in_start_mph: float = 20.0     # Initial target speed cap upon entering platform
+    plat_creep_min_mph: float = 5.0     # Floor of in-platform decreasing creep curve
+    plat_creep_decay_mph_per_s: float = 1.0   # Time decay of in-platform target speed (mph/s)
+    plat_creep_decay_mph_per_m: float = 0.10  # Distance decay of in-platform target speed (mph/m)
     a_signal_approach: float = 0.55     # Comfortable decel (m/s^2) for distant yellow/YY signals
 
     # Davis running resistance specific deceleration: r_b(v) = davis_a + davis_b*v + davis_c*v^2 (m/s^2)
@@ -60,6 +64,7 @@ class ATOParams:
     # Pontryagin coasting band near cruise target (m/s)
     coast_under_mps: float = 0.75 # ~1.7 mph under target -> coast
     coast_over_mps: float = 0.45  # ~1.0 mph over target -> coast
+    overspeed_brake_margin_mph: float = 5.0  # Ignore small overspeed <= target + 5 mph (coast, no brake)
 
     # Acceleration estimator smoothing
     accel_alpha: float = 0.35
@@ -317,6 +322,8 @@ class ATOController:
         self._last_v_change_t: Optional[float] = None
         self.a_hat: float = 0.0
         self._integral: float = 0.0
+        self._plat_entered_t: Optional[float] = None
+        self._plat_dist_m: float = 0.0
         self.last_decision: Optional[ATODecision] = None
 
     def reset(self) -> None:
@@ -325,6 +332,8 @@ class ATOController:
         self._last_v_change_t = None
         self.a_hat = 0.0
         self._integral = 0.0
+        self._plat_entered_t = None
+        self._plat_dist_m = 0.0
         self.last_decision = None
 
     def _update_accel_estimate(self, v_mps: float, now_t: float) -> float:
@@ -409,6 +418,10 @@ class ATOController:
                 stop_mark_margin_m=p.stop_mark_margin_m,
                 speed_buffer_mph=p.speed_buffer_mph,
                 plat_entry_speed_mph=p.plat_entry_speed_mph,
+                plat_in_start_mph=p.plat_in_start_mph,
+                plat_creep_min_mph=p.plat_creep_min_mph,
+                plat_creep_decay_mph_per_s=p.plat_creep_decay_mph_per_s,
+                plat_creep_decay_mph_per_m=p.plat_creep_decay_mph_per_m,
                 a_signal_approach=p.a_signal_approach,
                 davis_a=p.davis_a,
                 davis_b=p.davis_b,
@@ -419,6 +432,7 @@ class ATOController:
                 i_clamp=p.i_clamp,
                 coast_under_mps=p.coast_under_mps,
                 coast_over_mps=p.coast_over_mps,
+                overspeed_brake_margin_mph=p.overspeed_brake_margin_mph,
                 accel_alpha=p.accel_alpha,
                 accel_stale_sec=p.accel_stale_sec,
                 hold_brake_pos=p.hold_brake_pos,
@@ -503,7 +517,9 @@ class ATOController:
 
         # Compute SSEM speed ceiling (subtract small ATO buffer unless target is 0)
         v_ceil_mps: Optional[float] = None
+        eff_limit_mph: Optional[float] = None
         if target_speed_mph is not None:
+            eff_limit_mph = max(0.0, float(target_speed_mph))
             if target_speed_mph <= 0:
                 v_ceil_mps = 0.0
             else:
@@ -523,6 +539,29 @@ class ATOController:
             )
             v_entry_mps = v_entry_mph * MPH_TO_MPS
             v_ceil_mps = v_entry_mps if v_ceil_mps is None else min(v_ceil_mps, v_entry_mps)
+            eff_limit_mph = v_entry_mph if eff_limit_mph is None else min(eff_limit_mph, v_entry_mph)
+
+        # In-platform decreasing creep curve: once already in the platform, smoothly decay
+        # the target speed ceiling from plat_in_start_mph down to plat_creep_min_mph so the
+        # train never sticks to a high line-speed target while rolling down the platform.
+        if at_plat:
+            if self._plat_entered_t is None:
+                self._plat_entered_t = now_t
+                self._plat_dist_m = 0.0
+            else:
+                self._plat_dist_m += v_mps * dt
+            elapsed_plat_s = max(0.0, now_t - self._plat_entered_t)
+            decay_mph = max(
+                elapsed_plat_s * p.plat_creep_decay_mph_per_s,
+                self._plat_dist_m * p.plat_creep_decay_mph_per_m,
+            )
+            v_plat_creep_mph = max(p.plat_creep_min_mph, p.plat_in_start_mph - decay_mph)
+            v_plat_creep_mps = v_plat_creep_mph * MPH_TO_MPS
+            v_ceil_mps = v_plat_creep_mps if v_ceil_mps is None else min(v_ceil_mps, v_plat_creep_mps)
+            eff_limit_mph = v_plat_creep_mph if eff_limit_mph is None else min(eff_limit_mph, v_plat_creep_mph)
+        else:
+            self._plat_entered_t = None
+            self._plat_dist_m = 0.0
 
         # Combine civil/signal ceiling with distance braking envelope
         if v_ceil_mps is not None and v_env_mps is not None:
@@ -552,12 +591,28 @@ class ATOController:
 
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
-        # Pontryagin coasting regime: near cruise setpoint and not on a stopping curve
+        # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit);
+        # coast and let running resistance bleed speed off unless on a stopping curve or in platform.
+        within_overspeed_tol = (
+            not on_brake_curve
+            and not force_stop
+            and not at_plat
+            and eff_limit_mph is not None
+            and eff_limit_mph > 0.0
+            and now_speed_mph <= (eff_limit_mph + p.overspeed_brake_margin_mph)
+        )
+
+        # Pontryagin coasting regime: near cruise setpoint or within small overspeed tolerance
         if (
             not on_brake_curve
             and not force_stop
-            and (-p.coast_over_mps <= err_v <= p.coast_under_mps)
-            and not (err_v < -0.2 and spd_change_dir > 0)
+            and (
+                (err_v <= 0.0 and within_overspeed_tol)
+                or (
+                    (-p.coast_over_mps <= err_v <= p.coast_under_mps)
+                    and not (err_v < -0.2 and spd_change_dir > 0)
+                )
+            )
         ):
             self._integral *= 0.7  # Bleed integral gently while coasting
             dec = ATODecision(
@@ -607,14 +662,18 @@ class ATOController:
                 else:
                     regime = "tract" if err_v > 1.5 else "cruise"
         else:
-            # Natural drag assists braking, so net brake effort needed is |a_cmd| - drag
-            brake_decel_needed = max(0.0, -a_cmd - drag)
-            u = -_clamp(brake_decel_needed / max(0.2, eff_max_brake), 0.0, 1.0)
-            if abs(u) < 0.08 and not on_brake_curve:
+            if within_overspeed_tol:
                 u = 0.0
                 regime = "coast"
             else:
-                regime = "flare" if (on_brake_curve and in_flare) else "brake"
+                # Natural drag assists braking, so net brake effort needed is |a_cmd| - drag
+                brake_decel_needed = max(0.0, -a_cmd - drag)
+                u = -_clamp(brake_decel_needed / max(0.2, eff_max_brake), 0.0, 1.0)
+                if abs(u) < 0.08 and not on_brake_curve:
+                    u = 0.0
+                    regime = "coast"
+                else:
+                    regime = "flare" if (on_brake_curve and in_flare) else "brake"
 
         dec = ATODecision(
             handle=u,

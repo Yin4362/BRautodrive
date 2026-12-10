@@ -12,7 +12,21 @@
       "power_full_range_ms": 980,
       "brake_full_range_ms": 755,
       "power_delay_ms": 50,
-      "brake_delay_ms": 50
+      "brake_delay_ms": 50,
+      "brake_curve": {
+        "low": {
+          "a_max": 1.3362,
+          "samples": 28
+        },
+        "mid": {
+          "a_max": 0.6501,
+          "samples": 24
+        },
+        "high": {
+          "a_max": 0.6085,
+          "samples": 4
+        }
+      }
     },
     {
       "id": "class_350",
@@ -56,7 +70,7 @@
     {
       "id": "class_90",
       "name": "Class 90",
-      "control_mode": "combined",
+      "control_mode": "two_handle",
       "power_notches": 7,
       "brake_notches": 8,
       "notched_power": true,
@@ -69,7 +83,7 @@
     {
       "id": "class_153",
       "name": "Class 142/150/153",
-      "control_mode": "combined",
+      "control_mode": "two_handle",
       "power_notches": 7,
       "brake_notches": 3,
       "notched_power": true,
@@ -108,10 +122,10 @@
     {
       "id": "class_321",
       "name": "Class 321",
-      "control_mode": "combined",
+      "control_mode": "two_handle",
       "power_notches": 4,
       "brake_notches": 3,
-      "notched_power": false,
+      "notched_power": true,
       "notched_brakes": true,
       "power_full_range_ms": 980,
       "brake_full_range_ms": 755,
@@ -140,6 +154,19 @@
           "samples": 30
         }
       }
+    },
+    {
+      "id": "class_43",
+      "name": "Class 43",
+      "control_mode": "two_handle",
+      "power_notches": 5,
+      "brake_notches": 6,
+      "notched_power": true,
+      "notched_brakes": true,
+      "power_full_range_ms": 980,
+      "brake_full_range_ms": 755,
+      "power_delay_ms": 50,
+      "brake_delay_ms": 50
     }
   ]
 }
