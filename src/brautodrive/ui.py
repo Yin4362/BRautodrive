@@ -1,5 +1,6 @@
 """Tkinter overlay UI and autopilot monitoring loop for BRautodrive."""
 
+from dataclasses import replace
 import re
 import sys
 import threading
@@ -57,6 +58,7 @@ from .controls import (
     round_step,
     test_door_aws,
 )
+from .goa4 import GoA4Controller
 from .input_backend import close_key_sender, get_key_sender
 from .ocr import (
     classify_remind_ui,
@@ -79,6 +81,7 @@ from .ocr import (
     read_two_handle_power_bar,
 )
 from .ocr_engine import RegionOCRCache
+from .pointer_backend import close_pointer_sender, get_pointer_sender
 from .profiles import (
     TrainProfile,
     load_region_profiles,
@@ -90,12 +93,17 @@ from .region_editor import RegionEditorWindow
 from .settings import (
     AppSettings,
     DEFAULT_ATO_START_HOTKEY,
+    GoA4Settings,
     MAX_WINDOW_ALPHA,
     MIN_WINDOW_ALPHA,
     SETTING_GROUPS,
     SETTING_SPECS,
+    SPECS_BY_KEY,
     VALID_DISPLAY_MODES,
+    VALID_FILTER_FALLBACKS,
+    VALID_GOA4_POLICIES,
     VALID_GOA_MODES,
+    VALID_SERVICE_TYPES,
     load_app_settings,
     save_app_settings,
     validate_setting_value,
@@ -152,6 +160,10 @@ class BRMonitorApp:
         self._spd_jump_cand = None
         self._spd_jump_streak = 0
         self._last_idle_alert_key = None
+        self._last_raw_spd_ok = False
+        self._last_start_engines_t = 0.0
+        self._last_pantograph_t = 0.0
+        self._last_battery_t = 0.0
         self.spd_change_dir = self.zero_streak = self.cand_cnt = self.same_spd_cnt = self.arr_streak = self.spd_change_streak = 0
         self.last_act_t = self.last_sig_save_t = self.last_spd_change_t = self.key_busy_since = 0.0
         self.read_times = {}
@@ -169,6 +181,7 @@ class BRMonitorApp:
         self.display_mode = self.app_settings.display_mode
         self.window_alpha = self.app_settings.window_alpha
         self.goa_ctrl = GoADepartureController(self.app_settings.goa_mode)
+        self.goa4_ctrl = GoA4Controller(self.app_settings.goa4, get_pointer_sender())
         self.throttle_mode = "arcade"  # "arcade" or "advanced"
         self.adv_ctrl = AdvancedThrottleController(
             self.train_profile,
@@ -618,6 +631,8 @@ class BRMonitorApp:
                 f"已切換至 GoA2（手動開關車門，出發須按 ATO START 或 {self.app_settings.ato_start_hotkey}）",
                 level="action",
             )
+        elif parsed == GoAMode.GOA4:
+            self._log_status("已切換至 GoA4（全自動開關車門、路線延續與自動發車）", level="action")
         else:
             self._log_status("已切換至 GoA3（自動開關車門與自動發車）", level="action")
         self._push_cab_telemetry(force=True)
@@ -688,6 +703,7 @@ class BRMonitorApp:
             auto_limit=self.auto_limit,
             throttle_mode=self.throttle_mode,
             goa_mode=self.goa_ctrl.mode,
+            goa4_state=self.goa4_ctrl.state,
             ready_to_depart=self.goa_ctrl.ready_to_depart,
             ato_start_hotkey=self.app_settings.ato_start_hotkey,
             depart_hm=self._last_target_hm,
@@ -733,9 +749,16 @@ class BRMonitorApp:
         self.app_settings = settings
         self.adv_ctrl.set_ato_params(settings.to_ato_params())
         self.goa_ctrl.set_mode(settings.goa_mode)
+        self.goa4_ctrl.update_settings(settings.goa4)
         self._apply_window_alpha(settings.window_alpha)
         if hasattr(self, "_goa_var"):
             self._goa_var.set(settings.goa_mode)
+        if self._popout_win is not None:
+            try:
+                if self._popout_win.winfo_exists():
+                    self._popout_win.set_goa_mode(settings.goa_mode)
+            except tk.TclError:
+                pass
         if hasattr(self, "_alpha_var"):
             self._alpha_var.set(round(settings.window_alpha * 100))
         if hasattr(self, "_hotkey_listener"):
@@ -847,7 +870,7 @@ class BRMonitorApp:
 
         tk.Label(disp_tab, text="自動化等級 (goa_mode)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=6)
         ttk.Combobox(disp_tab, textvariable=goa_mode_v, values=list(VALID_GOA_MODES), state="readonly", width=14).grid(row=1, column=1, sticky="w", pady=6)
-        tk.Label(disp_tab, text="GoA2=手動開關門+ATO START出發；GoA3=全自動", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=1, column=2, sticky="w", padx=(10, 0))
+        tk.Label(disp_tab, text="GoA2=手動開關門+ATO START出發；GoA3=自動開關門；GoA4=自動接續路線", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=1, column=2, sticky="w", padx=(10, 0))
 
         tk.Label(disp_tab, text="視窗透明度 (window_alpha)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=2, column=0, sticky="w", padx=(0, 10), pady=6)
         tk.Entry(disp_tab, textvariable=alpha_v, width=14, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=2, column=1, sticky="w", pady=6, ipady=3)
@@ -856,6 +879,100 @@ class BRMonitorApp:
         tk.Label(disp_tab, text="ATO START 熱鍵 (ato_start_hotkey)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=3, column=0, sticky="w", padx=(0, 10), pady=6)
         tk.Entry(disp_tab, textvariable=hotkey_v, width=14, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=3, column=1, sticky="w", pady=6, ipady=3)
         tk.Label(disp_tab, text="預設 LAlt+RAlt（以 + 串接多鍵同時按下）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
+
+        # GoA4 Route tab
+        goa4_tab = tk.Frame(nb, bg=card, padx=12, pady=10)
+        nb.add(goa4_tab, text="GoA4 路線 (GoA4)")
+        goa4_tab.columnconfigure(1, weight=1)
+        g4 = self.app_settings.goa4
+        goa4_reset_flag = [False]
+
+        goa4_policy_v = tk.StringVar(value=g4.policy)
+        goa4_svc_vars: dict[str, tk.BooleanVar] = {
+            st: tk.BooleanVar(value=(st in g4.service_types)) for st in VALID_SERVICE_TYPES
+        }
+        goa4_allowed_v = tk.StringVar(value=", ".join(g4.allowed_destinations))
+        goa4_excluded_v = tk.StringVar(value=", ".join(g4.excluded_destinations))
+        goa4_spread_v = tk.BooleanVar(value=bool(g4.spread_mode))
+        goa4_min_dur_v = tk.StringVar(value="" if g4.min_duration_mins is None else str(g4.min_duration_mins))
+        goa4_max_dur_v = tk.StringVar(value="" if g4.max_duration_mins is None else str(g4.max_duration_mins))
+        goa4_min_stops_v = tk.StringVar(value="" if g4.min_stops is None else str(g4.min_stops))
+        goa4_max_stops_v = tk.StringVar(value="" if g4.max_stops is None else str(g4.max_stops))
+        goa4_fallback_v = tk.StringVar(value=g4.filter_fallback)
+        goa4_scrolls_v = tk.StringVar(value=str(g4.max_scrolls))
+
+        tk.Label(goa4_tab, text="選路策略 (policy)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Combobox(goa4_tab, textvariable=goa4_policy_v, values=list(VALID_GOA4_POLICIES), state="readonly", width=16).grid(row=0, column=1, sticky="w", pady=4)
+        tk.Label(goa4_tab, text="coins_per_min / highest_coins / shortest / random", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=0, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="允許車種 (service_types)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=4)
+        svc_frame = tk.Frame(goa4_tab, bg=card)
+        svc_frame.grid(row=1, column=1, columnspan=2, sticky="w", pady=4)
+        svc_labels = {
+            "ECS": "ECS (E)",
+            "Intercity": "Intercity (I)",
+            "Semifast": "Semifast (S)",
+            "Regional": "Regional (R)",
+            "Shuttle": "Shuttle (S)",
+        }
+        for st in VALID_SERVICE_TYPES:
+            tk.Checkbutton(
+                svc_frame,
+                text=svc_labels.get(st, st),
+                variable=goa4_svc_vars[st],
+                bg=card,
+                fg=fg,
+                selectcolor="#0f172a",
+                activebackground=card,
+                activeforeground=fg,
+                font=(UI_FONT, 8),
+            ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Label(svc_frame, text="（全不勾=不限）", font=(UI_FONT, 8), bg=card, fg=mut).pack(side=tk.LEFT)
+
+        tk.Label(goa4_tab, text="白名單目的地 (allowed)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=2, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_allowed_v, width=28, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=2, column=1, sticky="ew", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="逗號分隔，例如 Pencarn, Cuffley", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=2, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="黑名單目的地 (excluded)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=3, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_excluded_v, width=28, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=3, column=1, sticky="ew", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="逗號分隔，永不選擇的終點站", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="點對點輪巡 (spread_mode)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=4, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Checkbutton(
+            goa4_tab,
+            text="優先選擇造訪次數最少的目的地",
+            variable=goa4_spread_v,
+            bg=card,
+            fg=fg,
+            selectcolor="#0f172a",
+            activebackground=card,
+            activeforeground=fg,
+            font=(UI_FONT, 9),
+        ).grid(row=4, column=1, columnspan=2, sticky="w", pady=4)
+
+        tk.Label(goa4_tab, text="車程限制 (min / max 分鐘)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=5, column=0, sticky="w", padx=(0, 10), pady=4)
+        dur_frame = tk.Frame(goa4_tab, bg=card)
+        dur_frame.grid(row=5, column=1, sticky="w", pady=4)
+        tk.Entry(dur_frame, textvariable=goa4_min_dur_v, width=7, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).pack(side=tk.LEFT, ipady=3)
+        tk.Label(dur_frame, text=" ~ ", font=(MONO_FONT, 9), bg=card, fg=mut).pack(side=tk.LEFT)
+        tk.Entry(dur_frame, textvariable=goa4_max_dur_v, width=7, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).pack(side=tk.LEFT, ipady=3)
+        tk.Label(goa4_tab, text="留空表示不限制（非負整數）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=5, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="停站數限制 (min / max 站)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=6, column=0, sticky="w", padx=(0, 10), pady=4)
+        stops_frame = tk.Frame(goa4_tab, bg=card)
+        stops_frame.grid(row=6, column=1, sticky="w", pady=4)
+        tk.Entry(stops_frame, textvariable=goa4_min_stops_v, width=7, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).pack(side=tk.LEFT, ipady=3)
+        tk.Label(stops_frame, text=" ~ ", font=(MONO_FONT, 9), bg=card, fg=mut).pack(side=tk.LEFT)
+        tk.Entry(stops_frame, textvariable=goa4_max_stops_v, width=7, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).pack(side=tk.LEFT, ipady=3)
+        tk.Label(goa4_tab, text="留空表示不限制（非負整數）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=6, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="無符合路線時 (filter_fallback)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=7, column=0, sticky="w", padx=(0, 10), pady=4)
+        ttk.Combobox(goa4_tab, textvariable=goa4_fallback_v, values=list(VALID_FILTER_FALLBACKS), state="readonly", width=12).grid(row=7, column=1, sticky="w", pady=4)
+        tk.Label(goa4_tab, text="relax=逐層放寬條件；stop=暫停等待手動操作", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=7, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="清單最大捲動次數 (max_scrolls)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=8, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_scrolls_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=8, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="範圍 [0..10]，0 表示僅從目前可見卡片挑選", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=8, column=2, sticky="w", padx=(10, 0))
 
         err_v = tk.StringVar(value="")
         tk.Label(dlg, textvariable=err_v, font=(UI_FONT, 9), bg=bg, fg="#f87171", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 4))
@@ -868,7 +985,33 @@ class BRMonitorApp:
             goa_mode_v.set(defaults.goa_mode)
             alpha_v.set(f"{defaults.window_alpha:.2f}")
             hotkey_v.set(defaults.ato_start_hotkey)
+            g4_def = defaults.goa4
+            goa4_policy_v.set(g4_def.policy)
+            for st, bv in goa4_svc_vars.items():
+                bv.set(st in g4_def.service_types)
+            goa4_allowed_v.set(", ".join(g4_def.allowed_destinations))
+            goa4_excluded_v.set(", ".join(g4_def.excluded_destinations))
+            goa4_spread_v.set(bool(g4_def.spread_mode))
+            goa4_min_dur_v.set("" if g4_def.min_duration_mins is None else str(g4_def.min_duration_mins))
+            goa4_max_dur_v.set("" if g4_def.max_duration_mins is None else str(g4_def.max_duration_mins))
+            goa4_min_stops_v.set("" if g4_def.min_stops is None else str(g4_def.min_stops))
+            goa4_max_stops_v.set("" if g4_def.max_stops is None else str(g4_def.max_stops))
+            goa4_fallback_v.set(g4_def.filter_fallback)
+            goa4_scrolls_v.set(str(g4_def.max_scrolls))
+            goa4_reset_flag[0] = True
             err_v.set("已填入預設值，請點選「套用並儲存」生效")
+
+        def _parse_opt_nonneg_int_field(raw: str, label: str) -> tuple[int | None, str | None]:
+            s = raw.strip()
+            if not s:
+                return None, None
+            try:
+                v = int(s)
+                if v < 0:
+                    raise ValueError
+                return v, None
+            except ValueError:
+                return None, f"{label} 必須為非負整數或留空"
 
         def _save_and_apply():
             parsed: dict[str, object] = {}
@@ -886,11 +1029,65 @@ class BRMonitorApp:
             except ValueError:
                 err_v.set(f"視窗透明度必須介於 {MIN_WINDOW_ALPHA:g} 與 {MAX_WINDOW_ALPHA:g} 之間")
                 return
+
+            min_dur, err = _parse_opt_nonneg_int_field(goa4_min_dur_v.get(), "最短車程")
+            if err is not None:
+                err_v.set(err)
+                return
+            max_dur, err = _parse_opt_nonneg_int_field(goa4_max_dur_v.get(), "最長車程")
+            if err is not None:
+                err_v.set(err)
+                return
+            if min_dur is not None and max_dur is not None and min_dur > max_dur:
+                err_v.set("最短車程不可大於最長車程")
+                return
+            min_stops, err = _parse_opt_nonneg_int_field(goa4_min_stops_v.get(), "最少停站數")
+            if err is not None:
+                err_v.set(err)
+                return
+            max_stops, err = _parse_opt_nonneg_int_field(goa4_max_stops_v.get(), "最多停站數")
+            if err is not None:
+                err_v.set(err)
+                return
+            if min_stops is not None and max_stops is not None and min_stops > max_stops:
+                err_v.set("最少停站數不可大於最多停站數")
+                return
+            try:
+                max_scrolls = int(goa4_scrolls_v.get().strip())
+                if not (0 <= max_scrolls <= 10):
+                    raise ValueError
+            except ValueError:
+                err_v.set("清單最大捲動次數必須介於 0 與 10 之間")
+                return
+
             hk = hotkey_v.get().strip() or DEFAULT_ATO_START_HOTKEY
             parsed["display_mode"] = disp_mode_v.get()
             parsed["goa_mode"] = goa_mode_v.get()
             parsed["window_alpha"] = a_val
             parsed["ato_start_hotkey"] = hk
+
+            goa4_base = GoA4Settings().to_dict() if goa4_reset_flag[0] else self.app_settings.goa4.to_dict()
+            goa4_base.update(
+                {
+                    "policy": goa4_policy_v.get(),
+                    "service_types": [st for st in VALID_SERVICE_TYPES if goa4_svc_vars[st].get()],
+                    "allowed_destinations": [
+                        s.strip() for s in re.split(r"[,，]", goa4_allowed_v.get()) if s.strip()
+                    ],
+                    "excluded_destinations": [
+                        s.strip() for s in re.split(r"[,，]", goa4_excluded_v.get()) if s.strip()
+                    ],
+                    "spread_mode": bool(goa4_spread_v.get()),
+                    "min_duration_mins": min_dur,
+                    "max_duration_mins": max_dur,
+                    "min_stops": min_stops,
+                    "max_stops": max_stops,
+                    "filter_fallback": goa4_fallback_v.get(),
+                    "max_scrolls": max_scrolls,
+                }
+            )
+            parsed["goa4"] = goa4_base
+
             new_settings = AppSettings.from_dict(parsed)
             self._apply_settings(new_settings)
             _close_dlg()
@@ -1151,6 +1348,67 @@ class BRMonitorApp:
             if clear_red:
                 self.red_braked = False
                 self.red_stopped_hold = False
+
+    def _reset_route_state(self) -> None:
+        """Reset door, platform, departure, and ATO state between routes."""
+        self.door_prompt_seen = False
+        self.open_doors_ready = False
+        self.open_doors_trig = False
+        self.doors_open = False
+        self.close_doors_ready = False
+        self.close_doors_trig = False
+        self.signal_bell_ready = False
+        self.signal_bell_trig = False
+        self.door_closed_trig = False
+        self.door_closed_fast_start = False
+        self.plat_braked = False
+        self.plat_t_done = False
+        self.plat_decel = False
+        self._has_depart = False
+        self._is_pass_station = False
+        self.notified_hm = None
+        self._stop_wait_since = 0.0
+        self._creep_active = False
+        self._creep_pulses = 0
+        self._last_stop_mark_m = None
+        self._last_stop_mark_t = 0.0
+        self._stop_mark_nodist_since = 0.0
+        self.last_yel_lim = None
+        self.saved_sig_lim = None
+        self.last_white_lim = None
+        self._lim_debouncer.reset()
+        self._last_lim_read = (None, False, None)
+        self.prev_spd = None
+        self._spd_jump_cand = None
+        self._spd_jump_streak = 0
+        self.aws_trig = False
+        self._last_sig_aspect = "UNKNOWN"
+        self._last_target_dist_m = None
+        self._last_idle_alert_key = None
+        self.read_times.clear()
+        self._reset_targets(clear_arr=True, clear_red=True)
+        self.goa_ctrl.reset()
+        self.adv_ctrl.reset_state()
+
+    def _apply_consist_stats(self, stats) -> None:
+        """Apply passively detected Consist Stats accel/brake to active ATO params."""
+        tract_spec = SPECS_BY_KEY["a_max_tract"]
+        brake_spec = SPECS_BY_KEY["a_max_brake"]
+        a_tract = max(tract_spec.min_val, min(tract_spec.max_val, float(stats.acceleration_mps2)))
+        a_brake = max(brake_spec.min_val, min(brake_spec.max_val, float(stats.braking_mps2)))
+        with self.adv_ctrl._lock:
+            self.adv_ctrl.ato.params = replace(
+                self.adv_ctrl.ato.params,
+                a_max_tract=a_tract,
+                a_max_brake=a_brake,
+            )
+        self._ui(
+            alt=(
+                f"已套用 Consist Stats 至 ATO："
+                f"極速 {stats.top_speed_mph} mph、"
+                f"牽引 {a_tract:.2f} m/s²、煞車 {a_brake:.2f} m/s²（{stats.coaches} 節）"
+            )
+        )
 
     def _toggle_limit(self):
         self.auto_limit = not self.auto_limit
@@ -1426,6 +1684,7 @@ class BRMonitorApp:
                 ),
                 now=now,
             )
+            self._last_raw_spd_ok = val is not None
             if val is not None and self.prev_spd is not None and abs(val - self.prev_spd) > MAX_SPD_JUMP:
                 # Reject single-frame OCR jump glitches, but unlock after 2 consistent
                 # readings so prev_spd can never permanently deadlock (e.g. stuck at 1 mph).
@@ -1959,6 +2218,20 @@ class BRMonitorApp:
                             else:
                                 self.aws_trig = False
 
+                            if self.goa_ctrl.auto_doors_enabled:
+                                if rflags.get("start_engines") and (now - self._last_start_engines_t) >= 4.0:
+                                    self._last_start_engines_t = now
+                                    threading.Thread(target=press_key, args=("o", 0.06), daemon=True).start()
+                                    self._ui(alt="remindUI 偵測到 Start Engines，已按 O 鍵啟動引擎")
+                                if rflags.get("raise_pantograph") and (now - self._last_pantograph_t) >= 4.0:
+                                    self._last_pantograph_t = now
+                                    threading.Thread(target=press_key, args=("p", 0.06), daemon=True).start()
+                                    self._ui(alt="remindUI 偵測到 Pantograph，已按 P 鍵升弓")
+                                if rflags.get("enable_battery") and (now - self._last_battery_t) >= 4.0:
+                                    self._last_battery_t = now
+                                    threading.Thread(target=press_key, args=("9", 0.06), daemon=True).start()
+                                    self._ui(alt="remindUI 偵測到 Battery，已按 9 鍵開啟電池")
+
                             if rflags["door_closed"]:
                                 self.open_doors_ready = False
                                 self.open_doors_trig = False
@@ -2192,23 +2465,50 @@ class BRMonitorApp:
                         has_red=bool(lim["has_red"]),
                         red_hold=bool(lim["red_hold"]),
                     )
-                    if lim["has_red"]:
-                        self._last_sig_aspect = "RED"
-                    elif y_dots >= 2:
-                        self._last_sig_aspect = "YY"
-                    elif y_dots >= 1:
-                        self._last_sig_aspect = "Y"
-                    elif g_dots >= 1:
-                        self._last_sig_aspect = "GREEN"
-                    else:
-                        self._last_sig_aspect = "UNKNOWN"
 
-                    dist_cands = []
-                    if dist_mi is not None and dist_mi >= 0.0:
-                        dist_cands.append(dist_mi * METERS_PER_MILE)
-                    if arr_act and arr_mi is not None and arr_mi >= 0.0:
-                        dist_cands.append(arr_mi * METERS_PER_MILE)
-                    self._last_target_dist_m = min(dist_cands) if dist_cands else None
+                    # GoA4 route-completion guard, route continuation, and passive Consist Stats
+                    live_lim_raw = getattr(self, "_last_lim_read", (None, False, None))[0]
+                    hud_visible = bool(
+                        self._last_raw_spd_ok
+                        or (live_lim_raw is not None)
+                        or (dist_mi is not None)
+                    )
+                    act = self.goa4_ctrl.step(
+                        frame,
+                        hud_visible,
+                        now,
+                        active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                    )
+                    if act.log_message:
+                        self._ui(alt=act.log_message)
+                    if act.consist_stats is not None:
+                        self._apply_consist_stats(act.consist_stats)
+                    if act.pause_ato and self.auto_drive:
+                        self._set_auto_drive(False, "偵測到路線結束/選路畫面，暫停自動駕駛")
+                    if act.reset_route_state:
+                        self._reset_route_state()
+                    if act.resume_ato and not self.auto_drive:
+                        self._set_auto_drive(True, "GoA4 已完成新路線載入，恢復自動駕駛")
+
+                    goa4_blocking = bool(act.pause_ato or self.goa4_ctrl.state != "idle")
+                    if not goa4_blocking:
+                        if lim["has_red"]:
+                            self._last_sig_aspect = "RED"
+                        elif y_dots >= 2:
+                            self._last_sig_aspect = "YY"
+                        elif y_dots >= 1:
+                            self._last_sig_aspect = "Y"
+                        elif g_dots >= 1:
+                            self._last_sig_aspect = "GREEN"
+                        else:
+                            self._last_sig_aspect = "UNKNOWN"
+
+                        dist_cands = []
+                        if dist_mi is not None and dist_mi >= 0.0:
+                            dist_cands.append(dist_mi * METERS_PER_MILE)
+                        if arr_act and arr_mi is not None and arr_mi >= 0.0:
+                            dist_cands.append(arr_mi * METERS_PER_MILE)
+                        self._last_target_dist_m = min(dist_cands) if dist_cands else None
 
                     self._ui(
                         now=now_disp if spd_ok else None,
@@ -2218,6 +2518,10 @@ class BRMonitorApp:
                         badges=compute_status_badges(self._build_status_snapshot()),
                     )
                     self._push_cab_telemetry()
+
+                    if goa4_blocking:
+                        time.sleep(LOOP_SLEEP)
+                        continue
 
                     arr_started = plat_started = False
                     idle_key = None
@@ -2511,4 +2815,5 @@ class BRMonitorApp:
                 pass
             self._popout_win = None
         close_key_sender()
+        close_pointer_sender()
         self.root.destroy()

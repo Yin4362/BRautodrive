@@ -426,6 +426,17 @@ class TestLinuxEvdevKeyboard(unittest.TestCase):
         finally:
             sender.close()
 
+    def test_evdev_keymap_includes_power_keys(self) -> None:
+        from unittest.mock import patch
+        from evdev import ecodes
+        from brautodrive.input_backend import EvdevKeySender
+
+        with patch("evdev.UInput"):
+            sender = EvdevKeySender(auto_focus=False, init_settle_sec=0.0)
+        self.assertEqual(sender._keymap.get("o"), ecodes.KEY_O)
+        self.assertEqual(sender._keymap.get("p"), ecodes.KEY_P)
+        self.assertEqual(sender._keymap.get("9"), ecodes.KEY_9)
+
 
 class TestOCRAndSignalDetection(unittest.TestCase):
     def test_count_dots_detects_sober_pastel_red_green_yellow(self) -> None:
@@ -915,6 +926,23 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         db.text((16, 62), "Buzz to signal departure", fill=(240, 240, 245), font=font_sm)
         raw_bell = ocr_img(im_bell, psm=6, inv=True, scale=4, border=16, median_filter=False)
         self.assertTrue(classify_remind_ui(raw_bell)["signal_bell"], f"raw={raw_bell!r}")
+
+    def test_classify_remind_ui_power_prompts(self) -> None:
+        from brautodrive.ocr import classify_remind_ui
+
+        eng = classify_remind_ui("O Start Engines No power - start engines to drive")
+        self.assertTrue(eng["start_engines"])
+        self.assertFalse(eng["raise_pantograph"])
+        self.assertFalse(eng["enable_battery"])
+        self.assertFalse(eng["door_prompt"])
+
+        panto = classify_remind_ui("[P] Raise Pantograph No power")
+        self.assertTrue(panto["raise_pantograph"])
+        self.assertFalse(panto["start_engines"])
+
+        batt = classify_remind_ui("[9] Enable Battery No power")
+        self.assertTrue(batt["enable_battery"])
+        self.assertFalse(batt["start_engines"])
 
     def test_at_platform_with_distant_stop_mark_does_not_brake_early(self) -> None:
         ato = ATOController()

@@ -13,6 +13,7 @@ from .telemetry import (
     e233_low_bc_standstill_warning,
     etcs_supervision_colors,
     etcs_supervision_state,
+    goa_standby_hint,
     log_distance_ratio,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "e233_low_bc_standstill_warning",
     "etcs_supervision_colors",
     "etcs_supervision_state",
+    "goa_standby_hint",
     "log_distance_ratio",
     "parse_hotkey_chord",
 ]

@@ -13,7 +13,7 @@ class GoAMode(str, Enum):
 
     GOA2 = "GoA2"  # Semi-automatic (STO): driver operates doors & presses ATO START to depart
     GOA3 = "GoA3"  # Driverless (DTO): automatic door open/close & automatic departure
-    # Reserved for future GoA4 (auto route selection & turnaround)
+    GOA4 = "GoA4"  # Unattended (UTO): automatic route selection, continuation, and departure
 
     @classmethod
     def parse(cls, raw: str | "GoAMode") -> "GoAMode":
@@ -22,6 +22,8 @@ class GoAMode(str, Enum):
         norm = str(raw).strip().upper()
         if norm == "GOA2":
             return cls.GOA2
+        if norm == "GOA4":
+            return cls.GOA4
         return cls.GOA3
 
 
@@ -88,6 +90,7 @@ class CabTelemetry:
     auto_limit: bool = True
     throttle_mode: str = "arcade"
     goa_mode: GoAMode = GoAMode.GOA3
+    goa4_state: str = "idle"
     ready_to_depart: bool = False
     ato_start_hotkey: str = "LAlt+RAlt"
     depart_hm: str = "--:--"
@@ -173,3 +176,12 @@ def e233_bc_kpa(
 def e233_low_bc_standstill_warning(speed_mph: Optional[float], bc_kpa: int) -> bool:
     """Return True when stopped with BC pressure below E233's 200 kPa rollback threshold."""
     return speed_mph is not None and speed_mph <= 0.5 and bc_kpa < 200
+
+
+def goa_standby_hint(tel: CabTelemetry) -> str:
+    """Return the ATO status hint string when not holding for manual departure."""
+    if tel.goa_mode == GoAMode.GOA4 and tel.goa4_state != "idle":
+        return f"GoA4: {tel.goa4_state.upper()}"
+    if tel.goa_mode in (GoAMode.GOA3, GoAMode.GOA4):
+        return f"AUTO ({tel.goa_mode.value})"
+    return "STANDBY"

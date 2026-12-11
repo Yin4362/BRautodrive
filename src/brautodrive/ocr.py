@@ -781,6 +781,9 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
       - ``door_closed``: 'Door Closed' / 'Doors closed'
       - ``signal_bell``: '[T] Signal Bell' / 'Buzz to signal departure'
       - ``cancel_aws``: 'Cancel AWS'
+      - ``start_engines``: '[O] Start Engines' / 'No power' engine prompt
+      - ``raise_pantograph``: '[P] Raise Pantograph'
+      - ``enable_battery``: '[9] Enable Battery'
       - ``door_prompt``: any door/departure prompt (including 'Press T')
     """
     norm = " ".join((text or "").lower().split())
@@ -801,6 +804,12 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
         or ("buzz" in norm and ("signal" in norm or "departure" in norm))
     )
     cancel_aws = bool("cancel aws" in norm or ("cancel" in norm and "aws" in norm))
+    start_engines = bool(
+        re.search(r"\bstart\s+engines?\b", norm)
+        or ("no power" in norm and "engine" in norm)
+    )
+    raise_pantograph = bool("pantograph" in norm)
+    enable_battery = bool("battery" in norm)
     door_prompt = bool(
         open_doors
         or doors_open
@@ -817,5 +826,8 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
         "door_closed": door_closed,
         "signal_bell": signal_bell,
         "cancel_aws": cancel_aws,
+        "start_engines": start_engines,
+        "raise_pantograph": raise_pantograph,
+        "enable_battery": enable_battery,
         "door_prompt": door_prompt,
     }

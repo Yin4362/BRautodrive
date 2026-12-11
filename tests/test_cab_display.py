@@ -16,6 +16,7 @@ from brautodrive.cab_display import (
     e233_low_bc_standstill_warning,
     etcs_supervision_colors,
     etcs_supervision_state,
+    goa_standby_hint,
     log_distance_ratio,
     parse_hotkey_chord,
 )
@@ -200,6 +201,19 @@ class TestGoADepartureController(unittest.TestCase):
         )
         self.assertFalse(ctrl.is_holding_departure)
         self.assertFalse(ctrl.ready_to_depart)
+
+    def test_goa4_mode_parsing_and_auto_doors(self) -> None:
+        self.assertEqual(GoAMode.parse("GoA4"), GoAMode.GOA4)
+        self.assertEqual(GoAMode.parse("goa4"), GoAMode.GOA4)
+        ctrl = GoADepartureController(GoAMode.GOA4)
+        self.assertTrue(ctrl.auto_doors_enabled)
+        self.assertFalse(ctrl.is_holding_departure)
+        tel = CabTelemetry(goa_mode=GoAMode.GOA4, goa4_state="choose_destination")
+        self.assertEqual(tel.goa4_state, "choose_destination")
+        self.assertEqual(goa_standby_hint(tel), "GoA4: CHOOSE_DESTINATION")
+        self.assertEqual(goa_standby_hint(CabTelemetry(goa_mode=GoAMode.GOA4)), "AUTO (GoA4)")
+        self.assertEqual(goa_standby_hint(CabTelemetry(goa_mode=GoAMode.GOA3)), "AUTO (GoA3)")
+        self.assertEqual(goa_standby_hint(CabTelemetry(goa_mode=GoAMode.GOA2)), "STANDBY")
 
 
 class TestChordHotkey(unittest.TestCase):

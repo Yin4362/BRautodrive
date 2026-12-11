@@ -16,6 +16,7 @@ from .telemetry import (
     e233_bc_kpa,
     e233_low_bc_standstill_warning,
     etcs_supervision_state,
+    goa_standby_hint,
     log_distance_ratio,
 )
 
@@ -506,7 +507,7 @@ class E233TIMSPanel(tk.Frame):
             for btn in (self.ato_start_l, self.ato_start_r):
                 btn.config(bg="#152b1e", fg="#5b8c6e", cursor="arrow")
             self.ato_hint_lbl.config(
-                text="AUTO (GoA3)" if tel.goa_mode == GoAMode.GOA3 else "STANDBY",
+                text=goa_standby_hint(tel),
                 fg=FG_MUTED,
             )
 

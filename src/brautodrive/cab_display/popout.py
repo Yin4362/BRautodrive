@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Optional
 
+from ..settings import VALID_GOA_MODES
 from .e233_tims import E233TIMSPanel
 from .etcs_dmi import ETCSDMIPanel
 from .telemetry import CabActions, CabTelemetry
@@ -95,7 +96,7 @@ class CabDisplayWindow(tk.Toplevel):
         goa_cb = ttk.Combobox(
             self._bar,
             textvariable=self._goa_var,
-            values=["GoA2", "GoA3"],
+            values=list(VALID_GOA_MODES),
             state="readonly",
             width=6,
         )
