@@ -2,7 +2,7 @@
 
 [English](README.md) | [繁體中文](README.zh-TW.md)
 
-專為 **British Railway**（Roblox）打造的跨平台 **自動列車運行（ATO）** 輔助系統與駕駛室儀表 HUD，使用 Python、Tkinter、處理程序內 Tesseract OCR（`libtesseract` / `pytesseract`）、原生螢幕擷取（Windows／X11 使用 `mss`，Linux Wayland 使用 PipeWire ScreenCast Portal）以及系統層級按鍵模擬（Windows 使用 `pydirectinput`，Linux 使用 `evdev`/`uinput` 搭配 KWin 焦點切換）開發。
+專為 **British Railway**（Roblox）打造的跨平台 **自動列車運行（ATO）** 輔助系統與駕駛室儀表 HUD，使用 Python、Tkinter、處理程序內 Tesseract OCR（`libtesseract` / `pytesseract`）、原生視窗／螢幕擷取（Windows 使用僅擷取 Roblox 的 Win32 `PrintWindow`／`mss`／`dxgi`，Linux Wayland 使用 PipeWire ScreenCast Portal）以及系統層級輸入模擬（Windows 使用 Win32 `SendInput` + `Win32WindowFocuser` 與 ViGEmBus Xbox 360 虛擬手把；Linux 使用 `evdev`/`uinput` 搭配 KWin 焦點切換）開發。
 
 ## 功能特色
 
@@ -26,8 +26,10 @@
   - 內建視覺化工具可針對任意解析度或視窗版面校準 HUD 擷取框（隨附 Linux `sober_1080p_windowed` 與 Windows `win_4k` 設定檔），提供各區域即時 OCR／號誌／手柄條預覽與雙手柄 HUD 水平偏移設定。
 - **高速處理程序內 OCR 與像素差異快取**：
   - 優先透過 `ctypes` 直接載入 `libtesseract`（若無法載入則自動退回 `pytesseract`），並以區域像素差異快取（`RegionOCRCache`）跳過未變動畫面之重複辨識。
-- **可調式持久化參數設定**：
-  - 分頁式 **參數設定** 對話框，寫入 `profiles/settings.json`，涵蓋物理與煞車、進站與微調、巡航與 PID、輪詢節奏，以及顯示與 GoA／快捷鍵設定。
+- **僅擷取 Roblox 視窗（Windows）**：
+  - 預設採用 `win32_window`（透過 Win32 `PrintWindow` + `PW_CLIENTONLY | PW_RENDERFULLCONTENT`），僅擷取 `RobloxPlayerBeta.exe` 或 UWP Roblox 視窗內容；即使 Roblox 處於非焦點或被其他視窗遮擋仍可正常讀取 HUD，並於最小化或關閉時自動暫停（絕不擷取桌面或瀏覽器分頁）。
+- **完整可調式持久化參數設定**：
+  - 可捲動分頁式 **參數設定** 對話框，寫入 `profiles/settings.json`，完整涵蓋 **物理與煞車**、**進站與微調**（含紅燈 EOA 與停車標禁止加速安全距離）、**巡航與 PID**、**輪詢節奏**、**顯示與 GoA／快捷鍵**、**GoA4 路線自動化**（含輪詢間隔、點擊冷卻、重試次數與 HUD 逾時），以及 **擷取與輸入／焦點／OCR** 後端設定，套用後皆可即時生效無須重啟。
 
 ## 系統需求
 
@@ -36,7 +38,7 @@
   - **Windows**：安裝 [UB-Mannheim Tesseract for Windows](https://github.com/UB-Mannheim/tesseract/wiki) 至 `C:\Program Files\Tesseract-OCR\`、放置於 `.\Tesseract-OCR\`，或加入系統 `PATH`。
   - **Linux**：安裝系統套件 `tesseract` 與 `libtesseract`（例如 `tesseract-ocr` / `tesseract-data-eng`）。
 - **各平台螢幕擷取與按鍵輸入需求**：
-  - **Windows 10 / 11**：`mss` 與 `pydirectinput`（會透過 `pyproject.toml` 自動安裝）。若 Roblox 忽略模擬的 DirectInput 按鍵，可能需要以系統管理員身分執行。
+  - **Windows 10 / 11**：原生 Win32 `PrintWindow`（僅擷取 Roblox）與 Win32 `SendInput`（硬體掃描碼 + `Win32WindowFocuser`）開箱即用，無須額外驅動（`numpy`、`mss`、`pydirectinput` 與 `tzdata` 會透過 `pyproject.toml` / `requirements.txt` 自動安裝）。選用：若使用 `vigem_x360` 虛擬手把後端需安裝 [ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) 驅動；若使用 DXGI 擷取可安裝 `pip install -e ".[dxgi]"`。若 Roblox 以系統管理員執行，本程式亦需以系統管理員權限啟動。
   - **Linux（Wayland，例如 KDE Plasma / KWin 6 下的 Sober）**：
     - 螢幕擷取：需安裝 `dbus-python`、PyGObject（`gi`）、GStreamer 1.0（含 `pipewiresrc`）與 `xdg-desktop-portal`（授權還原權杖會儲存於 `~/.config/brautodrive/portal_restore_token`）。
     - 按鍵輸入：`evdev` 並具備 `/dev/uinput` 寫入權限（例如將使用者加入 `input` 群組並設定 `/dev/uinput` udev 規則）。在 KDE KWin 6 上，送出按鍵批次時會自動透過 KWin D-Bus 腳本短暫切換焦點至遊戲視窗並在送完後還原。
@@ -131,24 +133,60 @@ build.bat --bundle-ocr
 | **全螢幕** / `F11` / `Esc` | 切換或退出全螢幕模式 |
 | `LAlt+RAlt` *（可自訂）* | `GoA2` 模式下的全域 `ATO START` 發車確認快捷鍵 |
 
+## Windows 擷取、非焦點輸入與虛擬手把（`vigem_x360`）
+
+### 僅擷取 Roblox 視窗（`win32_window`）
+在 Windows 上，`create_capturer("auto")` 預設使用 `win32_window`（`Win32WindowCapturer`），自動鎖定 `RobloxPlayerBeta.exe`（或 `ApplicationFrameHost.exe` 下的 UWP Roblox），並明確排除啟動器、Roblox Studio 與標題含 `"Roblox"` 的瀏覽器分頁。透過 Win32 `PrintWindow`，即使 Roblox 被其他視窗遮擋仍可持續讀取 HUD，最小化時則會安全暫停。
+
+### Windows 非焦點輸入行為說明
+新版 Windows `RobloxPlayerBeta.exe` 在視窗失去焦點時會主動停用**所有**遊戲輸入（包含背景 `WM_KEYDOWN`／`postmessage`、非焦點 `SendInput` 以及背景 `XInput` 手把輪詢）：
+- **建議模式（`win32_sendinput`，預設）：** 於 **參數設定 → 擷取與輸入** 開啟 `auto_focus` 與 `restore_focus`。`Win32WindowFocuser` 會在送出批次按鍵前短暫切換焦點至 Roblox（`AttachThreadInput` + `SetForegroundWindow` + `SwitchToThisWindow` 後備），送完硬體掃描碼後自動還原先前的視窗。
+- **真正不搶焦點的背景執行：** 將 Roblox 執行於獨立 VM 或沙盒桌面（如 Hyper-V / VMware / Windows Sandbox），讓 Roblox 在該桌面中永遠維持前景焦點，主機端即可自由操作。
+- **`postmessage`（實驗性）：** 直接對 Roblox HWND 傳送 `WM_KEYDOWN`/`WM_KEYUP` 而不切換焦點，但 Roblox 遊戲內 `UserInputService` 控制會忽略背景視窗訊息。
+
+### ViGEmBus Xbox 360 虛擬手把（`vigem_x360`）
+於 **參數設定 → 擷取與輸入** 選擇 `vigem_x360`（或設定 `BRAUTODRIVE_INPUT=vigem_x360`），可直接透過 Win32 SetupAPI + `DeviceIoControl` 與已安裝的 [Nefarius ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) 核心驅動通訊並模擬有線 Xbox 360 控制器（無須 `.NET` 或 `vgamepad`）。
+
+請依 `BRMascon` 規格將 British Railway 遊戲內的 **Controls** 手把按鍵設定對應如下：
+
+| British Railway 動作 | 鍵盤 | BR 手把綁定 | 虛擬 Xbox 360 輸出 |
+| --- | --- | --- | --- |
+| Throttle Up *（單手柄：加電／鬆軔）* | `W` | `R2` | 右扳機（`bRightTrigger = 255`） |
+| Throttle Down *（單手柄：減電／緊軔）* | `S` | `R1` | 右肩鍵 RB（`0x0200`） |
+| Apply Brake *（雙手柄：緊軔）* | `A` | `L2` | 左扳機（`bLeftTrigger = 255`） |
+| Release Brake *（雙手柄：鬆軔）* | `D` | `L1` | 左肩鍵 LB（`0x0100`） |
+| AWS Acknowledge | `Q` | `B` | `B` 鍵（`0x2000`） |
+| Emergency Brake | `E` | `R3` | 右搖桿按鍵 R3（`0x0080`） |
+| Open/Close Doors、Signal Bell、Interact | `T` / `F` | `X` | `X` 鍵（`0x4000`） |
+| Raise/Lower Pantograph | `P` | `DPadLeft` | 方向鍵左（`0x0004`） |
+| Start/Stop Engine | `O` | `DPadRight` | 方向鍵右（`0x0008`） |
+| Horn (High) / Horn (Low) | `H` / `B` | `DPadUp` / `DPadDown` | 方向鍵上（`0x0001`）／下（`0x0002`） |
+| Toggle Battery | `9` | *（未綁定）* | 自動退回 `Win32SendInputKeySender` |
+
 ## 環境變數
+
+以下所有擷取、輸入、焦點與 OCR 選項亦可直接於 **參數設定 → 擷取與輸入** 調整並儲存於 `profiles/settings.json`。
 
 | 變數名稱 | 預設值 | 說明 |
 | --- | --- | --- |
-| `BRAUTODRIVE_CAPTURE` | `auto` | 指定螢幕擷取後端：`auto`、`pipewire` 或 `mss` |
-| `BRAUTODRIVE_INPUT` | `auto` | 指定按鍵輸入後端：`auto`、`evdev`、`xdotool`、`pydirectinput` 或 `null` |
-| `BRAUTODRIVE_OCR_BACKEND` | *（自動）* | 設為 `pytesseract` 可停用 `ctypes` 處理程序內 `libtesseract` |
-| `BRAUTODRIVE_TARGET_WINDOW` | `org.vinegarhq.sober,sober,roblox` | Wayland KWin 自動切換焦點時比對的視窗類別／標題（以逗號分隔） |
-| `BRAUTODRIVE_AUTO_FOCUS` | `1` | 設為 `1` 啟用、`0` 停用 `evdev` 送鍵前的 KWin 暫時焦點切換 |
-| `BRAUTODRIVE_RESTORE_FOCUS` | `1` | KWin 切換焦點送鍵完成後是否還原先前的視窗與虛擬桌面 |
-| `BRAUTODRIVE_FOCUS_SETTLE_MS` | `220` | 切換至目標視窗後、送出按鍵前的等待時間（毫秒） |
-| `BRAUTODRIVE_RESTORE_DELAY_MS` | `100` | 送出按鍵後、還原先前視窗焦點前的等待時間（毫秒） |
+| `BRAUTODRIVE_CAPTURE` | `auto` | 指定擷取後端：`auto`、`win32_window`、`mss`、`dxgi` 或 `pipewire` |
+| `BRAUTODRIVE_INPUT` | `auto` | 指定按鍵輸入後端：`auto`、`win32_sendinput`、`vigem_x360`、`pydirectinput`、`postmessage`、`evdev`、`xdotool` 或 `null` |
+| `BRAUTODRIVE_POINTER` | `auto` | 指定 GoA4 滑鼠點擊後端：`auto`、`win32`、`evdev`、`xdotool` 或 `null` |
+| `BRAUTODRIVE_OCR_BACKEND` | *（自動）* | 指定 `libtesseract` 或 `pytesseract` |
+| `BRAUTODRIVE_OCR_WORKERS` | `auto`（`0`） | OCR 平行背景執行緒數量（`0` = 自動） |
+| `BRAUTODRIVE_TARGET_WINDOW` | *（平台預設）* | 以逗號分隔的目標處理程序／視窗名稱（Windows：`RobloxPlayerBeta.exe,Roblox`；Linux：`org.vinegarhq.sober,sober,roblox`） |
+| `BRAUTODRIVE_AUTO_FOCUS` | `1` | 設為 `1` 啟用、`0` 停用送出輸入批次前的暫時視窗焦點切換（`Win32WindowFocuser` / `KWinWindowFocuser`） |
+| `BRAUTODRIVE_RESTORE_FOCUS` | `1` | 切換焦點送完輸入批次後是否還原先前的視窗與虛擬桌面 |
+| `BRAUTODRIVE_FOCUS_SETTLE_MS` | `50`（Win）／`220`（Linux） | 切換至目標視窗後、送出輸入前的等待時間（毫秒） |
+| `BRAUTODRIVE_RESTORE_DELAY_MS` | `35`（Win）／`100`（Linux） | 送出輸入後、還原先前視窗焦點前的等待時間（毫秒） |
 | `BRAUTODRIVE_X11_DISPLAY` | *（未設定）* | 覆寫 `xdotool` 後端使用的 `DISPLAY` |
 | `BRAUTODRIVE_X11_WINDOW` | *（未設定）* | 指定 `xdotool` 後端的目標 X11 視窗 ID |
 
 ## 執行測試
 
 ```bash
+python -m unittest discover -s tests -v
+# 若已安裝 pytest 亦可執行：
 pytest
 ```
 
@@ -175,13 +213,15 @@ BRautodrive/
         ├── __main__.py                      # `python -m brautodrive` 進入點
         ├── app.py                           # CLI 參數解析（`--regions`）與應用程式啟動
         ├── ato.py                           # 物理模型 ATO 包絡線、收尾停車、PID 與曲線學習
-        ├── capture.py                       # 螢幕擷取後端（PipeWire Wayland 與 mss）
+        ├── capture.py                       # 擷取後端（Win32 PrintWindow、mss、DXGI、PipeWire Wayland）
         ├── config.py                        # 預設擷取區域、門檻與輪詢常數
         ├── controls.py                      # 按鍵模擬工作執行緒與街機控速輔助函式
-        ├── input_backend.py                 # 按鍵輸入後端（DirectInput、evdev/uinput + KWin、xdotool）
+        ├── goa4.py                          # GoA4 自動化路線與選單點擊狀態機
+        ├── input_backend.py                 # 按鍵輸入後端（Win32 SendInput、ViGEm X360、PostMessage、DirectInput、evdev+KWin、xdotool）
         ├── ocr.py                           # HUD 影像前處理與號誌／油門條／提示解析器
         ├── ocr_engine.py                    # 處理程序內 libtesseract（ctypes）與像素差異 OCR 快取
-        ├── platform_win.py                  # Win32 DPI／主控台設定與 Tesseract 路徑探索
+        ├── platform_win.py                  # Win32 DPI、Roblox 視窗偵測／幾何與 Tesseract 路徑探索
+        ├── pointer_backend.py               # GoA4 滑鼠後端（Win32 SendInput + 焦點切換、evdev、xdotool）
         ├── profiles.py                      # JSON 列車與區域設定檔讀寫
         ├── region_editor.py                 # 互動式 HUD 區域設定檔編輯器 GUI
         ├── settings.py                      # 參數結構、驗證與 JSON 持久化

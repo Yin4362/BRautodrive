@@ -1,5 +1,18 @@
-mss>=9.0.1; sys_platform == 'win32'
+# Core runtime dependencies
+numpy>=1.24.0
 Pillow>=10.0.0
-pydirectinput>=1.0.4; sys_platform == 'win32'
-evdev>=1.7.0; sys_platform == 'linux'
 pytesseract>=0.3.10
+mss>=9.0.1
+
+# Windows-specific dependencies
+tzdata>=2024.1; sys_platform == 'win32'
+pydirectinput>=1.0.4; sys_platform == 'win32'
+
+# Linux-specific dependencies
+evdev>=1.7.0; sys_platform == 'linux'
+
+# Optional: high-speed Windows DXGI Desktop Duplication capture (uncomment if desired)
+# bettercam>=1.0.0; sys_platform == 'win32'
+# Optional: Linux Wayland PipeWire + KWin D-Bus (usually installed via OS packages)
+# dbus-python>=1.3.2; sys_platform == 'linux'
+# PyGObject>=3.44.0; sys_platform == 'linux'

@@ -331,6 +331,7 @@ class GoA4Controller:
         self._pending_destination: Optional[str] = None
         self._wait_hud_since: Optional[float] = None
         self._hud_ready_ticks: int = 0
+        self._wait_hud_screen_cleared: bool = False
         self._last_consist_stats: Optional[ConsistStats] = None
 
         # Scroll-scan state for CHOOSE_DESTINATION / CHOOSE_PATTERN
@@ -347,6 +348,10 @@ class GoA4Controller:
         self.settings = settings
         self._stopped_by_filter = False
 
+    def set_pointer(self, pointer: PointerSender) -> None:
+        """Swap the underlying pointer backend (e.g. after changing input/focus settings)."""
+        self._pointer = pointer
+
     def _reset_scroll_scan(self) -> None:
         self._scan_phase = "idle"
         self._scan_scrolls_done = 0
@@ -359,10 +364,18 @@ class GoA4Controller:
     def _transition_to(self, new_state: str) -> None:
         if new_state == self.state:
             return
+        prev_state = self.state
         self.state = new_state
-        self._state_retries = 0
+        # Preserve retry count when bouncing between CONFIRM_START and WAIT_HUD_READY
+        # so failed Start Route clicks still trigger max_retries backoff.
+        if {prev_state, new_state} != {STATE_CONFIRM_START, STATE_WAIT_HUD_READY}:
+            self._state_retries = 0
         self._backoff_until = None
         self._stopped_by_filter = False
+        if new_state != STATE_WAIT_HUD_READY:
+            self._wait_hud_since = None
+            self._hud_ready_ticks = 0
+            self._wait_hud_screen_cleared = False
         if new_state in (STATE_IDLE, STATE_ROUTE_COMPLETED):
             self._pending_destination = None
         self._reset_scroll_scan()
@@ -391,30 +404,14 @@ class GoA4Controller:
         )
         return stats, msg
 
-    def _step_wait_hud_ready(
+    def _step_wait_hud_ready_no_screen(
         self,
-        frame: Image.Image,
         hud_visible: bool,
         now: float,
-        *,
-        active: bool = True,
     ) -> GoA4Action:
-        if not active:
-            self._hud_ready_ticks = 0
-            self._wait_hud_since = None
-            self._transition_to(STATE_IDLE)
-            return GoA4Action(
-                pause_ato=False,
-                reset_route_state=False,
-                resume_ato=False,
-                state=STATE_IDLE,
-                log_message="GoA4: mode deactivated while waiting for HUD; returning to idle",
-            )
-        if hud_visible:
+        if hud_visible and self._wait_hud_screen_cleared:
             self._hud_ready_ticks += 1
             if self._hud_ready_ticks >= 2:
-                self._hud_ready_ticks = 0
-                self._wait_hud_since = None
                 self._pending_destination = None
                 self._last_hud_visible_at = now
                 self._transition_to(STATE_IDLE)
@@ -432,17 +429,6 @@ class GoA4Controller:
             self._wait_hud_since is not None
             and (now - self._wait_hud_since) >= self.settings.hud_ready_timeout_sec
         ):
-            self._wait_hud_since = None
-            self._last_poll_at = now
-            det = self._detector(frame)
-            if det.screen != RouteScreen.NONE:
-                self._transition_to(det.screen.value)
-                return GoA4Action(
-                    pause_ato=True,
-                    reset_route_state=True,
-                    state=self.state,
-                    log_message=f"GoA4: HUD timeout; re-detected {self.state}",
-                )
             self._transition_to(STATE_IDLE)
             return GoA4Action(
                 pause_ato=False,
@@ -581,43 +567,51 @@ class GoA4Controller:
         *,
         active: bool = False,
     ) -> GoA4Action:
-        """Advance the GoA4 state machine by one monitor tick."""
-        # 1. WAIT_HUD_READY state
-        if self.state == STATE_WAIT_HUD_READY:
-            return self._step_wait_hud_ready(frame, hud_visible, now, active=active)
+        """Advance the GoA4 controller by one monitor tick.
 
-        # 2. Fast-path HUD gate: zero OCR overhead while driving normally in IDLE
-        if self.state == STATE_IDLE:
-            if hud_visible:
-                self._last_hud_visible_at = now
-                return GoA4Action(state=STATE_IDLE)
-            if (
-                self._last_hud_visible_at is not None
-                and (now - self._last_hud_visible_at) < self.settings.hud_missing_grace_sec
-            ):
-                return GoA4Action(state=STATE_IDLE)
-        elif hud_visible:
-            # HUD reappeared while in a non-wait state (e.g. user manually started route)
+        Continuously checks what is on screen (throttled by ``poll_interval_sec``)
+        and reacts directly to whatever route UI is visible without HUD or stage gating.
+        """
+        if hud_visible:
             self._last_hud_visible_at = now
-            self._transition_to(STATE_IDLE)
-            return GoA4Action(state=STATE_IDLE)
 
-        # 3. Poll throttling
-        if (
-            self._last_poll_at is not None
-            and (now - self._last_poll_at) < self.settings.poll_interval_sec
-        ):
+        # If mode was deactivated while waiting for HUD after Start Route, return to idle
+        if self.state == STATE_WAIT_HUD_READY and not active:
+            self._transition_to(STATE_IDLE)
+            return GoA4Action(
+                pause_ato=False,
+                reset_route_state=False,
+                resume_ato=False,
+                state=STATE_IDLE,
+                log_message="GoA4: mode deactivated while waiting for HUD; returning to idle",
+            )
+
+        # 1. Poll throttling
+        poll_due = (
+            self._last_poll_at is None
+            or (now - self._last_poll_at) >= self.settings.poll_interval_sec
+        )
+        if not poll_due:
+            if self.state == STATE_WAIT_HUD_READY:
+                return self._step_wait_hud_ready_no_screen(hud_visible, now)
             return GoA4Action(pause_ato=(self.state != STATE_IDLE), state=self.state)
+
         self._last_poll_at = now
 
-        # 4. Run screen detection
+        # 2. Always check what is currently on screen
         det = self._detector(frame)
 
         if det.screen == RouteScreen.NONE:
-            stats, stats_msg = self._poll_consist_stats(frame)
+            if self.state == STATE_WAIT_HUD_READY:
+                self._wait_hud_screen_cleared = True
+                return self._step_wait_hud_ready_no_screen(hud_visible, now)
+
+            stats, stats_msg = (None, None) if hud_visible else self._poll_consist_stats(frame)
             if self.state != STATE_IDLE:
-                if not active or (
-                    self._last_click_at is None
+                if (
+                    hud_visible
+                    or not active
+                    or self._last_click_at is None
                     or (now - self._last_click_at) >= self.settings.click_cooldown_sec
                 ):
                     self._transition_to(STATE_IDLE)
@@ -630,7 +624,16 @@ class GoA4Controller:
                 log_message=stats_msg,
             )
 
-        # 5. Route Completed / Route Selection screen detected
+        # 3. Route Completed / Route Selection screen detected
+        if self.state == STATE_WAIT_HUD_READY:
+            self._hud_ready_ticks = 0
+            if (
+                det.screen == RouteScreen.CONFIRM_START
+                and self._last_click_at is not None
+                and (now - self._last_click_at) < self.settings.click_cooldown_sec
+            ):
+                return GoA4Action(pause_ato=True, state=STATE_WAIT_HUD_READY)
+
         prev_state = self.state
         self._transition_to(det.screen.value)
         entered_new = prev_state != self.state
@@ -700,9 +703,10 @@ class GoA4Controller:
             if self._pending_destination:
                 self._record_visit(self._pending_destination)
                 self._pending_destination = None
+            self._transition_to(STATE_WAIT_HUD_READY)
             self._wait_hud_since = now
             self._hud_ready_ticks = 0
-            self._transition_to(STATE_WAIT_HUD_READY)
+            self._wait_hud_screen_cleared = False
             return GoA4Action(
                 pause_ato=True,
                 reset_route_state=True,

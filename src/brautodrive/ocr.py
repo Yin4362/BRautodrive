@@ -3,8 +3,10 @@
 from collections import deque
 from datetime import datetime
 import re
+from typing import Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .config import METERS_PER_MILE
@@ -962,3 +964,114 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
         "enable_battery": enable_battery,
         "door_prompt": door_prompt,
     }
+
+
+def read_power_prompt_progress(img: Image.Image) -> Optional[float]:
+    """Detect the horizontal hold-to-fill progress bar inside a British Railway remindUI card.
+
+    Returns the fill fraction in ``[0.0, 1.0]`` when a valid progress bar is visible
+    (bright white filled portion on the left over a neutral grey track), or ``None``
+    if no progress bar is present.
+    """
+    if img is None or img.width < 40 or img.height < 20:
+        return None
+    arr = np.asarray(img.convert("RGB"), dtype=np.int16)
+    h, w, _ = arr.shape
+    gray = arr.mean(axis=2)
+    sat = arr.max(axis=2) - arr.min(axis=2)
+
+    # Progress bar track (grey ~115-140) and filled portion (white ~235-255) are both neutral and brighter than card bg
+    track_mask = (sat <= 35) & (gray >= 85)
+
+    min_bar_w = max(24, int(w * 0.22))
+    max_bar_w = int(w * 0.85)
+    min_bar_h = 2
+    max_bar_h = max(12, int(h * 0.16))
+
+    # For each row inside the card interior, find the longest contiguous horizontal track run
+    y_lo = max(2, int(h * 0.12))
+    y_hi = min(h - 2, int(h * 0.88))
+    row_runs: dict[int, tuple[int, int]] = {}
+    for y in range(y_lo, y_hi):
+        cols = np.flatnonzero(track_mask[y])
+        if cols.size < min_bar_w:
+            continue
+        best_x1 = int(cols[0])
+        best_x2 = best_x1 + 1
+        cur_x1 = best_x1
+        prev = best_x1
+        for c_val in cols[1:]:
+            c = int(c_val)
+            if c - prev <= 2:
+                prev = c
+            else:
+                if (prev + 1 - cur_x1) > (best_x2 - best_x1):
+                    best_x1, best_x2 = cur_x1, prev + 1
+                cur_x1 = c
+                prev = c
+        if (prev + 1 - cur_x1) > (best_x2 - best_x1):
+            best_x1, best_x2 = cur_x1, prev + 1
+        bw = best_x2 - best_x1
+        if min_bar_w <= bw <= max_bar_w:
+            row_runs[y] = (best_x1, best_x2)
+
+    if not row_runs:
+        return None
+
+    # Group consecutive rows with aligned [x1, x2] bounds into candidate horizontal bars
+    sorted_ys = sorted(row_runs)
+    groups: list[list[int]] = []
+    cur_grp = [sorted_ys[0]]
+    for y in sorted_ys[1:]:
+        prev_y = cur_grp[-1]
+        px1, px2 = row_runs[prev_y]
+        cx1, cx2 = row_runs[y]
+        if y == prev_y + 1 and abs(cx1 - px1) <= 4 and abs(cx2 - px2) <= 4:
+            cur_grp.append(y)
+        else:
+            groups.append(cur_grp)
+            cur_grp = [y]
+    groups.append(cur_grp)
+
+    best_score = -1.0
+    best_fill: Optional[float] = None
+    for grp in groups:
+        bh = len(grp)
+        if not (min_bar_h <= bh <= max_bar_h):
+            continue
+        y1, y2 = grp[0], grp[-1] + 1
+        x1 = int(np.median([row_runs[y][0] for y in grp]))
+        x2 = int(np.median([row_runs[y][1] for y in grp]))
+        bw = x2 - x1
+        if not (min_bar_w <= bw <= max_bar_w):
+            continue
+        if (bw / max(1, bh)) < 5.0:
+            continue
+        # Must be a solid horizontal bar
+        if float(track_mask[y1:y2, x1:x2].mean()) < 0.88:
+            continue
+        # Dark card background directly above and below the bar
+        above_y1 = max(0, y1 - 3)
+        below_y2 = min(h, y2 + 3)
+        if above_y1 < y1 and float(gray[above_y1:y1, x1:x2].mean()) >= 85.0:
+            continue
+        if y2 < below_y2 and float(gray[y2:below_y2, x1:x2].mean()) >= 85.0:
+            continue
+
+        col_med = np.median(gray[y1:y2, x1:x2], axis=0)
+        filled_cols = np.flatnonzero(col_med >= 195.0)
+        if filled_cols.size > 0:
+            # Filled region must start near the left edge of the track
+            if int(filled_cols[0]) > max(4, int(bw * 0.12)):
+                continue
+            fill_ratio = float(filled_cols[-1] + 1) / float(bw)
+        else:
+            fill_ratio = 0.0
+        fill_ratio = max(0.0, min(1.0, fill_ratio))
+
+        score = float(bw * bh)
+        if score > best_score:
+            best_score = score
+            best_fill = fill_ratio
+
+    return best_fill

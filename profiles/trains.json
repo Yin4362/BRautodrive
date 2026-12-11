@@ -17,16 +17,30 @@
       "a_max_brake": 1.2,
       "brake_curve": {
         "low": {
-          "a_max": 1.3362,
-          "samples": 28
+          "a_max": 0.9039,
+          "samples": 277
         },
         "mid": {
-          "a_max": 0.6501,
-          "samples": 24
+          "a_max": 0.9889,
+          "samples": 300
         },
         "high": {
-          "a_max": 0.6085,
-          "samples": 4
+          "a_max": 1.0438,
+          "samples": 308
+        }
+      },
+      "tract_curve": {
+        "low": {
+          "a_max": 0.8219,
+          "samples": 437
+        },
+        "mid": {
+          "a_max": 0.7365,
+          "samples": 575
+        },
+        "high": {
+          "a_max": 0.6958,
+          "samples": 601
         }
       }
     },
@@ -103,7 +117,35 @@
       "power_delay_ms": 50,
       "brake_delay_ms": 50,
       "a_max_tract": 0.7,
-      "a_max_brake": 1.0
+      "a_max_brake": 1.0,
+      "brake_curve": {
+        "low": {
+          "a_max": 1.2232,
+          "samples": 220
+        },
+        "mid": {
+          "a_max": 1.3715,
+          "samples": 200
+        },
+        "high": {
+          "a_max": 0.9966,
+          "samples": 3
+        }
+      },
+      "tract_curve": {
+        "low": {
+          "a_max": 0.7471,
+          "samples": 399
+        },
+        "mid": {
+          "a_max": 0.5908,
+          "samples": 475
+        },
+        "high": {
+          "a_max": 0.3678,
+          "samples": 24
+        }
+      }
     },
     {
       "id": "class_170",
@@ -189,30 +231,30 @@
       "brake_delay_ms": 50,
       "brake_curve": {
         "low": {
-          "a_max": 0.9151,
-          "samples": 543
+          "a_max": 1.1468,
+          "samples": 115
         },
         "mid": {
-          "a_max": 1.0081,
-          "samples": 648
+          "a_max": 0.8535,
+          "samples": 140
         },
         "high": {
-          "a_max": 0.9445,
-          "samples": 336
+          "a_max": 0.7614,
+          "samples": 81
         }
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.8452,
-          "samples": 790
+          "a_max": 0.7207,
+          "samples": 213
         },
         "mid": {
-          "a_max": 0.7226,
-          "samples": 1087
+          "a_max": 0.4937,
+          "samples": 284
         },
         "high": {
-          "a_max": 0.4491,
-          "samples": 671
+          "a_max": 0.6666,
+          "samples": 205
         }
       }
     }

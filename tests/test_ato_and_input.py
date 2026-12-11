@@ -982,6 +982,65 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertTrue(batt["enable_battery"])
         self.assertFalse(batt["start_engines"])
 
+    def test_read_power_prompt_progress_and_hold_key_until(self) -> None:
+        from PIL import Image, ImageDraw
+        from brautodrive.input_backend import KeySender
+        from brautodrive.ocr import read_power_prompt_progress
+
+        class _RecordingSender(KeySender):
+            def __init__(self) -> None:
+                self.events: list[tuple[str, str]] = []
+
+            def key_down(self, key: str) -> None:
+                self.events.append(("down", key))
+
+            def key_up(self, key: str) -> None:
+                self.events.append(("up", key))
+
+        def _make_prompt(fill_frac: float | None) -> Image.Image:
+            im = Image.new("RGB", (200, 110), (36, 37, 44))
+            d = ImageDraw.Draw(im)
+            d.rounded_rectangle((10, 10, 190, 100), radius=10, fill=(36, 37, 44), outline=(72, 74, 82), width=1)
+            if fill_frac is not None:
+                x1, y1, x2, y2 = 68, 61, 172, 65
+                d.rectangle((x1, y1, x2, y2), fill=(120, 120, 122))
+                if fill_frac > 0.0:
+                    fx = x1 + int(round((x2 - x1) * fill_frac))
+                    d.rectangle((x1, y1, max(x1, fx), y2), fill=(255, 255, 255))
+            return im
+
+        self.assertIsNone(read_power_prompt_progress(_make_prompt(None)))
+        p0 = read_power_prompt_progress(_make_prompt(0.0))
+        self.assertIsNotNone(p0)
+        self.assertLessEqual(p0, 0.05)
+
+        p50 = read_power_prompt_progress(_make_prompt(0.5))
+        self.assertIsNotNone(p50)
+        self.assertAlmostEqual(p50, 0.5, delta=0.06)
+
+        p100 = read_power_prompt_progress(_make_prompt(1.0))
+        self.assertIsNotNone(p100)
+        self.assertGreaterEqual(p100, 0.96)
+
+        # hold_key_until releases once predicate turns True
+        sender = _RecordingSender()
+        checks = [0]
+
+        def _should_release() -> bool:
+            checks[0] += 1
+            return checks[0] >= 2
+
+        held = sender.hold_key_until("o", _should_release, min_hold=0.02, max_hold=1.0, poll_interval=0.01)
+        self.assertGreaterEqual(held, 0.02)
+        self.assertLess(held, 0.5)
+        self.assertEqual(sender.events, [("down", "o"), ("up", "o")])
+
+        # hold_key_until respects max_hold cap and always releases key
+        sender2 = _RecordingSender()
+        held2 = sender2.hold_key_until("p", lambda: False, min_hold=0.01, max_hold=0.06, poll_interval=0.01)
+        self.assertGreaterEqual(held2, 0.05)
+        self.assertEqual(sender2.events, [("down", "p"), ("up", "p")])
+
     def test_at_platform_with_distant_stop_mark_does_not_brake_early(self) -> None:
         ato = ATOController()
         # Even after 20 seconds at_plat=True, with stop mark still 0.16 mi (257m) ahead

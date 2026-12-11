@@ -1,7 +1,8 @@
-"""Cross-platform screen/window capture backends (PipeWire Wayland & mss)."""
+"""Cross-platform screen/window capture backends (Win32 PrintWindow, PipeWire Wayland, DXGI, mss)."""
 
 from __future__ import annotations
 
+import ctypes
 import os
 import random
 import sys
@@ -169,6 +170,285 @@ class MssCapturer(FrameCapturer):
             strips.append((l, t, r, b, img))
         return _CroppedFrame((mon_w, mon_h), strips, fallback_grab=self.grab_region)
 
+    def grab_region(self, box: dict, frame: Optional[Image.Image] = None) -> Optional[Image.Image]:
+        if frame is not None:
+            return super().grab_region(box, frame)
+        if self._sct is None:
+            return None
+        raw = self._sct.grab(box)
+        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+    def close(self) -> None:
+        if self._sct is not None:
+            try:
+                self._sct.close()
+            except Exception:
+                pass
+            self._sct = None
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", ctypes.c_uint32),
+        ("biWidth", ctypes.c_int32),
+        ("biHeight", ctypes.c_int32),
+        ("biPlanes", ctypes.c_uint16),
+        ("biBitCount", ctypes.c_uint16),
+        ("biCompression", ctypes.c_uint32),
+        ("biSizeImage", ctypes.c_uint32),
+        ("biXPelsPerMeter", ctypes.c_int32),
+        ("biYPelsPerMeter", ctypes.c_int32),
+        ("biClrUsed", ctypes.c_uint32),
+        ("biClrImportant", ctypes.c_uint32),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", ctypes.c_uint32 * 3),
+    ]
+
+
+class Win32WindowCapturer(FrameCapturer):
+    """Windows window-only capturer targeting Roblox via DWM ``PrintWindow``.
+
+    Uses ``PrintWindow(..., PW_CLIENTONLY | PW_RENDERFULLCONTENT)`` so only the
+    Roblox client area is captured — even when Roblox is unfocused or occluded
+    by other windows — and never captures the desktop or unrelated windows.
+    """
+
+    PW_CLIENTONLY = 0x00000001
+    PW_RENDERFULLCONTENT = 0x00000002
+    DIB_RGB_COLORS = 0
+    BI_RGB = 0
+
+    def __init__(
+        self,
+        target_names: Optional[tuple[str, ...]] = None,
+        rediscover_interval_sec: float = 0.25,
+    ) -> None:
+        self.target_names = target_names
+        self.rediscover_interval_sec = max(0.05, float(rediscover_interval_sec))
+        self._lock = threading.Lock()
+        self._opened = False
+        self._hwnd: Optional[int] = None
+        self._last_find_ts: float = 0.0
+        self._user32 = None
+        self._gdi32 = None
+        self._mem_dc = None
+        self._hbmp = None
+        self._old_bmp = None
+        self._bits_ptr = ctypes.c_void_p()
+        self._buf_size: tuple[int, int] = (0, 0)
+        self.frame_size: Optional[tuple[int, int]] = None
+
+    @property
+    def hwnd(self) -> Optional[int]:
+        return self._hwnd
+
+    def open(self) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Win32WindowCapturer is only available on Windows")
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC,
+            ctypes.POINTER(_BITMAPINFO),
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+
+        with self._lock:
+            self._user32 = user32
+            self._gdi32 = gdi32
+            self._opened = True
+            self._hwnd = None
+            self._last_find_ts = 0.0
+            self._ensure_hwnd_locked(force=True)
+
+    def _release_gdi_locked(self) -> None:
+        gdi32 = self._gdi32
+        if gdi32 is not None:
+            if self._mem_dc and self._old_bmp:
+                try:
+                    gdi32.SelectObject(self._mem_dc, self._old_bmp)
+                except Exception:
+                    pass
+            if self._hbmp:
+                try:
+                    gdi32.DeleteObject(self._hbmp)
+                except Exception:
+                    pass
+            if self._mem_dc:
+                try:
+                    gdi32.DeleteDC(self._mem_dc)
+                except Exception:
+                    pass
+        self._mem_dc = None
+        self._hbmp = None
+        self._old_bmp = None
+        self._bits_ptr = ctypes.c_void_p()
+        self._buf_size = (0, 0)
+
+    def _ensure_dib_locked(self, w: int, h: int) -> bool:
+        if self._mem_dc and self._hbmp and self._bits_ptr.value and self._buf_size == (w, h):
+            return True
+        self._release_gdi_locked()
+        screen_dc = self._user32.GetDC(None)
+        if not screen_dc:
+            return False
+        try:
+            mem_dc = self._gdi32.CreateCompatibleDC(screen_dc)
+            if not mem_dc:
+                return False
+            bmi = _BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = int(w)
+            bmi.bmiHeader.biHeight = -int(h)  # top-down DIB
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = self.BI_RGB
+            bits_ptr = ctypes.c_void_p()
+            hbmp = self._gdi32.CreateDIBSection(
+                mem_dc,
+                ctypes.byref(bmi),
+                self.DIB_RGB_COLORS,
+                ctypes.byref(bits_ptr),
+                None,
+                0,
+            )
+            if not hbmp or not bits_ptr.value:
+                self._gdi32.DeleteDC(mem_dc)
+                return False
+            old_bmp = self._gdi32.SelectObject(mem_dc, hbmp)
+            self._mem_dc = mem_dc
+            self._hbmp = hbmp
+            self._old_bmp = old_bmp
+            self._bits_ptr = bits_ptr
+            self._buf_size = (w, h)
+            return True
+        finally:
+            self._user32.ReleaseDC(None, screen_dc)
+
+    def _ensure_hwnd_locked(self, force: bool = False) -> Optional[int]:
+        if self._hwnd and self._user32 is not None:
+            if self._user32.IsWindow(self._hwnd) and self._user32.IsWindowVisible(self._hwnd):
+                return self._hwnd
+            self._hwnd = None
+
+        now = time.monotonic()
+        if not force and (now - self._last_find_ts) < self.rediscover_interval_sec:
+            return None
+        self._last_find_ts = now
+
+        from .platform_win import find_target_window
+
+        self._hwnd = find_target_window(self.target_names)
+        return self._hwnd
+
+    def _read_dib_rgb_locked(self, w: int, h: int) -> Image.Image:
+        raw = ctypes.string_at(self._bits_ptr.value, w * h * 4)
+        return Image.frombytes("RGB", (w, h), raw, "raw", "BGRX")
+
+    def grab_frame(self) -> Optional[Image.Image]:
+        with self._lock:
+            if not self._opened or self._user32 is None or self._gdi32 is None:
+                return None
+            hwnd = self._ensure_hwnd_locked()
+            if not hwnd or self._user32.IsIconic(hwnd):
+                return None
+
+            from ctypes import wintypes
+
+            rc = wintypes.RECT()
+            if not self._user32.GetClientRect(hwnd, ctypes.byref(rc)):
+                return None
+            w = int(rc.right - rc.left)
+            h = int(rc.bottom - rc.top)
+            if w <= 0 or h <= 0:
+                return None
+
+            if not self._ensure_dib_locked(w, h):
+                return None
+
+            ok = bool(
+                self._user32.PrintWindow(
+                    hwnd,
+                    self._mem_dc,
+                    self.PW_CLIENTONLY | self.PW_RENDERFULLCONTENT,
+                )
+            )
+            if ok:
+                img = self._read_dib_rgb_locked(w, h)
+                self.frame_size = (w, h)
+                return img
+
+            # Fallback: capture full window with PW_RENDERFULLCONTENT and crop to client rect
+            wrc = wintypes.RECT()
+            pt = wintypes.POINT(0, 0)
+            if not (
+                self._user32.GetWindowRect(hwnd, ctypes.byref(wrc))
+                and self._user32.ClientToScreen(hwnd, ctypes.byref(pt))
+            ):
+                return None
+            ww = int(wrc.right - wrc.left)
+            wh = int(wrc.bottom - wrc.top)
+            if ww <= 0 or wh <= 0 or not self._ensure_dib_locked(ww, wh):
+                return None
+            if not self._user32.PrintWindow(hwnd, self._mem_dc, self.PW_RENDERFULLCONTENT):
+                return None
+            full_img = self._read_dib_rgb_locked(ww, wh)
+            ox = max(0, int(pt.x - wrc.left))
+            oy = max(0, int(pt.y - wrc.top))
+            x2 = min(ww, ox + w)
+            y2 = min(wh, oy + h)
+            if x2 <= ox or y2 <= oy:
+                return None
+            cropped = full_img.crop((ox, oy, x2, y2))
+            self.frame_size = cropped.size
+            return cropped
+
+    def close(self) -> None:
+        with self._lock:
+            self._release_gdi_locked()
+            self._opened = False
+            self._hwnd = None
+            self.frame_size = None
+
 
 class DxgiCapturer(FrameCapturer):
     """Optional high-speed Windows DXGI Desktop Duplication capturer (bettercam / dxcam)."""
@@ -211,22 +491,6 @@ class DxgiCapturer(FrameCapturer):
                 pass
             self._cam = None
         self._last_frame = None
-
-    def grab_region(self, box: dict, frame: Optional[Image.Image] = None) -> Optional[Image.Image]:
-        if frame is not None:
-            return super().grab_region(box, frame)
-        if self._sct is None:
-            return None
-        raw = self._sct.grab(box)
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-
-    def close(self) -> None:
-        if self._sct is not None:
-            try:
-                self._sct.close()
-            except Exception:
-                pass
-            self._sct = None
 
 
 class PipeWireCapturer(FrameCapturer):
@@ -455,6 +719,8 @@ class PipeWireCapturer(FrameCapturer):
 def create_capturer(backend: Optional[str] = None) -> FrameCapturer:
     """Create the appropriate capturer for the current platform/environment."""
     choice = (backend or os.environ.get("BRAUTODRIVE_CAPTURE", "auto")).lower()
+    if choice in ("window", "win32_window", "roblox", "printwindow"):
+        return Win32WindowCapturer()
     if choice == "pipewire":
         return PipeWireCapturer()
     if choice == "dxgi":
@@ -465,11 +731,6 @@ def create_capturer(backend: Optional[str] = None) -> FrameCapturer:
         if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
             return PipeWireCapturer()
     if sys.platform == "win32":
-        # Prefer DXGI Desktop Duplication when bettercam/dxcam is available; otherwise mss
-        for name in ("bettercam", "dxcam"):
-            try:
-                __import__(name)
-                return DxgiCapturer()
-            except ImportError:
-                continue
+        # Capture only the Roblox window so unfocused/occluded windows work cleanly
+        return Win32WindowCapturer()
     return MssCapturer()

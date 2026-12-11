@@ -155,6 +155,125 @@ class TestAppSettings(unittest.TestCase):
         non_dict = AppSettings.from_dict({"goa4": "not-a-dict"})
         self.assertEqual(non_dict.goa4, GoA4Settings())
 
+    def test_capture_input_focus_ocr_settings_roundtrip_and_env_sync(self) -> None:
+        raw = {
+            "capture_backend": "roblox",
+            "input_backend": "postmessage",
+            "pointer_backend": "win32",
+            "target_window": "RobloxPlayerBeta",
+            "auto_focus": False,
+            "restore_focus": False,
+            "focus_settle_ms": 80,
+            "restore_delay_ms": 60,
+            "ocr_backend": "pytesseract",
+            "ocr_workers": 4,
+            "stop_no_accel_dist_m": 60.0,
+            "eoa_no_accel_dist_m": 250.0,
+            "eoa_max_accel_mph": 35.0,
+        }
+        s = AppSettings.from_dict(raw)
+        self.assertEqual(s.capture_backend, "roblox")
+        self.assertEqual(s.input_backend, "postmessage")
+        self.assertEqual(s.pointer_backend, "win32")
+        self.assertEqual(s.target_window, "RobloxPlayerBeta")
+        self.assertFalse(s.auto_focus)
+        self.assertFalse(s.restore_focus)
+        self.assertEqual(s.focus_settle_ms, 80)
+        self.assertEqual(s.restore_delay_ms, 60)
+        self.assertEqual(s.ocr_backend, "pytesseract")
+        self.assertEqual(s.ocr_workers, 4)
+        p = s.to_ato_params()
+        self.assertAlmostEqual(p.stop_no_accel_dist_m, 60.0)
+        self.assertAlmostEqual(p.eoa_no_accel_dist_m, 250.0)
+        self.assertAlmostEqual(p.eoa_max_accel_mph, 35.0)
+
+        # Roundtrip via to_dict
+        self.assertEqual(AppSettings.from_dict(s.to_dict()), s)
+
+        # Sanitization of invalid values
+        bad = AppSettings.from_dict(
+            {
+                "capture_backend": "bogus",
+                "input_backend": "bogus",
+                "pointer_backend": "bogus",
+                "ocr_backend": "bogus",
+                "focus_settle_ms": 5,
+                "restore_delay_ms": 9999,
+                "ocr_workers": 99,
+            }
+        )
+        self.assertEqual(bad.capture_backend, "auto")
+        self.assertEqual(bad.input_backend, "auto")
+        self.assertEqual(bad.pointer_backend, "auto")
+        self.assertEqual(bad.ocr_backend, "auto")
+        self.assertEqual(bad.focus_settle_ms, 10)
+        self.assertEqual(bad.restore_delay_ms, 1000)
+        self.assertEqual(bad.ocr_workers, 4)
+
+        # apply_runtime_env sets and clears env vars cleanly
+        env_keys = (
+            "BRAUTODRIVE_CAPTURE",
+            "BRAUTODRIVE_INPUT",
+            "BRAUTODRIVE_POINTER",
+            "BRAUTODRIVE_TARGET_WINDOW",
+            "BRAUTODRIVE_AUTO_FOCUS",
+            "BRAUTODRIVE_RESTORE_FOCUS",
+            "BRAUTODRIVE_FOCUS_SETTLE_MS",
+            "BRAUTODRIVE_RESTORE_DELAY_MS",
+            "BRAUTODRIVE_OCR_BACKEND",
+            "BRAUTODRIVE_OCR_WORKERS",
+        )
+        saved_env = {k: os.environ.get(k) for k in env_keys}
+        try:
+            s.apply_runtime_env()
+            self.assertEqual(os.environ.get("BRAUTODRIVE_CAPTURE"), "roblox")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_INPUT"), "postmessage")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_POINTER"), "win32")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_TARGET_WINDOW"), "RobloxPlayerBeta")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_AUTO_FOCUS"), "0")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_RESTORE_FOCUS"), "0")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_FOCUS_SETTLE_MS"), "80")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_RESTORE_DELAY_MS"), "60")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_OCR_BACKEND"), "pytesseract")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_OCR_WORKERS"), "4")
+
+            AppSettings().apply_runtime_env()
+            self.assertNotIn("BRAUTODRIVE_CAPTURE", os.environ)
+            self.assertNotIn("BRAUTODRIVE_INPUT", os.environ)
+            self.assertNotIn("BRAUTODRIVE_POINTER", os.environ)
+            self.assertNotIn("BRAUTODRIVE_TARGET_WINDOW", os.environ)
+            self.assertEqual(os.environ.get("BRAUTODRIVE_AUTO_FOCUS"), "1")
+            self.assertEqual(os.environ.get("BRAUTODRIVE_RESTORE_FOCUS"), "1")
+            self.assertNotIn("BRAUTODRIVE_OCR_BACKEND", os.environ)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_every_setting_field_is_exposed_in_settings_dialog(self) -> None:
+        from dataclasses import fields
+        import inspect
+        from brautodrive.settings import GoA4Settings, SPECS_BY_KEY
+        from brautodrive.ui import BRMonitorApp
+
+        src = inspect.getsource(BRMonitorApp._open_settings_dialog)
+        for f in fields(AppSettings):
+            if f.name == "goa4" or f.name in SPECS_BY_KEY:
+                continue
+            self.assertIn(
+                f'"{f.name}"',
+                src,
+                f"AppSettings.{f.name} is missing from BRMonitorApp._open_settings_dialog",
+            )
+        for f in fields(GoA4Settings):
+            self.assertIn(
+                f'"{f.name}"',
+                src,
+                f"GoA4Settings.{f.name} is missing from BRMonitorApp._open_settings_dialog",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@
 
 [English](README.md) | [繁體中文](README.zh-TW.md)
 
-A cross-platform **Automatic Train Operation (ATO)** assistant and cab display HUD for **British Railway** (Roblox), built with Python, Tkinter, in-process Tesseract OCR (`libtesseract` / `pytesseract`), native screen capture (`mss` on Windows/X11, PipeWire ScreenCast Portal on Linux Wayland), and OS-level key simulation (`pydirectinput` on Windows, `evdev`/`uinput` + KWin focus routing on Linux).
+A cross-platform **Automatic Train Operation (ATO)** assistant and cab display HUD for **British Railway** (Roblox), built with Python, Tkinter, in-process Tesseract OCR (`libtesseract` / `pytesseract`), native window/screen capture (Roblox-only Win32 `PrintWindow` / `mss` / `dxgi` on Windows, PipeWire ScreenCast Portal on Linux Wayland), and OS-level input simulation (Win32 `SendInput` + `Win32WindowFocuser` and ViGEmBus Xbox 360 virtual controller on Windows; `evdev`/`uinput` + KWin focus routing on Linux).
 
 ## Features
 
@@ -26,8 +26,10 @@ A cross-platform **Automatic Train Operation (ATO)** assistant and cab display H
   - Visual tool for calibrating HUD capture boxes on any resolution/layout (ships with `sober_1080p_windowed` for Linux and `win_4k` for Windows), complete with live OCR/signal/gauge preview and two-handle HUD X-offset support.
 - **Fast In-Process OCR & Caching**:
   - Loads `libtesseract` directly via `ctypes` (automatically falling back to `pytesseract`) and skips unchanged HUD crops via a per-region pixel-diff cache (`RegionOCRCache`).
-- **Tunable Persistent Settings**:
-  - Tabbed **參數設定** (Settings) dialog persisted to `profiles/settings.json` covering Physics/Braking, Station/Platform Creep, Cruise/PID, Polling Timing, and Display/GoA/Hotkey options.
+- **Roblox-Only Window Capture (Windows)**:
+  - Defaults to `win32_window` (`Win32WindowCapturer` via Win32 `PrintWindow` with `PW_CLIENTONLY | PW_RENDERFULLCONTENT`), capturing **only** `RobloxPlayerBeta.exe` / UWP Roblox even when unfocused or covered by other windows, and pausing cleanly when Roblox is minimized or closed (never capturing your desktop or browser tabs).
+- **Tunable Persistent Settings (Full UI Coverage)**:
+  - Scrollable tabbed **參數設定** (Settings) dialog persisted to `profiles/settings.json` covering **Physics/Braking**, **Station/Platform Creep** (including EOA & stop-mark no-accel safety margins), **Cruise/PID**, **Polling Timing**, **Display/GoA/Hotkey**, **GoA4 Route Automation** (including poll interval, click cooldown, max retries, and HUD timeouts), and **Capture/Input/Focus/OCR** backends — all hot-applied live without restarting.
 
 ## Requirements
 
@@ -36,7 +38,7 @@ A cross-platform **Automatic Train Operation (ATO)** assistant and cab display H
   - **Windows**: [UB-Mannheim Tesseract for Windows](https://github.com/UB-Mannheim/tesseract/wiki) installed at `C:\Program Files\Tesseract-OCR\`, placed in `.\Tesseract-OCR\`, or on `PATH`.
   - **Linux**: System `tesseract` + `libtesseract` (e.g. `tesseract-ocr` / `tesseract-data-eng`).
 - **Platform-specific capture & input**:
-  - **Windows 10 / 11**: `mss` and `pydirectinput` (installed automatically via `pyproject.toml`). Administrator privileges may be needed if Roblox ignores simulated DirectInput keystrokes.
+  - **Windows 10 / 11**: Native Win32 `PrintWindow` (Roblox-only capture) and Win32 `SendInput` (hardware scan codes + `Win32WindowFocuser`) work out of the box with zero extra drivers (`numpy`, `mss`, `pydirectinput`, and `tzdata` are installed via `pyproject.toml` / `requirements.txt`). Optional: [ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) driver for the `vigem_x360` virtual Xbox 360 controller backend; `pip install -e ".[dxgi]"` for `dxcam` DXGI capture. Administrator privileges may be needed if Roblox runs elevated.
   - **Linux (Wayland — e.g. Sober on KDE Plasma / KWin 6)**:
     - Screen capture: `dbus-python`, PyGObject (`gi`), GStreamer 1.0 with `pipewiresrc`, and `xdg-desktop-portal` (restore token is saved to `~/.config/brautodrive/portal_restore_token`).
     - Input: `evdev` with write permission to `/dev/uinput` (e.g. user in the `input` group with a udev rule for `/dev/uinput`). On KDE KWin 6, BRautodrive automatically focuses the game window via KWin D-Bus scripting during key batches and restores focus afterward.
@@ -131,24 +133,60 @@ Output binary: `dist\BRautodrive.exe`.
 | **全螢幕** / `F11` / `Esc` | Toggle or exit fullscreen mode |
 | `LAlt+RAlt` *(configurable)* | Global `ATO START` departure confirmation hotkey in `GoA2` mode |
 
+## Windows Capture, Unfocused Input & Virtual Gamepad (`vigem_x360`)
+
+### Roblox-Only Capture (`win32_window`)
+On Windows, `create_capturer("auto")` defaults to `win32_window` (`Win32WindowCapturer`). It targets `RobloxPlayerBeta.exe` (or UWP Roblox under `ApplicationFrameHost.exe`) while explicitly rejecting launchers, Roblox Studio, and browser tabs containing `"Roblox"`. Because it uses Win32 `PrintWindow`, OCR continues reading the Roblox HUD even while other windows cover Roblox, and pauses cleanly if Roblox is minimized.
+
+### Unfocused Input Behavior on Windows
+Modern `RobloxPlayerBeta.exe` builds drop **all** background game input while unfocused — including `WM_KEYDOWN` (`postmessage`), unfocused `SendInput`, and background `XInput` gamepad polling:
+- **Recommended (`win32_sendinput`, default):** Enable `auto_focus` + `restore_focus` in **Settings → 擷取與輸入 (Capture/Input)**. `Win32WindowFocuser` briefly brings Roblox to the foreground (`AttachThreadInput` + `SetForegroundWindow` + `SwitchToThisWindow` fallback), delivers the entire batched input sequence via hardware scan codes, and restores your previous window.
+- **True hands-off background operation:** Run Roblox inside a separate VM or sandboxed desktop (e.g., Hyper-V / VMware / Windows Sandbox) so Roblox remains the foreground window of its own desktop while you use your host normally.
+- **`postmessage` (experimental):** Sends `WM_KEYDOWN`/`WM_KEYUP` directly to Roblox's HWND without stealing focus, but Roblox gameplay `UserInputService` controls ignore background window messages.
+
+### ViGEmBus Xbox 360 Virtual Controller (`vigem_x360`)
+Select `vigem_x360` in **Settings → 擷取與輸入 (Capture/Input)** (or set `BRAUTODRIVE_INPUT=vigem_x360`) to emulate a wired Xbox 360 controller directly against the installed [Nefarius ViGEmBus](https://github.com/ViGEm/ViGEmBus/releases) kernel driver via Win32 SetupAPI + `DeviceIoControl` (no `.NET` or `vgamepad` dependency required).
+
+Configure British Railway's in-game **Controls** settings to match `BRMascon` for full compatibility:
+
+| British Railway Action | Keyboard | BR Gamepad | Virtual Xbox 360 Control |
+| --- | --- | --- | --- |
+| Throttle Up *(Combined: Power Up / Release Brake)* | `W` | `R2` | Right Trigger (`bRightTrigger = 255`) |
+| Throttle Down *(Combined: Power Down / Apply Brake)* | `S` | `R1` | Right Shoulder / RB (`0x0200`) |
+| Apply Brake *(Two-handle)* | `A` | `L2` | Left Trigger (`bLeftTrigger = 255`) |
+| Release Brake *(Two-handle)* | `D` | `L1` | Left Shoulder / LB (`0x0100`) |
+| AWS Acknowledge | `Q` | `B` | `B` button (`0x2000`) |
+| Emergency Brake | `E` | `R3` | Right Thumb / R3 (`0x0080`) |
+| Open/Close Doors, Signal Bell, Interact | `T` / `F` | `X` | `X` button (`0x4000`) |
+| Raise/Lower Pantograph | `P` | `DPadLeft` | D-Pad Left (`0x0004`) |
+| Start/Stop Engine | `O` | `DPadRight` | D-Pad Right (`0x0008`) |
+| Horn (High) / Horn (Low) | `H` / `B` | `DPadUp` / `DPadDown` | D-Pad Up (`0x0001`) / Down (`0x0002`) |
+| Toggle Battery | `9` | *(unbound)* | Falls back to `Win32SendInputKeySender` |
+
 ## Environment Variables
+
+All runtime capture, input, focus, and OCR options below can also be configured directly in **參數設定 → 擷取與輸入** and persisted in `profiles/settings.json`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `BRAUTODRIVE_CAPTURE` | `auto` | Force screen capture backend: `auto`, `pipewire`, or `mss` |
-| `BRAUTODRIVE_INPUT` | `auto` | Force keyboard backend: `auto`, `evdev`, `xdotool`, `pydirectinput`, or `null` |
-| `BRAUTODRIVE_OCR_BACKEND` | *(auto)* | Set to `pytesseract` to bypass in-process `libtesseract` (`ctypes`) |
-| `BRAUTODRIVE_TARGET_WINDOW` | `org.vinegarhq.sober,sober,roblox` | Comma-separated window classes/captions for KWin auto-focus on Wayland |
-| `BRAUTODRIVE_AUTO_FOCUS` | `1` | Enable (`1`) or disable (`0`) KWin temporary window focus before sending `evdev` keys |
-| `BRAUTODRIVE_RESTORE_FOCUS` | `1` | Restore previously active window/desktop after KWin focus-switched key batches |
-| `BRAUTODRIVE_FOCUS_SETTLE_MS` | `220` | Delay (ms) after focusing target window before sending keys |
-| `BRAUTODRIVE_RESTORE_DELAY_MS` | `100` | Delay (ms) after sending keys before restoring previous window focus |
+| `BRAUTODRIVE_CAPTURE` | `auto` | Force capture backend: `auto`, `win32_window`, `mss`, `dxgi`, or `pipewire` |
+| `BRAUTODRIVE_INPUT` | `auto` | Force input backend: `auto`, `win32_sendinput`, `vigem_x360`, `pydirectinput`, `postmessage`, `evdev`, `xdotool`, or `null` |
+| `BRAUTODRIVE_POINTER` | `auto` | Force pointer backend for GoA4 clicks: `auto`, `win32`, `evdev`, `xdotool`, or `null` |
+| `BRAUTODRIVE_OCR_BACKEND` | *(auto)* | Set to `libtesseract` or `pytesseract` |
+| `BRAUTODRIVE_OCR_WORKERS` | `auto` (`0`) | Parallel OCR worker thread count (`0` = auto) |
+| `BRAUTODRIVE_TARGET_WINDOW` | *(platform default)* | Comma-separated target process/window names (Windows: `RobloxPlayerBeta.exe,Roblox`; Linux: `org.vinegarhq.sober,sober,roblox`) |
+| `BRAUTODRIVE_AUTO_FOCUS` | `1` | Enable (`1`) or disable (`0`) temporary target window focus before sending input batches (`Win32WindowFocuser` / `KWinWindowFocuser`) |
+| `BRAUTODRIVE_RESTORE_FOCUS` | `1` | Restore previously active window/desktop after focus-switched input batches |
+| `BRAUTODRIVE_FOCUS_SETTLE_MS` | `50` (Win) / `220` (Linux) | Delay (ms) after focusing target window before sending inputs |
+| `BRAUTODRIVE_RESTORE_DELAY_MS` | `35` (Win) / `100` (Linux) | Delay (ms) after sending inputs before restoring previous window focus |
 | `BRAUTODRIVE_X11_DISPLAY` | *(unset)* | Override `DISPLAY` for `xdotool` backend |
 | `BRAUTODRIVE_X11_WINDOW` | *(unset)* | Target X11 window ID for `xdotool` backend |
 
 ## Running Tests
 
 ```bash
+python -m unittest discover -s tests -v
+# or if pytest is installed:
 pytest
 ```
 
@@ -175,13 +213,15 @@ BRautodrive/
         ├── __main__.py                      # `python -m brautodrive` entry point
         ├── app.py                           # CLI arg parsing (`--regions`) & app bootstrap
         ├── ato.py                           # Physics-based ATO envelope, flare-out, PID & curve learning
-        ├── capture.py                       # Screen capture backends (PipeWire Wayland & mss)
+        ├── capture.py                       # Capture backends (Win32 PrintWindow, mss, DXGI, PipeWire Wayland)
         ├── config.py                        # Default regions, thresholds & timing constants
         ├── controls.py                      # Key simulation workers & Arcade speed helpers
-        ├── input_backend.py                 # Keyboard backends (DirectInput, evdev/uinput + KWin, xdotool)
+        ├── goa4.py                          # GoA4 automated route/menu click state machine
+        ├── input_backend.py                 # Input backends (Win32 SendInput, ViGEm X360, PostMessage, DirectInput, evdev+KWin, xdotool)
         ├── ocr.py                           # HUD preprocessing, signal/gauge/prompt parsers
         ├── ocr_engine.py                    # In-process libtesseract (ctypes) & pixel-diff OCR cache
-        ├── platform_win.py                  # Win32 DPI/console setup & Tesseract discovery
+        ├── platform_win.py                  # Win32 DPI, Roblox window discovery/geometry & Tesseract discovery
+        ├── pointer_backend.py               # Pointer backends for GoA4 (Win32 SendInput + focuser, evdev, xdotool)
         ├── profiles.py                      # JSON train & region profile persistence
         ├── region_editor.py                 # Interactive HUD Region Profile Editor GUI
         ├── settings.py                      # Settings schema, validation & JSON persistence

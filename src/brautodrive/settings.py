@@ -43,10 +43,29 @@ VALID_GOA_MODES: tuple[str, ...] = ("GoA2", "GoA3", "GoA4")
 VALID_GOA4_POLICIES: tuple[str, ...] = ("coins_per_min", "highest_coins", "shortest", "random")
 VALID_SERVICE_TYPES: tuple[str, ...] = ("ECS", "Intercity", "Semifast", "Regional", "Shuttle")
 VALID_FILTER_FALLBACKS: tuple[str, ...] = ("relax", "stop")
+VALID_CAPTURE_BACKENDS: tuple[str, ...] = ("auto", "roblox", "dxgi", "mss", "pipewire")
+VALID_INPUT_BACKENDS: tuple[str, ...] = (
+    "auto",
+    "vigem_x360",
+    "win32_sendinput",
+    "postmessage",
+    "pydirectinput",
+    "evdev",
+    "xdotool",
+    "null",
+)
+VALID_POINTER_BACKENDS: tuple[str, ...] = ("auto", "win32", "evdev", "xdotool", "null")
+VALID_OCR_BACKENDS: tuple[str, ...] = ("auto", "libtesseract", "pytesseract")
 _SERVICE_TYPE_BY_UPPER: dict[str, str] = {s.upper(): s for s in VALID_SERVICE_TYPES}
 DEFAULT_ATO_START_HOTKEY = "LAlt+RAlt"
 MIN_WINDOW_ALPHA = 0.35
 MAX_WINDOW_ALPHA = 1.00
+MIN_FOCUS_SETTLE_MS = 10
+MAX_FOCUS_SETTLE_MS = 1000
+MIN_RESTORE_DELAY_MS = 10
+MAX_RESTORE_DELAY_MS = 1000
+MIN_OCR_WORKERS = 1
+MAX_OCR_WORKERS = 4
 
 
 def _parse_clamped_float(raw: object, default: float, min_val: float, max_val: float) -> float:
@@ -102,6 +121,9 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     # Station & Platform Creep
     SettingSpec("station", "stop_margin_m", "一般停車安全餘量 (stop_margin_m)", "m", 0.0, 30.0, "未見停車標時的停車提前量"),
     SettingSpec("station", "stop_mark_margin_m", "停車標餘量 (stop_mark_margin_m)", "m", 0.0, 15.0, "偵測到停車標/月台末端時的停車餘量"),
+    SettingSpec("station", "stop_no_accel_dist_m", "停車前禁加速距離 (stop_no_accel_dist_m)", "m", 0.0, 200.0, "距離停車標/月台末端小於此距離時禁止加速"),
+    SettingSpec("station", "eoa_no_accel_dist_m", "紅燈前禁加速距離 (eoa_no_accel_dist_m)", "m", 0.0, 600.0, "接近紅燈 (EOA) 小於此距離時無條件禁止加速"),
+    SettingSpec("station", "eoa_max_accel_mph", "紅燈接近加速上限 (eoa_max_accel_mph)", "mph", 5.0, 80.0, "接近紅燈時超過此速度不再加速"),
     SettingSpec("station", "plat_entry_speed_mph", "進月台目標速 (plat_entry_speed_mph)", "mph", 5.0, 60.0, "進入月台起點時的目標速度"),
     SettingSpec("station", "plat_in_start_mph", "月台內起始上限 (plat_in_start_mph)", "mph", 5.0, 45.0, "進入月台後的初始最高速限"),
     SettingSpec("station", "plat_creep_min_mph", "月台緩行底速 (plat_creep_min_mph)", "mph", 1.0, 20.0, "月台遞減曲線的最低緩行速度"),
@@ -218,6 +240,9 @@ class AppSettings:
     # Station & Platform Creep
     stop_margin_m: float = ATOParams.stop_margin_m
     stop_mark_margin_m: float = ATOParams.stop_mark_margin_m
+    stop_no_accel_dist_m: float = ATOParams.stop_no_accel_dist_m
+    eoa_no_accel_dist_m: float = ATOParams.eoa_no_accel_dist_m
+    eoa_max_accel_mph: float = ATOParams.eoa_max_accel_mph
     plat_entry_speed_mph: float = ATOParams.plat_entry_speed_mph
     plat_in_start_mph: float = ATOParams.plat_in_start_mph
     plat_creep_min_mph: float = ATOParams.plat_creep_min_mph
@@ -248,6 +273,18 @@ class AppSettings:
     ato_start_hotkey: str = DEFAULT_ATO_START_HOTKEY
     goa4: GoA4Settings = field(default_factory=GoA4Settings)
 
+    # Capture, Input, Focus & OCR
+    capture_backend: str = "auto"
+    input_backend: str = "auto"
+    pointer_backend: str = "auto"
+    target_window: str = ""
+    auto_focus: bool = True
+    restore_focus: bool = True
+    focus_settle_ms: int = 50
+    restore_delay_ms: int = 35
+    ocr_backend: str = "auto"
+    ocr_workers: int = 2
+
     @classmethod
     def from_dict(cls, data: dict) -> "AppSettings":
         defaults = cls()
@@ -274,7 +311,63 @@ class AppSettings:
 
         kwargs["goa4"] = GoA4Settings.from_dict(data.get("goa4"))
 
+        cb = str(data.get("capture_backend", defaults.capture_backend)).strip().lower()
+        kwargs["capture_backend"] = cb if cb in VALID_CAPTURE_BACKENDS else defaults.capture_backend
+
+        ib = str(data.get("input_backend", defaults.input_backend)).strip().lower()
+        kwargs["input_backend"] = ib if ib in VALID_INPUT_BACKENDS else defaults.input_backend
+
+        pb = str(data.get("pointer_backend", defaults.pointer_backend)).strip().lower()
+        kwargs["pointer_backend"] = pb if pb in VALID_POINTER_BACKENDS else defaults.pointer_backend
+
+        tw = data.get("target_window", defaults.target_window)
+        kwargs["target_window"] = "" if tw is None else str(tw).strip()
+
+        kwargs["auto_focus"] = bool(data.get("auto_focus", defaults.auto_focus))
+        kwargs["restore_focus"] = bool(data.get("restore_focus", defaults.restore_focus))
+        kwargs["focus_settle_ms"] = _parse_clamped_int(
+            data.get("focus_settle_ms"),
+            defaults.focus_settle_ms,
+            MIN_FOCUS_SETTLE_MS,
+            MAX_FOCUS_SETTLE_MS,
+        )
+        kwargs["restore_delay_ms"] = _parse_clamped_int(
+            data.get("restore_delay_ms"),
+            defaults.restore_delay_ms,
+            MIN_RESTORE_DELAY_MS,
+            MAX_RESTORE_DELAY_MS,
+        )
+
+        ob = str(data.get("ocr_backend", defaults.ocr_backend)).strip().lower()
+        kwargs["ocr_backend"] = ob if ob in VALID_OCR_BACKENDS else defaults.ocr_backend
+        kwargs["ocr_workers"] = _parse_clamped_int(
+            data.get("ocr_workers"),
+            defaults.ocr_workers,
+            MIN_OCR_WORKERS,
+            MAX_OCR_WORKERS,
+        )
+
         return cls(**kwargs)
+
+    def apply_runtime_env(self) -> None:
+        """Synchronize Capture, Input, Focus, and OCR settings into process env vars."""
+        def _set_or_clear(name: str, value: str, clear_when: tuple[str, ...] = ("", "auto")) -> None:
+            v = value.strip()
+            if v.lower() in clear_when:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = v
+
+        _set_or_clear("BRAUTODRIVE_CAPTURE", self.capture_backend)
+        _set_or_clear("BRAUTODRIVE_INPUT", self.input_backend)
+        _set_or_clear("BRAUTODRIVE_POINTER", self.pointer_backend)
+        _set_or_clear("BRAUTODRIVE_TARGET_WINDOW", self.target_window, clear_when=("",))
+        os.environ["BRAUTODRIVE_AUTO_FOCUS"] = "1" if self.auto_focus else "0"
+        os.environ["BRAUTODRIVE_RESTORE_FOCUS"] = "1" if self.restore_focus else "0"
+        os.environ["BRAUTODRIVE_FOCUS_SETTLE_MS"] = str(int(self.focus_settle_ms))
+        os.environ["BRAUTODRIVE_RESTORE_DELAY_MS"] = str(int(self.restore_delay_ms))
+        _set_or_clear("BRAUTODRIVE_OCR_BACKEND", self.ocr_backend)
+        os.environ["BRAUTODRIVE_OCR_WORKERS"] = str(int(self.ocr_workers))
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {}
@@ -297,6 +390,9 @@ class AppSettings:
             t_delay=self.t_delay,
             stop_margin_m=self.stop_margin_m,
             stop_mark_margin_m=self.stop_mark_margin_m,
+            stop_no_accel_dist_m=self.stop_no_accel_dist_m,
+            eoa_no_accel_dist_m=self.eoa_no_accel_dist_m,
+            eoa_max_accel_mph=self.eoa_max_accel_mph,
             speed_buffer_mph=self.speed_buffer_mph,
             plat_entry_speed_mph=self.plat_entry_speed_mph,
             plat_in_start_mph=self.plat_in_start_mph,

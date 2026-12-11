@@ -51,6 +51,7 @@ from .config import (
 )
 from .controls import (
     SpeedLimitDebouncer,
+    hold_key_until,
     in_plat_zone,
     press_key,
     press_t3,
@@ -77,11 +78,12 @@ from .ocr import (
     parse_hm_with_half,
     parse_sec,
     parse_signal_distance,
+    read_power_prompt_progress,
     read_throttle_bar,
     read_two_handle_brake_bar,
     read_two_handle_power_bar,
 )
-from .ocr_engine import RegionOCRCache
+from .ocr_engine import RegionOCRCache, reset_ocr_engine
 from .pointer_backend import close_pointer_sender, get_pointer_sender
 from .profiles import (
     TrainProfile,
@@ -95,15 +97,25 @@ from .settings import (
     AppSettings,
     DEFAULT_ATO_START_HOTKEY,
     GoA4Settings,
+    MAX_FOCUS_SETTLE_MS,
+    MAX_OCR_WORKERS,
+    MAX_RESTORE_DELAY_MS,
     MAX_WINDOW_ALPHA,
+    MIN_FOCUS_SETTLE_MS,
+    MIN_OCR_WORKERS,
+    MIN_RESTORE_DELAY_MS,
     MIN_WINDOW_ALPHA,
     SETTING_GROUPS,
     SETTING_SPECS,
     SPECS_BY_KEY,
+    VALID_CAPTURE_BACKENDS,
     VALID_DISPLAY_MODES,
     VALID_FILTER_FALLBACKS,
     VALID_GOA4_POLICIES,
     VALID_GOA_MODES,
+    VALID_INPUT_BACKENDS,
+    VALID_OCR_BACKENDS,
+    VALID_POINTER_BACKENDS,
     VALID_SERVICE_TYPES,
     load_app_settings,
     save_app_settings,
@@ -165,6 +177,10 @@ class BRMonitorApp:
         self._last_start_engines_t = 0.0
         self._last_pantograph_t = 0.0
         self._last_battery_t = 0.0
+        self._power_hold_active = None
+        self._power_hold_done = threading.Event()
+        self._power_hold_miss_cnt = 0
+        self._power_hold_last_ocr_t = 0.0
         self.spd_change_dir = self.zero_streak = self.cand_cnt = self.same_spd_cnt = self.arr_streak = self.spd_change_streak = 0
         self.last_act_t = self.last_sig_save_t = self.last_spd_change_t = self.key_busy_since = 0.0
         self.read_times = {}
@@ -179,6 +195,7 @@ class BRMonitorApp:
             self.train_profiles[0],
         )
         self.app_settings = load_app_settings()
+        self.app_settings.apply_runtime_env()
         self.display_mode = self.app_settings.display_mode
         self.window_alpha = self.app_settings.window_alpha
         self.goa_ctrl = GoADepartureController(self.app_settings.goa_mode)
@@ -191,6 +208,7 @@ class BRMonitorApp:
         self.last_adv_t = 0.0
         self._latest_frame = None
         self._capturer = None
+        self._reopen_capturer = False
         self._region_editor = None
         self._settings_dialog = None
         self._embedded_cab_panel: tk.Frame | None = None
@@ -748,7 +766,9 @@ class BRMonitorApp:
                 pass
 
     def _apply_settings(self, settings: AppSettings) -> None:
+        prev = self.app_settings
         self.app_settings = settings
+        settings.apply_runtime_env()
         self.adv_ctrl.set_ato_params(settings.to_ato_params())
         self.goa_ctrl.set_mode(settings.goa_mode)
         self.goa4_ctrl.update_settings(settings.goa4)
@@ -770,6 +790,26 @@ class BRMonitorApp:
             if hasattr(self, "_mode_var"):
                 self._mode_var.set(self._mode_label(settings.display_mode))
             self._mount_embedded_mode(settings.display_mode)
+
+        focus_or_target_changed = (
+            prev.target_window != settings.target_window
+            or prev.auto_focus != settings.auto_focus
+            or prev.restore_focus != settings.restore_focus
+            or prev.focus_settle_ms != settings.focus_settle_ms
+            or prev.restore_delay_ms != settings.restore_delay_ms
+        )
+        if prev.input_backend != settings.input_backend or focus_or_target_changed:
+            close_key_sender()
+            threading.Thread(target=get_key_sender, daemon=True).start()
+        if prev.pointer_backend != settings.pointer_backend or focus_or_target_changed:
+            close_pointer_sender()
+            self.goa4_ctrl.set_pointer(get_pointer_sender())
+        if prev.ocr_backend != settings.ocr_backend or prev.ocr_workers != settings.ocr_workers:
+            reset_ocr_engine()
+        if prev.capture_backend != settings.capture_backend or prev.target_window != settings.target_window:
+            with self.lock:
+                self._reopen_capturer = True
+
         try:
             save_app_settings(settings)
             self._log_status("已套用並儲存參數設定", level="action")
@@ -790,8 +830,8 @@ class BRMonitorApp:
         dlg = tk.Toplevel(self.root)
         self._settings_dialog = dlg
         dlg.title("參數設定 (Parameters)")
-        dlg.geometry("720x520")
-        dlg.minsize(640, 440)
+        dlg.geometry("840x580")
+        dlg.minsize(720, 480)
         bg, card, fg, mut = "#141820", "#1e293b", "#f1f5f9", "#94a3b8"
         dlg.configure(bg=bg)
         dlg.transient(self.root)
@@ -808,10 +848,36 @@ class BRMonitorApp:
         nb = ttk.Notebook(dlg, style="Settings.TNotebook")
         nb.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
 
+        def _make_scrollable_tab(title: str) -> tk.Frame:
+            outer = tk.Frame(nb, bg=card)
+            nb.add(outer, text=title)
+            canvas = tk.Canvas(outer, bg=card, highlightthickness=0, bd=0)
+            vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=vsb.set)
+            vsb.pack(side=tk.RIGHT, fill=tk.Y)
+            canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            inner = tk.Frame(canvas, bg=card, padx=12, pady=10)
+            win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+            def _on_inner_cfg(_e):
+                canvas.configure(scrollregion=canvas.bbox("all"))
+
+            def _on_canvas_cfg(e):
+                canvas.itemconfigure(win_id, width=e.width)
+
+            def _on_mousewheel(e):
+                delta = -1 if e.delta > 0 else 1
+                canvas.yview_scroll(delta, "units")
+
+            inner.bind("<Configure>", _on_inner_cfg)
+            canvas.bind("<Configure>", _on_canvas_cfg)
+            canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
+            canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+            return inner
+
         vars_by_key: dict[str, tk.StringVar] = {}
         for grp_id, grp_title in SETTING_GROUPS:
-            tab = tk.Frame(nb, bg=card, padx=12, pady=10)
-            nb.add(tab, text=grp_title)
+            tab = _make_scrollable_tab(grp_title)
             tab.columnconfigure(1, weight=0)
             tab.columnconfigure(3, weight=1)
 
@@ -859,8 +925,7 @@ class BRMonitorApp:
                 ).grid(row=row, column=3, sticky="w", pady=5)
 
         # Display & GoA tab
-        disp_tab = tk.Frame(nb, bg=card, padx=12, pady=10)
-        nb.add(disp_tab, text="顯示與 GoA (Display/GoA)")
+        disp_tab = _make_scrollable_tab("顯示與 GoA (Display/GoA)")
         disp_mode_v = tk.StringVar(value=self.app_settings.display_mode)
         goa_mode_v = tk.StringVar(value=self.app_settings.goa_mode)
         alpha_v = tk.StringVar(value=f"{self.app_settings.window_alpha:.2f}")
@@ -882,9 +947,81 @@ class BRMonitorApp:
         tk.Entry(disp_tab, textvariable=hotkey_v, width=14, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=3, column=1, sticky="w", pady=6, ipady=3)
         tk.Label(disp_tab, text="預設 LAlt+RAlt（以 + 串接多鍵同時按下）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
 
+        # Capture, Input, Focus & OCR tab
+        io_tab = _make_scrollable_tab("擷取與輸入 (Capture/Input)")
+        io_tab.columnconfigure(1, weight=0)
+        io_tab.columnconfigure(2, weight=1)
+        cap_backend_v = tk.StringVar(value=self.app_settings.capture_backend)
+        inp_backend_v = tk.StringVar(value=self.app_settings.input_backend)
+        ptr_backend_v = tk.StringVar(value=self.app_settings.pointer_backend)
+        target_win_v = tk.StringVar(value=self.app_settings.target_window)
+        auto_focus_v = tk.BooleanVar(value=bool(self.app_settings.auto_focus))
+        restore_focus_v = tk.BooleanVar(value=bool(self.app_settings.restore_focus))
+        focus_settle_v = tk.StringVar(value=str(self.app_settings.focus_settle_ms))
+        restore_delay_v = tk.StringVar(value=str(self.app_settings.restore_delay_ms))
+        ocr_backend_v = tk.StringVar(value=self.app_settings.ocr_backend)
+        ocr_workers_v = tk.StringVar(value=str(self.app_settings.ocr_workers))
+
+        tk.Label(io_tab, text="畫面擷取後端 (capture_backend)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=5)
+        ttk.Combobox(io_tab, textvariable=cap_backend_v, values=list(VALID_CAPTURE_BACKENDS), state="readonly", width=16).grid(row=0, column=1, sticky="w", pady=5)
+        tk.Label(io_tab, text="auto=僅擷取 Roblox 視窗 (Windows) / PipeWire (Wayland)；也可選 dxgi / mss", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=0, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="鍵盤輸入後端 (input_backend)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=5)
+        ttk.Combobox(io_tab, textvariable=inp_backend_v, values=list(VALID_INPUT_BACKENDS), state="readonly", width=16).grid(row=1, column=1, sticky="w", pady=5)
+        tk.Label(io_tab, text="vigem_x360=虛擬 Xbox 360 手把不搶焦點（需 ViGEmBus）；auto/win32_sendinput=掃描碼+自動切焦", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=1, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="滑鼠指標後端 (pointer_backend)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=2, column=0, sticky="w", padx=(0, 10), pady=5)
+        ttk.Combobox(io_tab, textvariable=ptr_backend_v, values=list(VALID_POINTER_BACKENDS), state="readonly", width=16).grid(row=2, column=1, sticky="w", pady=5)
+        tk.Label(io_tab, text="GoA4 自動點擊使用的滑鼠後端（預設 auto）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=2, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="目標視窗名稱 (target_window)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=3, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Entry(io_tab, textvariable=target_win_v, width=18, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT).grid(row=3, column=1, sticky="ew", pady=5, ipady=3)
+        tk.Label(io_tab, text="留空=自動偵測 Roblox/Sober；可填逗號分隔之程序/視窗名", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="非焦點自動切焦 (auto_focus)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=4, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Checkbutton(
+            io_tab,
+            text="Roblox 在背景時自動短暫切至前景送出按鍵/點擊",
+            variable=auto_focus_v,
+            bg=card,
+            fg=fg,
+            selectcolor="#0f172a",
+            activebackground=card,
+            activeforeground=fg,
+            font=(UI_FONT, 9),
+        ).grid(row=4, column=1, columnspan=2, sticky="w", pady=5)
+
+        tk.Label(io_tab, text="送出後恢復焦點 (restore_focus)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=5, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Checkbutton(
+            io_tab,
+            text="按鍵/點擊送完後自動切回原本使用中的視窗",
+            variable=restore_focus_v,
+            bg=card,
+            fg=fg,
+            selectcolor="#0f172a",
+            activebackground=card,
+            activeforeground=fg,
+            font=(UI_FONT, 9),
+        ).grid(row=5, column=1, columnspan=2, sticky="w", pady=5)
+
+        tk.Label(io_tab, text="切焦穩定延遲 (focus_settle_ms)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=6, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Entry(io_tab, textvariable=focus_settle_v, width=10, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=6, column=1, sticky="w", pady=5, ipady=3)
+        tk.Label(io_tab, text=f"ms，範圍 [{MIN_FOCUS_SETTLE_MS}..{MAX_FOCUS_SETTLE_MS}]（切換至 Roblox 後等待就緒）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=6, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="恢復焦點延遲 (restore_delay_ms)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=7, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Entry(io_tab, textvariable=restore_delay_v, width=10, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=7, column=1, sticky="w", pady=5, ipady=3)
+        tk.Label(io_tab, text=f"ms，範圍 [{MIN_RESTORE_DELAY_MS}..{MAX_RESTORE_DELAY_MS}]（最後放開按鍵後等待再切回）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=7, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="OCR 引擎後端 (ocr_backend)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=8, column=0, sticky="w", padx=(0, 10), pady=5)
+        ttk.Combobox(io_tab, textvariable=ocr_backend_v, values=list(VALID_OCR_BACKENDS), state="readonly", width=16).grid(row=8, column=1, sticky="w", pady=5)
+        tk.Label(io_tab, text="auto=優先內嵌 libtesseract，失敗回退 pytesseract", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=8, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(io_tab, text="OCR 並行執行緒 (ocr_workers)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=9, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Entry(io_tab, textvariable=ocr_workers_v, width=10, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=9, column=1, sticky="w", pady=5, ipady=3)
+        tk.Label(io_tab, text=f"範圍 [{MIN_OCR_WORKERS}..{MAX_OCR_WORKERS}]（libtesseract 執行緒池大小）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=9, column=2, sticky="w", padx=(10, 0))
+
         # GoA4 Route tab
-        goa4_tab = tk.Frame(nb, bg=card, padx=12, pady=10)
-        nb.add(goa4_tab, text="GoA4 路線 (GoA4)")
+        goa4_tab = _make_scrollable_tab("GoA4 路線 (GoA4)")
         goa4_tab.columnconfigure(1, weight=1)
         g4 = self.app_settings.goa4
         goa4_reset_flag = [False]
@@ -902,6 +1039,11 @@ class BRMonitorApp:
         goa4_max_stops_v = tk.StringVar(value="" if g4.max_stops is None else str(g4.max_stops))
         goa4_fallback_v = tk.StringVar(value=g4.filter_fallback)
         goa4_scrolls_v = tk.StringVar(value=str(g4.max_scrolls))
+        goa4_poll_v = tk.StringVar(value=f"{g4.poll_interval_sec:g}")
+        goa4_click_cd_v = tk.StringVar(value=f"{g4.click_cooldown_sec:g}")
+        goa4_retries_v = tk.StringVar(value=str(g4.max_retries))
+        goa4_hud_grace_v = tk.StringVar(value=f"{g4.hud_missing_grace_sec:g}")
+        goa4_hud_timeout_v = tk.StringVar(value=f"{g4.hud_ready_timeout_sec:g}")
 
         tk.Label(goa4_tab, text="選路策略 (policy)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=4)
         ttk.Combobox(goa4_tab, textvariable=goa4_policy_v, values=list(VALID_GOA4_POLICIES), state="readonly", width=16).grid(row=0, column=1, sticky="w", pady=4)
@@ -976,6 +1118,26 @@ class BRMonitorApp:
         tk.Entry(goa4_tab, textvariable=goa4_scrolls_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=8, column=1, sticky="w", pady=4, ipady=3)
         tk.Label(goa4_tab, text="範圍 [0..10]，0 表示僅從目前可見卡片挑選", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=8, column=2, sticky="w", padx=(10, 0))
 
+        tk.Label(goa4_tab, text="畫面偵測週期 (poll_interval_sec)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=9, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_poll_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=9, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="秒，範圍 [0.1..10]（GoA4 掃描選路介面間隔）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=9, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="點擊冷卻時間 (click_cooldown_sec)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=10, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_click_cd_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=10, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="秒，範圍 [0.2..10]（兩次自動點擊間的最短間隔）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=10, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="單步最大重試 (max_retries)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=11, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_retries_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=11, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="次，範圍 [1..20]（同一畫面步驟重試上限）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=11, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="HUD 消失寬限 (hud_missing_grace_sec)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=12, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_hud_grace_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=12, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="秒，範圍 [0..10]（判定結算/選路前的 HUD 消失寬限）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=12, column=2, sticky="w", padx=(10, 0))
+
+        tk.Label(goa4_tab, text="HUD 載入逾時 (hud_ready_timeout_sec)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=13, column=0, sticky="w", padx=(0, 10), pady=4)
+        tk.Entry(goa4_tab, textvariable=goa4_hud_timeout_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=13, column=1, sticky="w", pady=4, ipady=3)
+        tk.Label(goa4_tab, text="秒，範圍 [2..120]（確認開班後等待駕駛 HUD 出現上限）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=13, column=2, sticky="w", padx=(10, 0))
+
         err_v = tk.StringVar(value="")
         tk.Label(dlg, textvariable=err_v, font=(UI_FONT, 9), bg=bg, fg="#f87171", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 4))
 
@@ -987,6 +1149,16 @@ class BRMonitorApp:
             goa_mode_v.set(defaults.goa_mode)
             alpha_v.set(f"{defaults.window_alpha:.2f}")
             hotkey_v.set(defaults.ato_start_hotkey)
+            cap_backend_v.set(defaults.capture_backend)
+            inp_backend_v.set(defaults.input_backend)
+            ptr_backend_v.set(defaults.pointer_backend)
+            target_win_v.set(defaults.target_window)
+            auto_focus_v.set(bool(defaults.auto_focus))
+            restore_focus_v.set(bool(defaults.restore_focus))
+            focus_settle_v.set(str(defaults.focus_settle_ms))
+            restore_delay_v.set(str(defaults.restore_delay_ms))
+            ocr_backend_v.set(defaults.ocr_backend)
+            ocr_workers_v.set(str(defaults.ocr_workers))
             g4_def = defaults.goa4
             goa4_policy_v.set(g4_def.policy)
             for st, bv in goa4_svc_vars.items():
@@ -1000,6 +1172,11 @@ class BRMonitorApp:
             goa4_max_stops_v.set("" if g4_def.max_stops is None else str(g4_def.max_stops))
             goa4_fallback_v.set(g4_def.filter_fallback)
             goa4_scrolls_v.set(str(g4_def.max_scrolls))
+            goa4_poll_v.set(f"{g4_def.poll_interval_sec:g}")
+            goa4_click_cd_v.set(f"{g4_def.click_cooldown_sec:g}")
+            goa4_retries_v.set(str(g4_def.max_retries))
+            goa4_hud_grace_v.set(f"{g4_def.hud_missing_grace_sec:g}")
+            goa4_hud_timeout_v.set(f"{g4_def.hud_ready_timeout_sec:g}")
             goa4_reset_flag[0] = True
             err_v.set("已填入預設值，請點選「套用並儲存」生效")
 
@@ -1062,11 +1239,78 @@ class BRMonitorApp:
                 err_v.set("清單最大捲動次數必須介於 0 與 10 之間")
                 return
 
+            try:
+                focus_settle_ms = int(focus_settle_v.get().strip())
+                if not (MIN_FOCUS_SETTLE_MS <= focus_settle_ms <= MAX_FOCUS_SETTLE_MS):
+                    raise ValueError
+            except ValueError:
+                err_v.set(f"切焦穩定延遲必須介於 {MIN_FOCUS_SETTLE_MS} 與 {MAX_FOCUS_SETTLE_MS} ms 之間")
+                return
+
+            try:
+                restore_delay_ms = int(restore_delay_v.get().strip())
+                if not (MIN_RESTORE_DELAY_MS <= restore_delay_ms <= MAX_RESTORE_DELAY_MS):
+                    raise ValueError
+            except ValueError:
+                err_v.set(f"恢復焦點延遲必須介於 {MIN_RESTORE_DELAY_MS} 與 {MAX_RESTORE_DELAY_MS} ms 之間")
+                return
+
+            try:
+                ocr_workers = int(ocr_workers_v.get().strip())
+                if not (MIN_OCR_WORKERS <= ocr_workers <= MAX_OCR_WORKERS):
+                    raise ValueError
+            except ValueError:
+                err_v.set(f"OCR 並行執行緒必須介於 {MIN_OCR_WORKERS} 與 {MAX_OCR_WORKERS} 之間")
+                return
+
+            def _parse_range_float(raw: str, lo: float, hi: float, label: str) -> tuple[float | None, str | None]:
+                try:
+                    v = float(raw.strip())
+                    if not (lo <= v <= hi):
+                        raise ValueError
+                    return v, None
+                except ValueError:
+                    return None, f"{label} 必須介於 {lo:g} 與 {hi:g} 之間"
+
+            poll_sec, err = _parse_range_float(goa4_poll_v.get(), 0.1, 10.0, "GoA4 畫面偵測週期")
+            if err is not None:
+                err_v.set(err)
+                return
+            click_cd_sec, err = _parse_range_float(goa4_click_cd_v.get(), 0.2, 10.0, "GoA4 點擊冷卻時間")
+            if err is not None:
+                err_v.set(err)
+                return
+            try:
+                max_retries = int(goa4_retries_v.get().strip())
+                if not (1 <= max_retries <= 20):
+                    raise ValueError
+            except ValueError:
+                err_v.set("GoA4 單步最大重試必須介於 1 與 20 之間")
+                return
+            hud_grace_sec, err = _parse_range_float(goa4_hud_grace_v.get(), 0.0, 10.0, "GoA4 HUD 消失寬限")
+            if err is not None:
+                err_v.set(err)
+                return
+            hud_timeout_sec, err = _parse_range_float(goa4_hud_timeout_v.get(), 2.0, 120.0, "GoA4 HUD 載入逾時")
+            if err is not None:
+                err_v.set(err)
+                return
+
             hk = hotkey_v.get().strip() or DEFAULT_ATO_START_HOTKEY
             parsed["display_mode"] = disp_mode_v.get()
             parsed["goa_mode"] = goa_mode_v.get()
             parsed["window_alpha"] = a_val
             parsed["ato_start_hotkey"] = hk
+            parsed["capture_backend"] = cap_backend_v.get()
+            parsed["input_backend"] = inp_backend_v.get()
+            parsed["pointer_backend"] = ptr_backend_v.get()
+            parsed["target_window"] = target_win_v.get().strip()
+            parsed["auto_focus"] = bool(auto_focus_v.get())
+            parsed["restore_focus"] = bool(restore_focus_v.get())
+            parsed["focus_settle_ms"] = focus_settle_ms
+            parsed["restore_delay_ms"] = restore_delay_ms
+            parsed["ocr_backend"] = ocr_backend_v.get()
+            parsed["ocr_workers"] = ocr_workers
 
             goa4_base = GoA4Settings().to_dict() if goa4_reset_flag[0] else self.app_settings.goa4.to_dict()
             goa4_base.update(
@@ -1086,6 +1330,11 @@ class BRMonitorApp:
                     "max_stops": max_stops,
                     "filter_fallback": goa4_fallback_v.get(),
                     "max_scrolls": max_scrolls,
+                    "poll_interval_sec": poll_sec,
+                    "click_cooldown_sec": click_cd_sec,
+                    "max_retries": max_retries,
+                    "hud_missing_grace_sec": hud_grace_sec,
+                    "hud_ready_timeout_sec": hud_timeout_sec,
                 }
             )
             parsed["goa4"] = goa4_base
@@ -1649,6 +1898,45 @@ class BRMonitorApp:
             except (tk.TclError, RuntimeError):
                 pass
 
+    def _start_power_hold(self, flag: str, key: str, label: str) -> bool:
+        """Hold a power-up key (O / P / 9) until the progress bar fills or the prompt clears."""
+        with self.lock:
+            if self._power_hold_active is not None:
+                return False
+            self._power_hold_active = flag
+            self._power_hold_done.clear()
+            self._power_hold_miss_cnt = 0
+            self._power_hold_last_ocr_t = 0.0
+
+        def _worker():
+            try:
+                held = hold_key_until(
+                    key,
+                    lambda: (
+                        self._power_hold_done.is_set()
+                        or not self.monitoring
+                        or not self.goa_ctrl.auto_doors_enabled
+                    ),
+                    min_hold=0.30,
+                    max_hold=5.0,
+                    poll_interval=0.04,
+                )
+                self._ui(alt=f"remindUI：{label} 長按 {key.upper()} 鍵完成（{held:.1f}s）")
+            finally:
+                end_t = time.monotonic()
+                with self.lock:
+                    self._power_hold_active = None
+                    if flag == "start_engines":
+                        self._last_start_engines_t = end_t
+                    elif flag == "raise_pantograph":
+                        self._last_pantograph_t = end_t
+                    elif flag == "enable_battery":
+                        self._last_battery_t = end_t
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._ui(alt=f"remindUI 偵測到 {label}，持續按住 {key.upper()} 鍵直到進度條填滿...")
+        return True
+
     def _poll(self, key, now, fn, default=None, interval=None):
         eff_int = self.app_settings.read_interval if interval is None else interval
         if (now - self.read_times.get(key, -1e9)) < eff_int:
@@ -2095,6 +2383,27 @@ class BRMonitorApp:
             with self.lock:
                 self._capturer = sct
             while not self.stop_ev.is_set():
+                reopen = False
+                with self.lock:
+                    if self._reopen_capturer:
+                        self._reopen_capturer = False
+                        reopen = True
+                if reopen:
+                    try:
+                        sct.close()
+                    except Exception:
+                        pass
+                    new_cap = create_capturer()
+                    try:
+                        new_cap.open()
+                        capturer = new_cap
+                        sct = new_cap
+                        with self.lock:
+                            self._capturer = sct
+                    except Exception as e:
+                        self._ui(det=f"切換畫面擷取失敗：{e}", alt=f"切換畫面擷取失敗：{e}", alt_level="error")
+                        time.sleep(0.5)
+                        continue
                 if not self.monitoring:
                     time.sleep(0.15)
                     continue
@@ -2158,6 +2467,25 @@ class BRMonitorApp:
                                 self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
 
                     if self.remindUI:
+                        active_power_flag = self._power_hold_active
+                        if active_power_flag is not None and not self._power_hold_done.is_set():
+                            r_img_live = grab_rgb(sct, regs["remindUI"], frame=frame)
+                            prog = read_power_prompt_progress(r_img_live)
+                            if prog is not None and prog >= 0.96:
+                                self._power_hold_done.set()
+                            elif prog is not None:
+                                self._power_hold_miss_cnt = 0
+                            elif (now - self._power_hold_last_ocr_t) >= 0.12:
+                                self._power_hold_last_ocr_t = now
+                                live_txt = ocr_img(r_img_live, psm=6, inv=True, **okw)
+                                live_flags = classify_remind_ui(live_txt)
+                                if not live_flags.get(active_power_flag):
+                                    self._power_hold_miss_cnt += 1
+                                    if self._power_hold_miss_cnt >= 2:
+                                        self._power_hold_done.set()
+                                else:
+                                    self._power_hold_miss_cnt = 0
+
                         def _read_remind():
                             r_img = grab_rgb(sct, regs["remindUI"], frame=frame)
                             return self._ocr_cache.get_or_compute(
@@ -2237,19 +2565,13 @@ class BRMonitorApp:
                             else:
                                 self.aws_trig = False
 
-                            if self.goa_ctrl.auto_doors_enabled:
-                                if rflags.get("start_engines") and (now - self._last_start_engines_t) >= 4.0:
-                                    self._last_start_engines_t = now
-                                    threading.Thread(target=press_key, args=("o", 0.06), daemon=True).start()
-                                    self._ui(alt="remindUI 偵測到 Start Engines，已按 O 鍵啟動引擎")
-                                if rflags.get("raise_pantograph") and (now - self._last_pantograph_t) >= 4.0:
-                                    self._last_pantograph_t = now
-                                    threading.Thread(target=press_key, args=("p", 0.06), daemon=True).start()
-                                    self._ui(alt="remindUI 偵測到 Pantograph，已按 P 鍵升弓")
-                                if rflags.get("enable_battery") and (now - self._last_battery_t) >= 4.0:
-                                    self._last_battery_t = now
-                                    threading.Thread(target=press_key, args=("9", 0.06), daemon=True).start()
-                                    self._ui(alt="remindUI 偵測到 Battery，已按 9 鍵開啟電池")
+                            if self.goa_ctrl.auto_doors_enabled and self._power_hold_active is None:
+                                if rflags.get("start_engines") and (now - self._last_start_engines_t) >= 1.5:
+                                    self._start_power_hold("start_engines", "o", "Start Engines")
+                                elif rflags.get("raise_pantograph") and (now - self._last_pantograph_t) >= 1.5:
+                                    self._start_power_hold("raise_pantograph", "p", "Raise Pantograph")
+                                elif rflags.get("enable_battery") and (now - self._last_battery_t) >= 1.5:
+                                    self._start_power_hold("enable_battery", "9", "Enable Battery")
 
                             if rflags["door_closed"]:
                                 self.open_doors_ready = False

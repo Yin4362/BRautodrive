@@ -82,6 +82,23 @@ def press_key(key, hold=0.06):
     get_key_sender().press_key(key, hold=hold)
 
 
+def hold_key_until(
+    key,
+    should_release,
+    *,
+    min_hold=0.25,
+    max_hold=5.0,
+    poll_interval=0.04,
+):
+    return get_key_sender().hold_key_until(
+        key,
+        should_release,
+        min_hold=min_hold,
+        max_hold=max_hold,
+        poll_interval=poll_interval,
+    )
+
+
 def press_t3(interval=0.10, delay=DOOR_DELAY):
     if delay > 0:
         time.sleep(delay)

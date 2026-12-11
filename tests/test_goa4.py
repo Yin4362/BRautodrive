@@ -647,6 +647,7 @@ class TestGoA4Controller(unittest.TestCase):
         )
 
         detections = [
+            ScreenDetection(screen=RouteScreen.NONE),
             ScreenDetection(screen=RouteScreen.ROUTE_COMPLETED, action_button=(960.0, 620.0)),
             ScreenDetection(
                 screen=RouteScreen.CHOOSE_DESTINATION,
@@ -673,20 +674,15 @@ class TestGoA4Controller(unittest.TestCase):
             consist_detector=lambda _f: None,
         )
 
-        # Normal driving (HUD visible) -> stays idle, no clicks
+        # Normal driving (HUD visible, screen=NONE) -> stays idle, no clicks
         act = ctrl.step(frame, hud_visible=True, now=0.0, active=True)
         self.assertIsInstance(act, GoA4Action)
         self.assertEqual(act.state, "idle")
         self.assertFalse(act.pause_ato)
         self.assertEqual(len(pointer.events), 0)
 
-        # Within HUD missing grace window -> still idle
-        act_grace = ctrl.step(frame, hud_visible=False, now=0.5, active=True)
-        self.assertEqual(act_grace.state, "idle")
-        self.assertEqual(len(pointer.events), 0)
-
-        # 1) ROUTE_COMPLETED -> pause ATO + click Choose Next Route
-        act1 = ctrl.step(frame, hud_visible=False, now=1.5, active=True)
+        # 1) ROUTE_COMPLETED -> pause ATO + click Choose Next Route immediately (no HUD grace gate)
+        act1 = ctrl.step(frame, hud_visible=False, now=0.6, active=True)
         self.assertEqual(act1.state, "route_completed")
         self.assertTrue(act1.pause_ato)
         self.assertTrue(act1.reset_route_state)
@@ -694,20 +690,20 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual((pointer.events[0]["x"], pointer.events[0]["y"]), (960.0, 620.0))
 
         # 2) CHOOSE_DESTINATION -> pick Cuffley (20 cpm vs 5 cpm)
-        act2 = ctrl.step(frame, hud_visible=False, now=3.0, active=True)
+        act2 = ctrl.step(frame, hud_visible=False, now=2.0, active=True)
         self.assertEqual(act2.state, "choose_destination")
         self.assertTrue(act2.pause_ato)
         self.assertEqual(len(pointer.events), 2)
         self.assertEqual((pointer.events[1]["x"], pointer.events[1]["y"]), (150.0, 390.0))
 
         # 3) CHOOSE_PATTERN -> pick Intercity (6 stops)
-        act3 = ctrl.step(frame, hud_visible=False, now=4.5, active=True)
+        act3 = ctrl.step(frame, hud_visible=False, now=3.5, active=True)
         self.assertEqual(act3.state, "choose_pattern")
         self.assertEqual(len(pointer.events), 3)
         self.assertEqual((pointer.events[2]["x"], pointer.events[2]["y"]), (150.0, 280.0))
 
         # 4) CONFIRM_START -> click Start Route, record visit, enter wait_hud_ready
-        act4 = ctrl.step(frame, hud_visible=False, now=6.0, active=True)
+        act4 = ctrl.step(frame, hud_visible=False, now=5.0, active=True)
         self.assertEqual(act4.state, "wait_hud_ready")
         self.assertTrue(act4.pause_ato)
         self.assertEqual(len(pointer.events), 4)
@@ -715,12 +711,12 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual(ctrl.visit_counts.get("Cuffley"), 1)
         self.assertEqual(ctrl.visit_order, ["Cuffley"])
 
-        # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks to resume ATO
-        act5 = ctrl.step(frame, hud_visible=True, now=7.0, active=True)
+        # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks (with screen=NONE) to resume ATO
+        act5 = ctrl.step(frame, hud_visible=True, now=6.0, active=True)
         self.assertEqual(act5.state, "wait_hud_ready")
         self.assertFalse(act5.resume_ato)
 
-        act6 = ctrl.step(frame, hud_visible=True, now=7.5, active=True)
+        act6 = ctrl.step(frame, hud_visible=True, now=6.5, active=True)
         self.assertEqual(act6.state, "idle")
         self.assertTrue(act6.resume_ato)
         self.assertFalse(act6.pause_ato)
@@ -982,12 +978,13 @@ class TestGoA4Controller(unittest.TestCase):
             click_cooldown_sec=1.0,
             hud_ready_timeout_sec=10.0,
         )
+        screen_state = [
+            ScreenDetection(screen=RouteScreen.CONFIRM_START, action_button=(1100.0, 990.0))
+        ]
         ctrl = GoA4Controller(
             settings=settings,
             pointer=pointer,
-            detector=lambda _f: ScreenDetection(
-                screen=RouteScreen.CONFIRM_START, action_button=(1100.0, 990.0)
-            ),
+            detector=lambda _f: screen_state[0],
             consist_detector=lambda _f: None,
         )
 
@@ -996,6 +993,7 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual(act1.state, "wait_hud_ready")
 
         # User switches to GoA2/GoA3 (active=False) mid-load while HUD becomes visible
+        screen_state[0] = ScreenDetection(screen=RouteScreen.NONE)
         act2 = ctrl.step(frame, hud_visible=True, now=2.0, active=False)
         self.assertEqual(act2.state, "idle")
         self.assertFalse(act2.resume_ato)
@@ -1044,12 +1042,18 @@ class TestGoA4Controller(unittest.TestCase):
         ctrl.step(frame, hud_visible=False, now=1.0, active=True)
         self.assertEqual(ctrl._pending_destination, "Cuffley")
 
-        # Transition to STATE_IDLE (HUD reappears) -> clears _pending_destination
+        # Transition to STATE_IDLE (route screen closes and HUD reappears) -> clears _pending_destination
+        screen_state[0] = ScreenDetection(screen=RouteScreen.NONE)
         ctrl.step(frame, hud_visible=True, now=2.0, active=True)
         self.assertEqual(ctrl.state, "idle")
         self.assertIsNone(ctrl._pending_destination)
 
         # Click Cuffley again, then transition to ROUTE_COMPLETED -> clears _pending_destination
+        screen_state[0] = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(_make_card(0, "Cuffley", coins=(500, 500), mins=(25, 25)),),
+            sidebar_center=(150.0, 500.0),
+        )
         ctrl.step(frame, hud_visible=False, now=5.0, active=True)
         self.assertEqual(ctrl._pending_destination, "Cuffley")
 
@@ -1067,6 +1071,112 @@ class TestGoA4Controller(unittest.TestCase):
         ctrl.step(frame, hud_visible=False, now=9.0, active=True)
         self.assertEqual(ctrl.visit_counts, {})
         self.assertEqual(ctrl.visit_order, [])
+
+    def test_ungated_detects_screen_even_when_hud_visible(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+            hud_missing_grace_sec=5.0,
+        )
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(
+                screen=RouteScreen.ROUTE_COMPLETED, action_button=(960.0, 620.0)
+            ),
+            consist_detector=lambda _f: None,
+        )
+
+        # Even with hud_visible=True (e.g. Route Completed overlay over HUD), acts immediately
+        act = ctrl.step(frame, hud_visible=True, now=0.0, active=True)
+        self.assertEqual(act.state, "route_completed")
+        self.assertTrue(act.pause_ato)
+        self.assertTrue(act.reset_route_state)
+        self.assertEqual(len(pointer.events), 1)
+        self.assertEqual((pointer.events[0]["x"], pointer.events[0]["y"]), (960.0, 620.0))
+
+    def test_ungated_wait_hud_ready_keeps_checking_screen_and_retries_with_backoff(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            max_scrolls=0,
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+            max_retries=2,
+            hud_ready_timeout_sec=15.0,
+        )
+        screen_state = [
+            ScreenDetection(screen=RouteScreen.CONFIRM_START, action_button=(1100.0, 990.0))
+        ]
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: screen_state[0],
+            consist_detector=lambda _f: None,
+        )
+
+        # First click on Start Route -> enters wait_hud_ready
+        act1 = ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        self.assertEqual(act1.state, "wait_hud_ready")
+        self.assertEqual(len(pointer.events), 1)
+
+        # Within click_cooldown_sec while CONFIRM_START is still visible -> waits without double-clicking
+        act2 = ctrl.step(frame, hud_visible=False, now=1.5, active=True)
+        self.assertEqual(act2.state, "wait_hud_ready")
+        self.assertEqual(len(pointer.events), 1)
+
+        # Past click_cooldown_sec and CONFIRM_START is still on screen -> immediately retries without waiting 15s
+        act3 = ctrl.step(frame, hud_visible=False, now=2.2, active=True)
+        self.assertEqual(act3.state, "wait_hud_ready")
+        self.assertEqual(len(pointer.events), 2)
+
+        # Next attempt hits max_retries=2 -> backs off instead of spam clicking
+        act4 = ctrl.step(frame, hud_visible=False, now=3.5, active=True)
+        self.assertEqual(act4.state, "confirm_start")
+        self.assertEqual(len(pointer.events), 2)
+        self.assertIsNotNone(act4.log_message)
+
+        # If screen changes to CHOOSE_DESTINATION, immediately handles it
+        screen_state[0] = ScreenDetection(
+            screen=RouteScreen.CHOOSE_DESTINATION,
+            cards=(_make_card(0, "Cuffley", coins=(500, 500), mins=(25, 25), center=(150.0, 280.0)),),
+            sidebar_center=(150.0, 500.0),
+        )
+        act5 = ctrl.step(frame, hud_visible=False, now=4.1, active=True)
+        self.assertEqual(act5.state, "choose_destination")
+        self.assertEqual(len(pointer.events), 3)
+        self.assertEqual((pointer.events[2]["x"], pointer.events[2]["y"]), (150.0, 280.0))
+
+    def test_hud_flicker_does_not_abort_active_route_screen(self):
+        frame = self._dummy_frame()
+        pointer = NullPointerSender()
+        settings = GoA4Settings(
+            max_scrolls=0,
+            poll_interval_sec=0.5,
+            click_cooldown_sec=1.0,
+        )
+        ctrl = GoA4Controller(
+            settings=settings,
+            pointer=pointer,
+            detector=lambda _f: ScreenDetection(
+                screen=RouteScreen.CHOOSE_DESTINATION,
+                cards=(_make_card(0, "Cuffley", coins=(500, 500), mins=(25, 25), center=(150.0, 280.0)),),
+                sidebar_center=(150.0, 500.0),
+            ),
+            consist_detector=lambda _f: None,
+        )
+
+        # Enter CHOOSE_DESTINATION and click
+        act1 = ctrl.step(frame, hud_visible=False, now=1.0, active=True)
+        self.assertEqual(act1.state, "choose_destination")
+        self.assertEqual(len(pointer.events), 1)
+
+        # Transient hud_visible=True while CHOOSE_DESTINATION is still on screen must NOT reset to idle
+        act2 = ctrl.step(frame, hud_visible=True, now=1.6, active=True)
+        self.assertEqual(act2.state, "choose_destination")
+        self.assertTrue(act2.pause_ato)
 
 
 class TestGoA4VisionRegressions(unittest.TestCase):

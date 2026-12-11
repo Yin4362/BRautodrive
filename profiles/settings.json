@@ -8,6 +8,9 @@
   "hold_brake_pos": -0.55,
   "stop_margin_m": 4.0,
   "stop_mark_margin_m": 1.5,
+  "stop_no_accel_dist_m": 45.0,
+  "eoa_no_accel_dist_m": 200.0,
+  "eoa_max_accel_mph": 30.0,
   "plat_entry_speed_mph": 30.0,
   "plat_in_start_mph": 20.0,
   "plat_creep_min_mph": 5.0,
@@ -26,8 +29,42 @@
   "adv_control_interval": 0.45,
   "read_interval": 0.25,
   "speed_limit_read_interval": 0.08,
-  "display_mode": "etcs",
-  "window_alpha": 0.81,
+  "display_mode": "classic",
+  "window_alpha": 0.83,
   "goa_mode": "GoA3",
-  "ato_start_hotkey": "LAlt+RAlt"
+  "ato_start_hotkey": "LAlt+RAlt",
+  "goa4": {
+    "policy": "coins_per_min",
+    "service_types": [
+      "Intercity"
+    ],
+    "allowed_destinations": [
+      "Cuffley",
+      "Pencarn",
+      "Avonhill"
+    ],
+    "excluded_destinations": [],
+    "spread_mode": false,
+    "min_duration_mins": null,
+    "max_duration_mins": null,
+    "min_stops": null,
+    "max_stops": null,
+    "filter_fallback": "relax",
+    "max_scrolls": 2,
+    "poll_interval_sec": 0.7,
+    "click_cooldown_sec": 1.5,
+    "max_retries": 10,
+    "hud_missing_grace_sec": 1.2,
+    "hud_ready_timeout_sec": 15.0
+  },
+  "capture_backend": "roblox",
+  "input_backend": "win32_sendinput",
+  "pointer_backend": "auto",
+  "target_window": "",
+  "auto_focus": true,
+  "restore_focus": true,
+  "focus_settle_ms": 50,
+  "restore_delay_ms": 35,
+  "ocr_backend": "auto",
+  "ocr_workers": 2
 }

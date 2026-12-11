@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Optional
 
-from brautodrive.input_backend import KWinWindowFocuser, WindowGeometry
+from brautodrive.input_backend import KWinWindowFocuser, Win32WindowFocuser, WindowGeometry
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -417,14 +417,63 @@ class Win32PointerSender(PointerSender):
         self,
         user32: Optional[Any] = None,
         geometry_provider: Optional[Callable[[], Optional[WindowGeometry]]] = None,
+        auto_focus: Optional[bool] = None,
+        restore_focus: Optional[bool] = None,
+        focuser: Optional[Win32WindowFocuser] = None,
     ) -> None:
+        injected_user32 = user32 is not None
         if user32 is None:
             if not hasattr(ctypes, "windll"):
                 raise RuntimeError("Win32PointerSender requires Windows user32")
-            user32 = ctypes.windll.user32
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            user32.GetSystemMetrics.restype = ctypes.c_int
+            user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+            user32.SendInput.restype = wintypes.UINT
         self._user32 = user32
-        self._geometry_provider = geometry_provider
         self._lock = threading.Lock()
+
+        if auto_focus is None:
+            if injected_user32 and focuser is None:
+                auto_focus = False
+            else:
+                auto_focus = os.environ.get("BRAUTODRIVE_AUTO_FOCUS", "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                )
+        if restore_focus is None:
+            restore_focus = os.environ.get("BRAUTODRIVE_RESTORE_FOCUS", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        self.auto_focus = bool(auto_focus)
+        if focuser is not None:
+            self._focuser: Optional[Win32WindowFocuser] = focuser
+        elif not injected_user32 and (self.auto_focus or geometry_provider is None):
+            self._focuser = Win32WindowFocuser(restore_focus=restore_focus)
+        else:
+            self._focuser = None
+
+        if geometry_provider is not None:
+            self._geometry_provider = geometry_provider
+        elif self._focuser is not None:
+            self._geometry_provider = self._focuser.get_target_geometry
+        else:
+            self._geometry_provider = None
+
+    @contextmanager
+    def target_window(self) -> Iterator[None]:
+        if self.auto_focus and self._focuser is not None:
+            with self._focuser.focused():
+                yield
+        else:
+            yield
 
     def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int, bool]:
         geom = self._geometry_provider() if self._geometry_provider is not None else None
@@ -466,9 +515,17 @@ class Win32PointerSender(PointerSender):
             move_flags |= self._MOUSEEVENTF_VIRTUALDESK
         return self._send_mouse_input_locked(ax, ay, 0, move_flags)
 
+    def _nudge_hover_locked(self) -> None:
+        """Send a tiny relative mouse move so Roblox's GUI hit-tester registers hover."""
+        self._send_mouse_input_locked(1, 0, 0, self._MOUSEEVENTF_MOVE)
+        time.sleep(0.01)
+        self._send_mouse_input_locked(-1, 0, 0, self._MOUSEEVENTF_MOVE)
+        time.sleep(0.015)
+
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
-        with self._lock:
-            return self._move_locked(frame_x, frame_y, frame_size)
+        with self.target_window():
+            with self._lock:
+                return self._move_locked(frame_x, frame_y, frame_size)
 
     def click(
         self,
@@ -482,14 +539,18 @@ class Win32PointerSender(PointerSender):
         if flags is None:
             raise ValueError(f"Unsupported button for Win32PointerSender: {button!r}")
         down_flag, up_flag = flags
-        with self._lock:
-            if not self._move_locked(frame_x, frame_y, frame_size):
-                return False
-            if not self._send_mouse_input_locked(0, 0, 0, down_flag):
-                return False
-            if hold > 0:
-                time.sleep(hold)
-            return self._send_mouse_input_locked(0, 0, 0, up_flag)
+        with self.target_window():
+            with self._lock:
+                if not self._move_locked(frame_x, frame_y, frame_size):
+                    return False
+                if hold > 0:
+                    time.sleep(max(0.035, min(0.06, hold)))
+                    self._nudge_hover_locked()
+                if not self._send_mouse_input_locked(0, 0, 0, down_flag):
+                    return False
+                if hold > 0:
+                    time.sleep(max(hold, 0.06))
+                return self._send_mouse_input_locked(0, 0, 0, up_flag)
 
     def scroll(
         self,
@@ -500,12 +561,30 @@ class Win32PointerSender(PointerSender):
         step_delay: float = 0.03,
     ) -> bool:
         steps = int(delta)
-        with self._lock:
-            if not self._move_locked(frame_x, frame_y, frame_size):
-                return False
-            if steps == 0:
-                return True
-            return self._send_mouse_input_locked(0, 0, steps * self._WHEEL_DELTA, self._MOUSEEVENTF_WHEEL)
+        with self.target_window():
+            with self._lock:
+                if not self._move_locked(frame_x, frame_y, frame_size):
+                    return False
+                if steps == 0:
+                    return True
+                if step_delay <= 0:
+                    return self._send_mouse_input_locked(
+                        0, 0, steps * self._WHEEL_DELTA, self._MOUSEEVENTF_WHEEL
+                    )
+                time.sleep(0.025)
+                self._nudge_hover_locked()
+                direction = 1 if steps > 0 else -1
+                count = abs(steps)
+                ok = True
+                for idx in range(count):
+                    if not self._send_mouse_input_locked(
+                        0, 0, direction * self._WHEEL_DELTA, self._MOUSEEVENTF_WHEEL
+                    ):
+                        ok = False
+                        break
+                    if idx < count - 1:
+                        time.sleep(step_delay)
+                return ok
 
 
 class NullPointerSender(PointerSender):
