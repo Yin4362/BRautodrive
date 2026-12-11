@@ -86,6 +86,70 @@ class TestOCREngineAndCache(unittest.TestCase):
                 mock_i2s.assert_called_once()
         reset_ocr_engine()
 
+    def test_region_cache_per_call_max_age_override(self) -> None:
+        cache = RegionOCRCache(max_age_s=1.0)
+        calls = 0
+
+        def compute(_im):
+            nonlocal calls
+            calls += 1
+            return calls
+
+        img = Image.new("RGB", (32, 16), (10, 10, 10))
+        self.assertEqual(cache.get_or_compute("lim", img, compute, now=1.0, max_age_s=8.0), 1)
+        self.assertEqual(cache.get_or_compute("lim", img, compute, now=7.5, max_age_s=8.0), 1)
+        self.assertEqual(cache.get_or_compute("lim", img, compute, now=10.0, max_age_s=8.0), 2)
+
+    def test_win32_sendinput_key_sender_uses_scancodes(self) -> None:
+        from brautodrive.input_backend import Win32SendInputKeySender
+
+        recorded = []
+
+        class _FakeUser32:
+            def MapVirtualKeyW(self, vk, mode):
+                return 0x11 if vk == ord("W") else 0x48
+
+            def SendInput(self, count, ptr, size):
+                inp = ptr._obj
+                recorded.append((inp.type, inp.ii.ki.wVk, inp.ii.ki.wScan, inp.ii.ki.dwFlags))
+                return count
+
+        sender = Win32SendInputKeySender(user32=_FakeUser32())
+        sender.key_down("w")
+        sender.key_up("w")
+        sender.key_down("up")
+        self.assertEqual(recorded[0], (1, 0, 0x11, Win32SendInputKeySender.KEYEVENTF_SCANCODE))
+        self.assertEqual(
+            recorded[1],
+            (1, 0, 0x11, Win32SendInputKeySender.KEYEVENTF_SCANCODE | Win32SendInputKeySender.KEYEVENTF_KEYUP),
+        )
+        self.assertEqual(
+            recorded[2],
+            (1, 0, 0x48, Win32SendInputKeySender.KEYEVENTF_SCANCODE | Win32SendInputKeySender.KEYEVENTF_EXTENDEDKEY),
+        )
+
+    def test_hud_strip_clustering_and_cropped_frame(self) -> None:
+        from brautodrive.capture import _CroppedFrame, _cluster_region_strips
+
+        # Bottom HUD boxes + top remindUI banner should cluster into 2 tight strips (<5% of 4K)
+        boxes = [
+            {"left": 97, "top": 2080, "width": 50, "height": 29},
+            {"left": 97, "top": 2113, "width": 45, "height": 23},
+            {"left": 243, "top": 1930, "width": 140, "height": 164},
+            {"left": 1761, "top": 58, "width": 312, "height": 77},
+        ]
+        clusters = _cluster_region_strips(boxes, 3840, 2160)
+        self.assertEqual(len(clusters), 2)
+        total_area = sum((r - l) * (b - t) for l, t, r, b in clusters)
+        self.assertLess(total_area / (3840 * 2160), 0.05)
+
+        strip_img = Image.new("RGB", (300, 220), (10, 20, 30))
+        ImageDraw.Draw(strip_img).rectangle((5, 5, 15, 15), fill=(200, 100, 50))
+        cf = _CroppedFrame((3840, 2160), [(90, 1925, 390, 2145, strip_img)])
+        cropped = cf.crop((95, 1930, 105, 1940))
+        self.assertEqual(cropped.size, (10, 10))
+        self.assertEqual(cropped.getpixel((2, 2)), (200, 100, 50))
+
 
 if __name__ == "__main__":
     unittest.main()

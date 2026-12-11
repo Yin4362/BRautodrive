@@ -8,7 +8,29 @@ from zoneinfo import ZoneInfo
 from PIL import Image, ImageFilter, ImageOps
 
 from .config import METERS_PER_MILE
-from .ocr_engine import ocr_recognize
+from .ocr_engine import ocr_recognize, ocr_recognize_with_conf
+
+
+def _val_bg_hi(v_img):
+    """Fast C-level histogram lookup of (33rd-percentile bg, max hi) on an 'L' Value image."""
+    hist = v_img.histogram()
+    total = v_img.width * v_img.height
+    if total <= 0:
+        return 0, 0
+    target = total // 3
+    acc = 0
+    bg = 0
+    for i, c in enumerate(hist):
+        acc += c
+        if acc > target:
+            bg = i
+            break
+    hi = 0
+    for i in range(255, -1, -1):
+        if hist[i]:
+            hi = i
+            break
+    return bg, hi
 
 
 def _is_blank_crop(img, min_range=22):
@@ -20,8 +42,12 @@ def _is_blank_crop(img, min_range=22):
 
 
 def has_bright(img, th=110, ratio=0.01):
-    px = list(ImageOps.grayscale(img).getdata())
-    return bool(px) and (sum(v >= th for v in px) / len(px)) >= ratio
+    g = img if img.mode == "L" else ImageOps.grayscale(img)
+    total = g.width * g.height
+    if total <= 0:
+        return False
+    hist = g.histogram()
+    return (sum(hist[int(th) :]) / total) >= ratio
 
 
 def grab_rgb(sct, box, frame=None):
@@ -225,6 +251,93 @@ def count_dots(img, min_area=16):
     return blobs(ym), blobs(rm), blobs(lm), blobs(gm)
 
 
+def has_shunt_signal(img, dots=None, min_area=16):
+    """Detect a cleared UK Position Light Shunt Signal (2 diagonal white circular lamps).
+
+    Distinct from white car stop boards (rectangular/bordered plaques or single-blob signs)
+    and from red/yellow/green colour-light signals.
+    """
+    if img is None or img.width < 20 or img.height < 20:
+        return False
+    rgb = img.convert("RGB")
+    y_dots, r_dots, _, g_dots = dots if dots is not None else count_dots(rgb, min_area=min_area)
+    if y_dots > 0 or r_dots > 0 or g_dots > 0:
+        return False
+
+    w, h = rgb.size
+    upper_h = max(1, int(h * 0.82))
+    px = rgb.load()
+    lm = [[False] * w for _ in range(upper_h)]
+    for y in range(upper_h):
+        for x in range(w):
+            r, g, b = px[x, y]
+            if r >= 170 and g >= 165 and b >= 160 and abs(r - g) <= 20 and abs(g - b) <= 20:
+                lm[y][x] = True
+
+    vis = [[False] * w for _ in range(upper_h)]
+    lamps = []
+    eff_min = max(6, int(min_area))
+    for y in range(upper_h):
+        for x in range(w):
+            if lm[y][x] and not vis[y][x]:
+                q = deque([(x, y)])
+                vis[y][x] = True
+                area = 0
+                sx = sy = 0
+                x0 = x1 = x
+                y0 = y1 = y
+                while q:
+                    cx, cy = q.popleft()
+                    area += 1
+                    sx += cx
+                    sy += cy
+                    if cx < x0:
+                        x0 = cx
+                    elif cx > x1:
+                        x1 = cx
+                    if cy < y0:
+                        y0 = cy
+                    elif cy > y1:
+                        y1 = cy
+                    for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                        if 0 <= nx < w and 0 <= ny < upper_h and lm[ny][nx] and not vis[ny][nx]:
+                            vis[ny][nx] = True
+                            q.append((nx, ny))
+                bw = x1 - x0 + 1
+                bh = y1 - y0 + 1
+                if area < eff_min:
+                    continue
+                aspect = bw / max(1, bh)
+                fill = area / max(1, bw * bh)
+                if (
+                    0.70 <= aspect <= 1.43
+                    and 0.58 <= fill <= 0.90
+                    and bw >= max(5, int(w * 0.12))
+                    and bh >= max(5, int(h * 0.10))
+                    and bw <= int(w * 0.55)
+                    and bh <= int(h * 0.55)
+                ):
+                    lamps.append((area, bw, bh, sx / area, sy / area))
+
+    if len(lamps) < 2:
+        return False
+    lamps.sort(key=lambda b: b[0], reverse=True)
+    if len(lamps) > 2 and lamps[2][0] >= 0.30 * lamps[1][0]:
+        return False
+
+    (a1, bw1, bh1, cx1, cy1), (a2, bw2, bh2, cx2, cy2) = lamps[0], lamps[1]
+    if min(a1, a2) / max(1, max(a1, a2)) < 0.55:
+        return False
+
+    avg_d = 0.25 * (bw1 + bh1 + bw2 + bh2)
+    dx = abs(cx1 - cx2)
+    dy = abs(cy1 - cy2)
+    if dx < 0.5 * avg_d or dy < 0.5 * avg_d:
+        return False
+    diag_ratio = dx / max(1e-6, dy)
+    return 0.40 <= diag_ratio <= 2.50
+
+
 def has_stop_mark(img, dots=None):
     """Detect British Railway stop marks (car stop boards and buffer stops) in the signal box.
 
@@ -239,6 +352,8 @@ def has_stop_mark(img, dots=None):
     if img is None or img.width < 20 or img.height < 20:
         return False
     rgb = img.convert("RGB")
+    if has_shunt_signal(rgb, dots=dots):
+        return False
     w, h = rgb.size
     px = rgb.load()
     total = max(1, w * h)
@@ -352,22 +467,10 @@ def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
     if _is_blank_crop(img):
         return ""
     scale = 4
-    base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-    base = ImageOps.autocontrast(base, cutoff=1)
-
-    variants = []
-    soft_im = _prep_soft_value(img, scale=scale, border=max(16, border))
-    if soft_im is not None:
-        variants.append((soft_im, False))
-    for v_im in (
-        ImageOps.invert(base).point(lambda x: 255 if x > 135 else 0),
-        ImageOps.invert(base).point(lambda x: 255 if x > 115 else 0),
-        base.point(lambda x: 255 if x > 105 else 0),
-        base.point(lambda x: 255 if x > 80 else 0),
-    ):
-        variants.append((v_im, border > 0))
     first_nonempty = ""
-    for g, need_border in variants:
+
+    def _try_variant(g, need_border=False):
+        nonlocal first_nonempty
         if need_border:
             g = ImageOps.expand(g, border=border, fill=255)
         for psm in (7, 6):
@@ -379,6 +482,29 @@ def ocr_dist_variants(img, border=12, validator=None, whitelist=""):
                 first_nonempty = cleaned
             if validator is None or validator(cleaned):
                 return cleaned
+        return None
+
+    # Fast path: try soft anti-aliased HSV Value first before building binary fallbacks
+    soft_im = _prep_soft_value(img, scale=scale, border=max(16, border))
+    if soft_im is not None:
+        hit = _try_variant(soft_im, need_border=False)
+        if hit is not None:
+            return hit
+
+    # Lazy fallback variants only when soft_im did not satisfy validator
+    base = ImageOps.grayscale(img).resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
+    base = ImageOps.autocontrast(base, cutoff=1)
+    inv_base = ImageOps.invert(base)
+    need_b = border > 0
+    for v_im in (
+        inv_base.point(lambda x: 255 if x > 135 else 0),
+        inv_base.point(lambda x: 255 if x > 115 else 0),
+        base.point(lambda x: 255 if x > 105 else 0),
+        base.point(lambda x: 255 if x > 80 else 0),
+    ):
+        hit = _try_variant(v_im, need_border=need_b)
+        if hit is not None:
+            return hit
     return first_nonempty
 
 
@@ -531,12 +657,10 @@ def _find_digit_spans(img):
         return []
     v = img.convert("HSV").getchannel("V")
     w, h = v.size
-    px = v.load()
-    vals = sorted(px[x, y] for y in range(h) for x in range(w))
-    bg = vals[len(vals) // 3]
-    hi = vals[-1]
+    bg, hi = _val_bg_hi(v)
     if hi - bg < 30:
         return []
+    px = v.load()
     th = bg + max(18, int((hi - bg) * 0.45))
     # Ignore 1px outer top/bottom border if tall enough, to avoid dial bezel edge specks
     y_lo = 1 if h >= 12 else 0
@@ -582,15 +706,13 @@ def _prep_soft_value(img, scale=6, border=24):
     """Prepare an anti-aliased black-on-white HSV Value image for Tesseract 5 LSTM."""
     v = img.convert("HSV").getchannel("V")
     w, h = v.size
-    px = v.load()
-    vals = sorted(px[x, y] for y in range(h) for x in range(w))
-    bg = vals[len(vals) // 3]
-    hi = vals[-1]
+    bg, hi = _val_bg_hi(v)
     if hi - bg < 25:
         return None
     lo = bg + max(12, int((hi - bg) * 0.16))
     scale_f = 255.0 / max(1, hi - lo)
-    v_norm = v.point(lambda p: 0 if p <= lo else min(255, int((p - lo) * scale_f)))
+    lut = [0 if p <= lo else min(255, int((p - lo) * scale_f)) for p in range(256)]
+    v_norm = v.point(lut)
     v_up = v_norm.resize((w * scale, h * scale), Image.Resampling.BICUBIC)
     inv = ImageOps.invert(v_up)
     return ImageOps.expand(inv, border=border, fill=255)
@@ -639,17 +761,26 @@ def ocr_speed_digits(
         raw_by_val.setdefault(val, raw)
         return val
 
-    # 1. Primary passes: soft anti-aliased HSV Value (ideal for Tesseract 5 LSTM)
+    # 1. Primary passes: soft anti-aliased HSV Value (ideal for Tesseract 5 LSTM).
+    #    Fast path: try scale=4 psm=7 first; if high-confidence (>=82%) and matches digit count,
+    #    return in a single OCR call (~1.2 ms) instead of voting across multiple passes.
     if inv:
-        soft_im = _prep_soft_value(img, scale=6, border=max(20, border))
-        if soft_im is None and min_digits == 0:
+        fast_im = _prep_soft_value(img, scale=4, border=max(14, border))
+        if fast_im is None and min_digits == 0:
             return None, ""
+        if fast_im is not None:
+            raw_fast, conf_fast = ocr_recognize_with_conf(fast_im, psm=7, whitelist="0123456789")
+            val_fast = _record(raw_fast)
+            if val_fast is not None and conf_fast >= 82:
+                return val_fast, raw_by_val[val_fast]
+
+        soft_im = _prep_soft_value(img, scale=6, border=max(20, border))
         if soft_im is not None:
             soft_psms = (7, 8, 10) if min_digits == 1 else (7, 8)
             for psm in soft_psms:
-                raw = ocr_recognize(soft_im, psm=psm, whitelist="0123456789")
+                raw, conf = ocr_recognize_with_conf(soft_im, psm=psm, whitelist="0123456789")
                 val = _record(raw)
-                if val is not None and votes[val] >= 2:
+                if val is not None and (votes[val] >= 2 or conf >= 88):
                     return val, raw_by_val[val]
 
     # 2. Fallback passes: binary HSV Value & grayscale

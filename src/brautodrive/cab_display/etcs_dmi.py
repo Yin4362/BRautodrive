@@ -490,6 +490,8 @@ class ETCSDMIPanel(tk.Frame):
         # Track condition / Signal / Stop mark marker
         if tel.signal_aspect == "RED":
             m_txt, m_bg, m_fg = "EOA RED", "#7f1d1d", "#fee2e2"
+        elif tel.signal_aspect == "SHUNT":
+            m_txt, m_bg, m_fg = "SHUNT", "#164e63", "#cffafe"
         elif tel.stop_mark:
             m_txt, m_bg, m_fg = "STOP MK", "#7c2d12", "#ffedd5"
         elif tel.signal_aspect in ("Y", "YY"):

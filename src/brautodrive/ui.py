@@ -68,6 +68,7 @@ from .ocr import (
     grab_rgb,
     has_bright,
     has_color,
+    has_shunt_signal,
     has_stop_mark,
     ocr_dist_variants,
     ocr_img,
@@ -206,6 +207,7 @@ class BRMonitorApp:
         self._live_flags = {
             "has_red": False,
             "red_hold": False,
+            "shunt_sig": False,
             "stop_mark": False,
             "at_plat": False,
             "arr_act": False,
@@ -1530,6 +1532,7 @@ class BRMonitorApp:
             throttle_mode=self.throttle_mode,
             has_red=bool(flags["has_red"]),
             red_hold=bool(flags["red_hold"]),
+            shunt_sig=bool(flags.get("shunt_sig", False)),
             stop_mark=bool(flags["stop_mark"]),
             at_plat=bool(flags["at_plat"]),
             arr_act=bool(flags["arr_act"]),
@@ -1790,8 +1793,8 @@ class BRMonitorApp:
             return (True,) + res
         return False, False, False, None, None, None, False, None
 
-    def _resolve_limit(self, sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots, plat_cap, plat_tag, frame=None, stop_mark=False):
-        if stop_mark:
+    def _resolve_limit(self, sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots, plat_cap, plat_tag, frame=None, stop_mark=False, shunt_sig=False):
+        if stop_mark or shunt_sig:
             has_red = False
             has_green = False
             eff_y = 0
@@ -1799,7 +1802,7 @@ class BRMonitorApp:
             has_red = r_dots >= 1
             has_green = g_dots >= 1
             eff_y = y_dots if y_dots > 0 else (l_dots if (not has_red and not has_green and 1 <= l_dots <= 2) else 0)
-        has_clear_sig = (not has_red) and ((y_dots >= 1) or (g_dots >= 1) or (l_dots >= 1 and not stop_mark))
+        has_clear_sig = (not has_red) and (shunt_sig or (y_dots >= 1) or (g_dots >= 1) or (l_dots >= 1 and not stop_mark))
 
         if spd == 0 and self.zero_streak >= ZERO_READS and has_red:
             self.red_stopped_hold = True
@@ -1811,7 +1814,7 @@ class BRMonitorApp:
             self.red_braked = False
 
         raw_sig_cap = None
-        if self.auto_limit and (not has_red) and (not has_green) and (not stop_mark):
+        if self.auto_limit and (not has_red) and (not has_green) and (not stop_mark) and (not shunt_sig):
             if eff_y == 1:
                 raw_sig_cap = 45
             elif eff_y >= 2:
@@ -1871,6 +1874,7 @@ class BRMonitorApp:
                     **kw,
                 ),
                 now=now,
+                max_age_s=8.0,
             )
             is_yel = has_color(s_img, "yellow")
             ocr_lim = raw_n if (raw_n is not None and MIN_LIMIT <= raw_n <= MAX_LIMIT) else None
@@ -1967,6 +1971,7 @@ class BRMonitorApp:
             "force_45": force_45,
             "has_red": has_red,
             "red_hold": self.red_stopped_hold and has_red,
+            "shunt_sig": shunt_sig,
         }
 
     def _run_advanced_step(
@@ -2066,6 +2071,7 @@ class BRMonitorApp:
     def _loop(self):
         last_dots = (0, 0, 0, 0)
         last_stop_mark = False
+        last_shunt_sig = False
         last_sig_ink = False
         last_dist_mi = None
         last_dist_t = 0.0
@@ -2074,6 +2080,7 @@ class BRMonitorApp:
         last_sig_disp = "Signal: --"
         last_arr_state = (False, False, "Next Stop: --", None, None, False, None)
         last_c_hms = None
+        last_full_frame_t = 0.0
 
         self._ui(det="正在啟動畫面擷取（若為 Wayland，請在彈出視窗中選取 Sober）...")
         capturer = create_capturer()
@@ -2093,15 +2100,26 @@ class BRMonitorApp:
                     continue
                 try:
                     now = time.monotonic()
-                    frame = sct.grab_frame()
-                    if frame is None:
-                        time.sleep(LOOP_SLEEP)
-                        continue
                     with self.lock:
-                        self._latest_frame = frame
                         rp = self.region_profile
                         tp = self.train_profile
                     regs = rp.regions_for_control_mode(tp.control_mode)
+                    need_full = (
+                        self.goa_ctrl.mode == GoAMode.GOA4
+                        or self.goa4_ctrl.state != "idle"
+                        or (now - last_full_frame_t) >= 2.0
+                    )
+                    if need_full:
+                        frame = sct.grab_frame()
+                        if frame is not None:
+                            last_full_frame_t = now
+                            with self.lock:
+                                self._latest_frame = frame
+                    else:
+                        frame = sct.grab_hud_frame(list(regs.values()))
+                    if frame is None:
+                        time.sleep(LOOP_SLEEP)
+                        continue
                     okw = self._ocr_kwargs()
                     inv_txt = rp.ocr_border > 0
 
@@ -2147,6 +2165,7 @@ class BRMonitorApp:
                                 r_img,
                                 lambda im: ocr_img(im, psm=6, inv=True, **okw),
                                 now=now,
+                                max_age_s=6.0,
                             )
 
                         remind_raw = self._poll("remindUI", now, _read_remind)
@@ -2310,13 +2329,16 @@ class BRMonitorApp:
                     def _read_signal_box():
                         sig_img = grab_rgb(sct, regs["signal"], frame=frame)
                         dots = count_dots(sig_img, min_area=rp.min_dot_area)
-                        return dots, has_stop_mark(sig_img, dots=dots), has_bright(sig_img, th=95, ratio=0.02)
+                        shunt = has_shunt_signal(sig_img, dots=dots, min_area=rp.min_dot_area)
+                        stop_m = False if shunt else has_stop_mark(sig_img, dots=dots)
+                        return dots, stop_m, shunt, has_bright(sig_img, th=95, ratio=0.02)
 
                     sig_read = self._poll("signal", now, _read_signal_box)
                     if sig_read is not None:
-                        last_dots, last_stop_mark, last_sig_ink = sig_read
+                        last_dots, last_stop_mark, last_shunt_sig, last_sig_ink = sig_read
                     y_dots, r_dots, l_dots, g_dots = last_dots
                     stop_mark = last_stop_mark
+                    shunt_sig = last_shunt_sig
 
                     has_red_sig = bool(not stop_mark and r_dots >= 1)
                     allow_plain_m = bool(arr_act or at_plat or stop_mark or has_red_sig or self._creep_active)
@@ -2398,6 +2420,7 @@ class BRMonitorApp:
                     no_aspect_dots = (y_dots == 0 and r_dots == 0 and g_dots == 0)
                     if (
                         not stop_mark
+                        and not shunt_sig
                         and not is_pass_station
                         and no_aspect_dots
                         and last_sig_ink
@@ -2435,6 +2458,9 @@ class BRMonitorApp:
                     elif stop_mark and dist_mi is None:
                         if self._stop_mark_nodist_since == 0.0:
                             self._stop_mark_nodist_since = now
+                    elif shunt_sig:
+                        self._stop_mark_nodist_since = 0.0
+                        self._last_stop_mark_m = None
                     else:
                         self._stop_mark_nodist_since = 0.0
                         if spd is not None and spd > 6 and not arr_act and not at_plat:
@@ -2442,11 +2468,12 @@ class BRMonitorApp:
 
                     lim = self._resolve_limit(
                         sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots,
-                        plat_cap, plat_tag, frame=frame, stop_mark=stop_mark,
+                        plat_cap, plat_tag, frame=frame, stop_mark=stop_mark, shunt_sig=shunt_sig,
                     )
                     self._live_flags = {
                         "has_red": bool(lim["has_red"]),
                         "red_hold": bool(lim["red_hold"]),
+                        "shunt_sig": bool(shunt_sig),
                         "stop_mark": bool(stop_mark),
                         "at_plat": bool(at_plat),
                         "arr_act": bool(arr_act),
@@ -2473,27 +2500,32 @@ class BRMonitorApp:
                         or (live_lim_raw is not None)
                         or (dist_mi is not None)
                     )
-                    act = self.goa4_ctrl.step(
-                        frame,
-                        hud_visible,
-                        now,
-                        active=(self.goa_ctrl.mode == GoAMode.GOA4),
-                    )
-                    if act.log_message:
+                    if need_full:
+                        act = self.goa4_ctrl.step(
+                            frame,
+                            hud_visible,
+                            now,
+                            active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                        )
+                    else:
+                        act = None
+                    if act is not None and act.log_message:
                         self._ui(alt=act.log_message)
-                    if act.consist_stats is not None:
+                    if act is not None and act.consist_stats is not None:
                         self._apply_consist_stats(act.consist_stats)
-                    if act.pause_ato and self.auto_drive:
+                    if act is not None and act.pause_ato and self.auto_drive:
                         self._set_auto_drive(False, "偵測到路線結束/選路畫面，暫停自動駕駛")
-                    if act.reset_route_state:
+                    if act is not None and act.reset_route_state:
                         self._reset_route_state()
-                    if act.resume_ato and not self.auto_drive:
+                    if act is not None and act.resume_ato and not self.auto_drive:
                         self._set_auto_drive(True, "GoA4 已完成新路線載入，恢復自動駕駛")
 
-                    goa4_blocking = bool(act.pause_ato or self.goa4_ctrl.state != "idle")
+                    goa4_blocking = bool((act is not None and act.pause_ato) or self.goa4_ctrl.state != "idle")
                     if not goa4_blocking:
                         if lim["has_red"]:
                             self._last_sig_aspect = "RED"
+                        elif shunt_sig:
+                            self._last_sig_aspect = "SHUNT"
                         elif y_dots >= 2:
                             self._last_sig_aspect = "YY"
                         elif y_dots >= 1:

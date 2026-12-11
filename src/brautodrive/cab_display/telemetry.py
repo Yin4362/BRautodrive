@@ -76,7 +76,7 @@ class CabTelemetry:
     regime: str = "coast"
     handle_pos: float = 0.0
     handle_label: str = "--"
-    signal_aspect: str = "UNKNOWN"  # "GREEN", "YY", "Y", "RED", "UNKNOWN"
+    signal_aspect: str = "UNKNOWN"  # "GREEN", "YY", "Y", "RED", "SHUNT", "UNKNOWN"
     target_dist_m: Optional[float] = None
     arr_mi: Optional[float] = None
     at_plat: bool = False

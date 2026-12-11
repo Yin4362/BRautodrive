@@ -9,6 +9,7 @@ entire key sequence in one batch, and restore focus to the previous window.
 
 from __future__ import annotations
 
+import ctypes
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
@@ -428,14 +429,163 @@ class KeySender:
         pass
 
 
+class Win32SendInputKeySender(KeySender):
+    """Low-latency Windows keyboard sender via native Win32 ``SendInput`` + scan codes.
+
+    Avoids ``pydirectinput``'s default 100 ms per-call ``PAUSE`` and ``FAILSAFE`` overhead
+    while sending hardware scan codes (``KEYEVENTF_SCANCODE``) compatible with DirectInput
+    games such as Roblox.
+    """
+
+    name = "win32_sendinput"
+
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_EXTENDEDKEY = 0x0001
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC = 0
+
+    _VK_MAP = {
+        "space": 0x20,
+        "enter": 0x0D,
+        "return": 0x0D,
+        "esc": 0x1B,
+        "escape": 0x1B,
+        "tab": 0x09,
+        "backspace": 0x08,
+        "shift": 0x10,
+        "ctrl": 0x11,
+        "control": 0x11,
+        "alt": 0x12,
+        "left": 0x25,
+        "up": 0x26,
+        "right": 0x27,
+        "down": 0x28,
+        "slash": 0xBF,
+        "/": 0xBF,
+        "-": 0xBD,
+        "=": 0xBB,
+        "[": 0xDB,
+        "]": 0xDD,
+        ";": 0xBA,
+        "'": 0xDE,
+        ",": 0xBC,
+        ".": 0xBE,
+        "`": 0xC0,
+    }
+    _EXTENDED_VKS = frozenset({0x25, 0x26, 0x27, 0x28})
+
+    def __init__(self, user32=None) -> None:
+        if user32 is None:
+            if sys.platform != "win32":
+                raise RuntimeError("Win32SendInputKeySender is only available on Windows")
+            user32 = ctypes.windll.user32
+        self._user32 = user32
+        self._scancode_cache: dict[str, tuple[int, bool]] = {}
+        self._lock = threading.Lock()
+        self._setup_ctypes()
+        try:
+            from .platform_win import enable_high_res_timer
+
+            enable_high_res_timer()
+        except Exception:
+            pass
+
+    def _setup_ctypes(self) -> None:
+        ulong_ptr = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+        class _MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", ctypes.c_long),
+                ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class _KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ulong_ptr),
+            ]
+
+        class _HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", ctypes.c_ulong),
+                ("wParamL", ctypes.c_ushort),
+                ("wParamH", ctypes.c_ushort),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [
+                ("mi", _MOUSEINPUT),
+                ("ki", _KEYBDINPUT),
+                ("hi", _HARDWAREINPUT),
+            ]
+
+        class _INPUT(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_ulong),
+                ("ii", _INPUT_UNION),
+            ]
+
+        self._KEYBDINPUT = _KEYBDINPUT
+        self._INPUT_UNION = _INPUT_UNION
+        self._INPUT = _INPUT
+
+    def _resolve_key(self, key: str) -> tuple[int, bool]:
+        k = key.strip().lower()
+        cached = self._scancode_cache.get(k)
+        if cached is not None:
+            return cached
+        if k in self._VK_MAP:
+            vk = self._VK_MAP[k]
+        elif len(k) == 1 and ("a" <= k <= "z" or "0" <= k <= "9"):
+            vk = ord(k.upper())
+        elif k.startswith("f") and k[1:].isdigit() and 1 <= int(k[1:]) <= 24:
+            vk = 0x70 + int(k[1:]) - 1
+        else:
+            raise ValueError(f"Unsupported key for Win32SendInputKeySender: {key!r}")
+        sc = int(self._user32.MapVirtualKeyW(vk, self.MAPVK_VK_TO_VSC))
+        if sc <= 0:
+            raise ValueError(f"Could not map virtual key {vk:#x} ({key!r}) to scan code")
+        res = (sc, vk in self._EXTENDED_VKS)
+        self._scancode_cache[k] = res
+        return res
+
+    def _send_scancode(self, key: str, is_up: bool) -> None:
+        sc, is_ext = self._resolve_key(key)
+        flags = self.KEYEVENTF_SCANCODE
+        if is_ext:
+            flags |= self.KEYEVENTF_EXTENDEDKEY
+        if is_up:
+            flags |= self.KEYEVENTF_KEYUP
+        ki = self._KEYBDINPUT(wVk=0, wScan=sc, dwFlags=flags, time=0, dwExtraInfo=0)
+        inp = self._INPUT(type=self.INPUT_KEYBOARD, ii=self._INPUT_UNION(ki=ki))
+        with self._lock:
+            self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def key_down(self, key: str) -> None:
+        self._send_scancode(key, is_up=False)
+
+    def key_up(self, key: str) -> None:
+        self._send_scancode(key, is_up=True)
+
+
 class DirectInputKeySender(KeySender):
-    """Windows DirectInput key sender."""
+    """Windows DirectInput key sender (fallback with PAUSE disabled)."""
 
     name = "pydirectinput"
 
     def __init__(self) -> None:
         import pydirectinput
 
+        pydirectinput.PAUSE = 0.0
+        pydirectinput.FAILSAFE = False
         self._pdi = pydirectinput
 
     def key_down(self, key: str) -> None:
@@ -599,11 +749,16 @@ def create_key_sender(backend: Optional[str] = None) -> KeySender:
         return XdotoolKeySender()
     if choice == "evdev":
         return EvdevKeySender()
+    if choice in ("win32", "sendinput", "win32_sendinput"):
+        return Win32SendInputKeySender()
     if choice == "pydirectinput":
         return DirectInputKeySender()
 
     if sys.platform == "win32":
-        return DirectInputKeySender()
+        try:
+            return Win32SendInputKeySender()
+        except Exception:
+            return DirectInputKeySender()
 
     # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool, then null
     try:

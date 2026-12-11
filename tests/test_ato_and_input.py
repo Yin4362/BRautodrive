@@ -636,6 +636,44 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         ImageDraw.Draw(img_single_y).ellipse((26, 26, 46, 46), fill=(217, 199, 98))
         self.assertFalse(has_stop_mark(img_single_y))
 
+    def test_shunt_signal_separated_from_stop_mark(self) -> None:
+        from PIL import Image, ImageDraw
+        from brautodrive.ocr import count_dots, has_shunt_signal, has_stop_mark
+
+        # Cleared UK Position Light Shunt Signal: 2 diagonal white circular lamps + unlit 3rd lamp + plate line
+        img_shunt = Image.new("RGB", (69, 108), (44, 52, 70))
+        d = ImageDraw.Draw(img_shunt)
+        d.ellipse((15, 13, 34, 32), fill=(220, 220, 218), outline=(120, 120, 120), width=2)
+        d.ellipse((45, 45, 64, 64), fill=(220, 220, 218), outline=(120, 120, 120), width=2)
+        d.ellipse((5, 45, 24, 64), fill=(25, 28, 34), outline=(180, 180, 180), width=1)
+        d.line((3, 81, 66, 81), fill=(215, 215, 215), width=1)
+
+        for scale in (0.7, 1.0, 2.0):
+            s_img = img_shunt if scale == 1.0 else img_shunt.resize(
+                (int(img_shunt.width * scale), int(img_shunt.height * scale)),
+                Image.Resampling.LANCZOS,
+            )
+            dots = count_dots(s_img, min_area=6)
+            self.assertTrue(has_shunt_signal(s_img, dots=dots, min_area=6), f"Missed shunt at {scale}x")
+            self.assertFalse(has_stop_mark(s_img, dots=dots), f"Misclassified shunt as stop_mark at {scale}x")
+
+        # Red shunt signal (2 horizontal red dots) -> NOT cleared shunt, NOT stop_mark, red detected
+        img_red_shunt = Image.new("RGB", (69, 108), (44, 52, 70))
+        dr = ImageDraw.Draw(img_red_shunt)
+        dr.ellipse((8, 45, 27, 64), fill=(210, 97, 97))
+        dr.ellipse((42, 45, 61, 64), fill=(210, 97, 97))
+        r_dots = count_dots(img_red_shunt, min_area=6)
+        self.assertEqual(r_dots[1], 2)
+        self.assertFalse(has_shunt_signal(img_red_shunt, dots=r_dots, min_area=6))
+        self.assertFalse(has_stop_mark(img_red_shunt, dots=r_dots))
+
+        # Standard white-bordered car stop board -> stop_mark=True, shunt=False
+        img_blk_s = Image.new("RGB", (73, 70), (40, 42, 48))
+        db = ImageDraw.Draw(img_blk_s)
+        db.rectangle((24, 18, 48, 42), fill=(15, 15, 18), outline=(225, 225, 225), width=1)
+        self.assertFalse(has_shunt_signal(img_blk_s, min_area=6))
+        self.assertTrue(has_stop_mark(img_blk_s))
+
     def test_parse_signal_distance_short_range_units_and_ocr_slips(self) -> None:
         from PIL import Image, ImageDraw, ImageFont
         from brautodrive.ocr import ocr_dist_variants, parse_signal_distance
@@ -1022,6 +1060,35 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         dec_nodist = ato.step(now_speed_mph=7, target_speed_mph=100, now_t=3.0, force_stop=True, red_dist_m=None)
         self.assertLess(dec_nodist.handle, 0.0)
         self.assertEqual(dec_nodist.v_ref_mph, 0.0)
+
+    def test_eoa_no_accel_balance(self) -> None:
+        # 1. Unconditional close-to-EOA zone (<= 200 m): never accelerate at any speed
+        for spd, dist in ((5, 80.0), (10, 150.0), (3, 190.0)):
+            ato = ATOController()
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=90, now_t=1.0, red_dist_m=dist)
+            self.assertLessEqual(dec.handle, 0.0, f"Accelerated close to EOA ({spd} mph, {dist} m): {dec}")
+
+        # 2. Medium/far EOA with enough speed to coast (e.g. 45 mph after Single Yellow)
+        #    or >= eoa_max_accel_mph: coast smoothly instead of surging into the red signal
+        for spd, dist in ((45, 600.0), (45, 1000.0), (20, 400.0), (35, 3000.0)):
+            ato = ATOController()
+            dec = ato.step(now_speed_mph=spd, target_speed_mph=100, now_t=1.0, red_dist_m=dist)
+            self.assertLessEqual(dec.handle, 0.0, f"Surged toward EOA ({spd} mph, {dist} m): {dec}")
+
+        # 3. Far EOA (> 200 m) when too slow to coast there (5 mph, 1000 m):
+        #    gently accelerates up to coast-to-EOA speed (far below 90 mph limit), not full surge
+        ato_far = ATOController()
+        dec_far = ato_far.step(now_speed_mph=5, target_speed_mph=90, now_t=1.0, red_dist_m=1000.0)
+        self.assertGreater(dec_far.handle, 0.0, f"Should gently pick up speed far from EOA: {dec_far}")
+        self.assertIsNotNone(dec_far.v_ref_mph)
+        self.assertLessEqual(dec_far.v_ref_mph, 20.0, f"EOA pickup target too high: {dec_far}")
+
+        # 4. Stop mark EOA with enough speed to coast (12 mph, 150 m): coast, do not accelerate
+        ato_sm = ATOController()
+        dec_sm = ato_sm.step(
+            now_speed_mph=12, target_speed_mph=40, now_t=1.0, stop_dist_m=150.0, stop_mark=True
+        )
+        self.assertLessEqual(dec_sm.handle, 0.0, f"Accelerated toward stop mark EOA: {dec_sm}")
 
     def test_regression_fixes_round_step_remind_margin_and_abort(self) -> None:
         import math

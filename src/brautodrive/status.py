@@ -28,6 +28,7 @@ class StatusSnapshot:
     throttle_mode: str = "arcade"
     has_red: bool = False
     red_hold: bool = False
+    shunt_sig: bool = False
     stop_mark: bool = False
     at_plat: bool = False
     arr_act: bool = False
@@ -80,6 +81,9 @@ def compute_status_badges(snap: StatusSnapshot) -> tuple[StatusBadge, ...]:
         badges.append(StatusBadge("open_doors", "可開門 (Open Doors)", "#0369a1", "#e0f2fe"))
     elif snap.door_prompt_seen:
         badges.append(StatusBadge("door_prompt", "車門提示", "#0369a1", "#e0f2fe"))
+
+    if snap.shunt_sig:
+        badges.append(StatusBadge("shunt_sig", "調車訊號 (SHUNT)", "#0e7490", "#cffafe"))
 
     if snap.stop_mark:
         badges.append(StatusBadge("stop_mark", "停車標", "#c2410c", "#ffedd5"))

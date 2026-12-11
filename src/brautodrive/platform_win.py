@@ -1,18 +1,49 @@
 """Windows platform setup (DPI awareness, console hiding) and Tesseract discovery."""
 
+import atexit
 import ctypes
 import os
 import subprocess
 import sys
 
 _SUBPROCESS_PATCHED = False
+_TIMER_PERIOD_SET = False
+
+
+def enable_high_res_timer() -> bool:
+    """Request 1 ms Windows multimedia timer resolution so short sleeps are accurate."""
+    global _TIMER_PERIOD_SET
+    if sys.platform != "win32" or _TIMER_PERIOD_SET:
+        return _TIMER_PERIOD_SET
+    try:
+        winmm = ctypes.windll.winmm
+        if winmm.timeBeginPeriod(1) == 0:
+            _TIMER_PERIOD_SET = True
+            atexit.register(disable_high_res_timer)
+    except Exception:
+        pass
+    return _TIMER_PERIOD_SET
+
+
+def disable_high_res_timer() -> None:
+    """Release the 1 ms Windows timer resolution request."""
+    global _TIMER_PERIOD_SET
+    if sys.platform != "win32" or not _TIMER_PERIOD_SET:
+        return
+    try:
+        ctypes.windll.winmm.timeEndPeriod(1)
+    except Exception:
+        pass
+    _TIMER_PERIOD_SET = False
 
 
 def setup_windows_environment():
-    """Configure Windows DPI awareness, hide console window, and suppress subprocess consoles."""
+    """Configure Windows DPI awareness, 1 ms timer, hide console, and suppress subprocess consoles."""
     global _SUBPROCESS_PATCHED
     if sys.platform != "win32":
         return
+
+    enable_high_res_timer()
 
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)

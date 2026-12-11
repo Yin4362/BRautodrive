@@ -42,6 +42,9 @@ class ATOParams:
     t_delay: float = 0.90         # OCR + loop + brake actuator build-up lag (s)
     stop_margin_m: float = 4.0    # Safety buffer upstream of station stop point (m)
     stop_mark_margin_m: float = 1.5  # Tight buffer when signal shows stop mark / buffer stop (m)
+    eoa_no_accel_dist_m: float = 200.0  # Unconditional no-accel distance before a red signal (EOA) (m)
+    eoa_max_accel_mph: float = 30.0     # Never accelerate at/above this speed when approaching a red signal (EOA)
+    stop_no_accel_dist_m: float = 45.0  # Unconditional no-accel distance before a stop mark / station stop (m)
     speed_buffer_mph: float = 1.5 # ATO speed margin below civil/signal ceiling (mph)
     plat_entry_speed_mph: float = 25.0  # Target speed at platform start before stop mark appears
     plat_in_start_mph: float = 20.0     # Initial target speed cap upon entering platform
@@ -753,6 +756,37 @@ class ATOController:
                 v_cruise_upper_mps = min(v_cruise_upper_mps, v_env_mps)
             v_ref_mps = max(v_ref_mps, v_cruise_upper_mps)
 
+        # EOA (red signal / stop mark) no-acceleration balance:
+        # - Never accelerate within eoa_no_accel_dist_m (200 m) of a red signal or
+        #   stop_no_accel_dist_m (45 m) of a stop mark.
+        # - Farther from a red signal, do not accelerate if already at/above
+        #   eoa_max_accel_mph or if current speed is already enough to coast to the EOA.
+        # - If far from a red signal and too slow to coast there, gently cap traction
+        #   at the coast-to-EOA speed (bounded by eoa_max_accel_mph) without braking early.
+        eoa_no_accel = False
+        s_coast_m = (v_mps * v_mps) / (2.0 * max(0.01, drag))
+        if red_dist_m is not None and red_dist_m >= 0.0:
+            red_margin = max(p.stop_margin_m, 18.0)
+            s_to_red = max(0.0, red_dist_m - red_margin)
+            if (
+                red_dist_m <= p.eoa_no_accel_dist_m
+                or now_speed_mph >= p.eoa_max_accel_mph
+                or s_coast_m >= s_to_red
+            ):
+                eoa_no_accel = True
+            else:
+                v_coast_mps = math.sqrt(2.0 * max(0.01, drag) * s_to_red)
+                v_eoa_tract_cap = min(v_coast_mps, p.eoa_max_accel_mph * MPH_TO_MPS)
+                v_ref_mps = min(v_ref_mps, max(v_mps, v_eoa_tract_cap))
+
+        if stop_mark and stop_dist_m is not None and stop_dist_m >= 0.0:
+            stop_margin = p.stop_mark_margin_m
+            s_to_stop = max(0.0, stop_dist_m - stop_margin)
+            if stop_dist_m <= p.stop_no_accel_dist_m or s_coast_m >= s_to_stop:
+                eoa_no_accel = True
+
+        eff_no_accel = no_accel or eoa_no_accel
+
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
         # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit);
@@ -814,14 +848,13 @@ class ATOController:
         # Integral update with conditional anti-windup & sign-flip reset
         if (err_v > 0.0 and self._integral < 0.0) or (err_v < 0.0 and self._integral > 0.0):
             self._integral = 0.0
-        if not (no_accel and err_v > 0.0):
+        if not (eff_no_accel and err_v > 0.0):
             self._integral = _clamp(self._integral + p.ki * err_v * dt, -p.i_clamp, p.i_clamp)
 
         # PID + feedforward (derivative on measurement -kd * a_hat avoids kick on limit step)
         a_cmd = a_ff + p.kp * err_v + self._integral - p.kd * a_hat
 
-        # Enforce no_accel (e.g. within 45 m of stop mark or red signal, or at platform)
-        eff_no_accel = no_accel or (red_dist_m is not None and red_dist_m <= 45.0)
+        # Enforce eff_no_accel (EOA / stop mark / platform)
         if eff_no_accel and a_cmd > 0.0:
             a_cmd = 0.0
             self._integral = min(0.0, self._integral)

@@ -12,6 +12,82 @@ from typing import Optional
 from PIL import Image
 
 
+class _CroppedFrame:
+    """Virtual full-screen frame backed by one or more small grabbed screen strips.
+
+    Implements ``.width``, ``.height``, and ``.crop((x1, y1, x2, y2))`` so existing
+    ``grab_rgb(..., frame=frame)`` callers work transparently while grabbing <5% of
+    the screen pixels on Windows via GDI/mss.
+    """
+
+    def __init__(
+        self,
+        screen_size: tuple[int, int],
+        strips: list[tuple[int, int, int, int, Image.Image]],
+        fallback_grab=None,
+    ) -> None:
+        self.width, self.height = screen_size
+        self.size = screen_size
+        self._strips = strips  # (left, top, right, bottom, rgb_img)
+        self._fallback_grab = fallback_grab
+
+    def crop(self, box: tuple[int, int, int, int]) -> Image.Image:
+        x1, y1, x2, y2 = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        for sl, st, sr, sb, img in self._strips:
+            if x1 >= sl and y1 >= st and x2 <= sr and y2 <= sb:
+                return img.crop((x1 - sl, y1 - st, x2 - sl, y2 - st))
+        if self._fallback_grab is not None:
+            w = max(1, x2 - x1)
+            h = max(1, y2 - y1)
+            out = self._fallback_grab({"left": x1, "top": y1, "width": w, "height": h})
+            if out is not None:
+                return out
+        return Image.new("RGB", (max(1, x2 - x1), max(1, y2 - y1)))
+
+
+def _cluster_region_strips(
+    boxes: list[dict],
+    screen_w: int,
+    screen_h: int,
+    max_gap: int = 240,
+) -> list[tuple[int, int, int, int]]:
+    """Merge nearby HUD boxes into 1-3 tight bounding strips to minimize BitBlt calls & area."""
+    rects: list[list[int]] = []
+    for b in boxes:
+        if not b:
+            continue
+        x1 = max(0, int(b["left"]))
+        y1 = max(0, int(b["top"]))
+        x2 = min(screen_w, x1 + int(b["width"]))
+        y2 = min(screen_h, y1 + int(b["height"]))
+        if x2 > x1 and y2 > y1:
+            rects.append([x1, y1, x2, y2])
+    if not rects:
+        return []
+
+    merged = True
+    while merged:
+        merged = False
+        i = 0
+        while i < len(rects):
+            j = i + 1
+            while j < len(rects):
+                a, b = rects[i], rects[j]
+                if (
+                    a[0] - max_gap <= b[2]
+                    and b[0] - max_gap <= a[2]
+                    and a[1] - max_gap <= b[3]
+                    and b[1] - max_gap <= a[3]
+                ):
+                    rects[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    rects.pop(j)
+                    merged = True
+                else:
+                    j += 1
+            i += 1
+    return [(r[0], r[1], r[2], r[3]) for r in rects]
+
+
 class FrameCapturer:
     """Base interface for capturing frames and cropping regions."""
 
@@ -21,6 +97,10 @@ class FrameCapturer:
     def grab_frame(self) -> Optional[Image.Image]:
         """Return the latest full frame (RGB PIL Image), or None if unavailable."""
         raise NotImplementedError
+
+    def grab_hud_frame(self, boxes: list[dict]) -> Optional[Image.Image]:
+        """Grab a frame optimized for reading ``boxes`` (defaults to ``grab_frame``)."""
+        return self.grab_frame()
 
     def grab_region(self, box: dict, frame: Optional[Image.Image] = None) -> Optional[Image.Image]:
         """Crop a region dict {left, top, width, height} from `frame` or a fresh grab."""
@@ -56,7 +136,8 @@ class MssCapturer(FrameCapturer):
     def open(self) -> None:
         import mss
 
-        self._sct = mss.mss()
+        cls = getattr(mss, "MSS", None)
+        self._sct = cls() if cls is not None else mss.mss()
 
     def grab_frame(self) -> Optional[Image.Image]:
         if self._sct is None:
@@ -64,6 +145,72 @@ class MssCapturer(FrameCapturer):
         mon = self._sct.monitors[self.monitor_index]
         raw = self._sct.grab(mon)
         return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+    def grab_hud_frame(self, boxes: list[dict]) -> Optional[Image.Image]:
+        """Grab only the tight HUD bounding strips instead of the full 4K monitor."""
+        if self._sct is None:
+            return None
+        mon = self._sct.monitors[self.monitor_index]
+        mon_l = int(mon.get("left", 0))
+        mon_t = int(mon.get("top", 0))
+        mon_w = int(mon["width"])
+        mon_h = int(mon["height"])
+        clusters = _cluster_region_strips(boxes, mon_l + mon_w, mon_t + mon_h)
+        if not clusters:
+            return self.grab_frame()
+        total_strip_area = sum((r - l) * (b - t) for l, t, r, b in clusters)
+        # If strips cover >55% of monitor, a single full-frame grab is just as fast
+        if total_strip_area >= 0.55 * mon_w * mon_h:
+            return self.grab_frame()
+        strips: list[tuple[int, int, int, int, Image.Image]] = []
+        for l, t, r, b in clusters:
+            raw = self._sct.grab({"left": l, "top": t, "width": r - l, "height": b - t})
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            strips.append((l, t, r, b, img))
+        return _CroppedFrame((mon_w, mon_h), strips, fallback_grab=self.grab_region)
+
+
+class DxgiCapturer(FrameCapturer):
+    """Optional high-speed Windows DXGI Desktop Duplication capturer (bettercam / dxcam)."""
+
+    def __init__(self, output_idx: int = 0) -> None:
+        self.output_idx = int(output_idx)
+        self._cam = None
+        self._last_frame: Optional[Image.Image] = None
+
+    def open(self) -> None:
+        mod = None
+        for name in ("bettercam", "dxcam"):
+            try:
+                mod = __import__(name)
+                break
+            except ImportError:
+                continue
+        if mod is None:
+            raise ImportError("Neither bettercam nor dxcam is installed")
+        self._cam = mod.create(output_idx=self.output_idx, output_color="RGB")
+
+    def grab_frame(self) -> Optional[Image.Image]:
+        if self._cam is None:
+            return None
+        arr = self._cam.grab()
+        if arr is None:
+            return self._last_frame
+        img = Image.fromarray(arr, mode="RGB")
+        self._last_frame = img
+        return img
+
+    def close(self) -> None:
+        if self._cam is not None:
+            try:
+                if hasattr(self._cam, "release"):
+                    self._cam.release()
+                elif hasattr(self._cam, "stop"):
+                    self._cam.stop()
+            except Exception:
+                pass
+            self._cam = None
+        self._last_frame = None
 
     def grab_region(self, box: dict, frame: Optional[Image.Image] = None) -> Optional[Image.Image]:
         if frame is not None:
@@ -310,9 +457,19 @@ def create_capturer(backend: Optional[str] = None) -> FrameCapturer:
     choice = (backend or os.environ.get("BRAUTODRIVE_CAPTURE", "auto")).lower()
     if choice == "pipewire":
         return PipeWireCapturer()
+    if choice == "dxgi":
+        return DxgiCapturer()
     if choice == "mss":
         return MssCapturer()
     if sys.platform == "linux":
         if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland":
             return PipeWireCapturer()
+    if sys.platform == "win32":
+        # Prefer DXGI Desktop Duplication when bettercam/dxcam is available; otherwise mss
+        for name in ("bettercam", "dxcam"):
+            try:
+                __import__(name)
+                return DxgiCapturer()
+            except ImportError:
+                continue
     return MssCapturer()
