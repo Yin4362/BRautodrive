@@ -22,20 +22,27 @@ from .telemetry import (
     ETCS_ORANGE,
     ETCS_PASP_DARK,
     ETCS_PASP_LIGHT,
+    ETCS_PLANNING_HORIZONS,
     ETCS_RED,
     ETCS_SHADOW,
     ETCS_WHITE,
     ETCS_YELLOW,
     GoAMode,
+    etcs_approx_mode,
+    etcs_csg_state,
+    etcs_pasp_width_ratio,
+    etcs_planning_distance_ratio,
+    etcs_planning_scale_lines,
+    etcs_round_target_distance,
     etcs_supervision_colors,
-    etcs_supervision_state,
     goa_standby_hint,
     log_distance_ratio,
 )
 
 UI_FONT = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
-MAX_MPH = 125.0
+# UK RSSB GERT8402 mph dial for 125 mph stock (clean 20 mph major / 10 mph medium / 5 mph minor ticks)
+MAX_MPH = 140.0
 
 
 def _finite(val: Optional[float]) -> Optional[float]:
@@ -98,6 +105,8 @@ class ETCSDMIPanel(tk.Frame):
         self._pulse_after_id: Optional[str] = None
         self._dial_photo: Optional[ImageTk.PhotoImage] = None
         self._dial_size: int = 264
+        self._plan_horizon_idx: int = 1  # Index into ETCS_PLANNING_HORIZONS (default 2000 m)
+        self._msg_scroll: int = 0
 
         self._build_layout()
         self.update_telemetry(self._last_tel)
@@ -130,41 +139,39 @@ class ETCSDMIPanel(tk.Frame):
         self.columnconfigure(2, weight=9, uniform="etcs_col")
         self.rowconfigure(0, weight=1)
 
-        # ---- LEFT COLUMN (Areas A+B, C, E) ----
+        # ---- LEFT COLUMN (Areas A+B, C, E) — ERA 640x480 ratio 300:50:100 ----
         left_col = tk.Frame(self, bg=ETCS_BLACK)
         left_col.grid(row=0, column=0, sticky="nsew")
         left_col.columnconfigure(0, weight=1)
-        left_col.rowconfigure(0, weight=64)
+        left_col.rowconfigure(0, weight=67)
         left_col.rowconfigure(1, weight=11)
-        left_col.rowconfigure(2, weight=25)
+        left_col.rowconfigure(2, weight=22)
 
         ab_frame = tk.Frame(left_col, bg=ETCS_BLACK)
         ab_frame.grid(row=0, column=0, sticky="nsew")
-        ab_frame.columnconfigure(0, weight=18, uniform="ab")
-        ab_frame.columnconfigure(1, weight=82, uniform="ab")
+        ab_frame.columnconfigure(0, weight=16, uniform="ab")
+        ab_frame.columnconfigure(1, weight=84, uniform="ab")
         ab_frame.rowconfigure(0, weight=1)
 
-        # Area A (Supervision square, digital target dist, log bar, target speed)
+        # Area A (A1 LSSMA/blank, A2 digital target dist rounded 10m, A3 linear-log bar, A4 aux)
         area_a = self._cell(ab_frame)
         area_a.grid(row=0, column=0, sticky="nsew", padx=(0, 1), pady=(0, 1))
         self.a1_lbl = tk.Label(
             area_a,
-            text="!",
-            font=(MONO_FONT, 11, "bold"),
+            text="",
+            font=(MONO_FONT, 10, "bold"),
             bg=ETCS_DARK_BLUE,
-            fg=ETCS_DARK_BLUE,
-            width=3,
+            fg=ETCS_GREY,
+            width=4,
             height=1,
-            bd=1,
-            relief=tk.SOLID,
         )
-        self.a1_lbl.pack(pady=(6, 4))
-        self.a2_lbl = tk.Label(area_a, text="--", font=(MONO_FONT, 9, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
+        self.a1_lbl.pack(pady=(6, 2))
+        self.a2_lbl = tk.Label(area_a, text="", font=(MONO_FONT, 9, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.a2_lbl.pack()
         self.a3_canvas = tk.Canvas(area_a, width=44, height=168, bg=ETCS_DARK_BLUE, highlightthickness=0)
         self.a3_canvas.pack(fill=tk.BOTH, expand=True, pady=2)
         self.a3_canvas.bind("<Configure>", lambda _e: self._draw_distance_bar(self._last_tel))
-        self.a4_lbl = tk.Label(area_a, text="--", font=(MONO_FONT, 10, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_YELLOW)
+        self.a4_lbl = tk.Label(area_a, text="", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.a4_lbl.pack(pady=(0, 4))
 
         # Area B (Circular Speed Gauge)
@@ -181,21 +188,22 @@ class ETCSDMIPanel(tk.Frame):
         self.csg_canvas.bind("<Configure>", lambda _e: self._draw_csg(self._last_tel))
         self._render_static_csg_dial(self._dial_size)
 
-        # Area C (7 flat supervision cells)
+        # Area C (ERA C1 Ack/AWS | C2-C6 Driving/Track | C8 Level | C9 Brake Intervention ST01)
         area_c = tk.Frame(left_col, bg=ETCS_BLACK)
         area_c.grid(row=1, column=0, sticky="nsew", pady=(0, 1))
         self.c_cells: dict[str, tk.Label] = {}
         c_defs = [
-            ("l2", "L2", ETCS_GREY),
-            ("ato", "ATO", "#38bdf8"),
-            ("aws", "AWS", ETCS_DARK_GREY),
-            ("door", "DOOR", "#4ade80"),
-            ("plat", "PLAT", ETCS_DARK_GREY),
-            ("stop", "STOP", ETCS_DARK_GREY),
-            ("notch", "N", ETCS_GREY),
+            ("aws", "AWS", ETCS_DARK_GREY, 2),
+            ("ato", "ATO", ETCS_DARK_GREY, 1),
+            ("door", "DOOR", ETCS_GREY, 1),
+            ("plat", "PLAT", ETCS_DARK_GREY, 1),
+            ("stop", "STOP", ETCS_DARK_GREY, 1),
+            ("notch", "N", ETCS_GREY, 1),
+            ("l2", "L2", ETCS_GREY, 1),
+            ("bi", "", ETCS_DARK_BLUE, 1),
         ]
-        for idx, (key, txt, fg) in enumerate(c_defs):
-            area_c.columnconfigure(idx, weight=1, uniform="etcs_c")
+        for idx, (key, txt, fg, weight) in enumerate(c_defs):
+            area_c.columnconfigure(idx, weight=weight, uniform="etcs_c")
             lbl = tk.Label(
                 area_c,
                 text=txt,
@@ -209,56 +217,129 @@ class ETCSDMIPanel(tk.Frame):
             self.c_cells[key] = lbl
         area_c.rowconfigure(0, weight=1)
 
-        # Area E (Monitoring icon + 3-line message box)
+        # Area E (E1 Safe Radio ST03/ST04 | E5-E9 5-line message box | E10-E11 scroll buttons)
         area_e = tk.Frame(left_col, bg=ETCS_BLACK)
         area_e.grid(row=2, column=0, sticky="nsew")
-        area_e.columnconfigure(0, weight=18, uniform="ae")
-        area_e.columnconfigure(1, weight=82, uniform="ae")
+        area_e.columnconfigure(0, weight=16, uniform="ae")
+        area_e.columnconfigure(1, weight=70, uniform="ae")
+        area_e.columnconfigure(2, weight=14, uniform="ae")
         area_e.rowconfigure(0, weight=1)
 
         e1 = self._cell(area_e)
         e1.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
-        self.e1_dot = tk.Canvas(e1, width=22, height=22, bg=ETCS_DARK_BLUE, highlightthickness=0)
-        self.e1_dot.pack(pady=(12, 2))
-        self._e1_oval = self.e1_dot.create_oval(4, 4, 18, 18, fill="#34d399", outline="")
-        tk.Label(e1, text="MON", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY).pack()
+        self.e1_canvas = tk.Canvas(e1, width=30, height=28, bg=ETCS_DARK_BLUE, highlightthickness=0)
+        self.e1_canvas.pack(pady=(10, 2))
+        tk.Label(e1, text="RBC", font=(MONO_FONT, 7, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY).pack()
 
-        e_msg = self._cell(area_e)
-        e_msg.grid(row=0, column=1, sticky="nsew", padx=(0, 1))
+        self.e_msg_frame = self._cell(area_e)
+        self.e_msg_frame.grid(row=0, column=1, sticky="nsew", padx=(0, 1))
         self.e_lines: list[tk.Label] = []
-        for i, fg in enumerate((ETCS_WHITE, ETCS_MEDIUM_GREY, ETCS_DARK_GREY)):
+        for i, fg in enumerate((ETCS_WHITE, ETCS_GREY, ETCS_GREY, ETCS_MEDIUM_GREY, ETCS_MEDIUM_GREY)):
             lbl = tk.Label(
-                e_msg,
+                self.e_msg_frame,
                 text="",
-                font=(MONO_FONT, 8, "bold" if i == 0 else "normal"),
+                font=(MONO_FONT, 7, "bold" if i == 0 else "normal"),
                 bg=ETCS_DARK_BLUE,
                 fg=fg,
                 anchor="w",
-                padx=6,
+                padx=4,
             )
             lbl.pack(fill=tk.X, expand=True)
             self.e_lines.append(lbl)
 
-        # ---- MIDDLE COLUMN (Area D Planning Area + Area G Timetable/Telemetry) ----
+        e_scroll = tk.Frame(area_e, bg=ETCS_BLACK)
+        e_scroll.grid(row=0, column=2, sticky="nsew", padx=(0, 1))
+        e_scroll.columnconfigure(0, weight=1)
+        e_scroll.rowconfigure(0, weight=1, uniform="e_scr")
+        e_scroll.rowconfigure(1, weight=1, uniform="e_scr")
+        self.e10_up_btn = tk.Button(
+            e_scroll,
+            text="▲",
+            font=(MONO_FONT, 8, "bold"),
+            bg=ETCS_DARK_BLUE,
+            fg=ETCS_DARK_GREY,
+            activebackground=ETCS_SHADOW,
+            activeforeground=ETCS_WHITE,
+            relief=tk.RAISED,
+            bd=1,
+            command=lambda: self._scroll_messages(-1),
+        )
+        self.e10_up_btn.grid(row=0, column=0, sticky="nsew", pady=(0, 1))
+        self.e11_dn_btn = tk.Button(
+            e_scroll,
+            text="▼",
+            font=(MONO_FONT, 8, "bold"),
+            bg=ETCS_DARK_BLUE,
+            fg=ETCS_DARK_GREY,
+            activebackground=ETCS_SHADOW,
+            activeforeground=ETCS_WHITE,
+            relief=tk.RAISED,
+            bd=1,
+            command=lambda: self._scroll_messages(1),
+        )
+        self.e11_dn_btn.grid(row=1, column=0, sticky="nsew")
+
+        # ---- MIDDLE COLUMN (Area D Planning Area + Area G Timetable/Telemetry — 300:150) ----
         mid_col = tk.Frame(self, bg=ETCS_BLACK)
         mid_col.grid(row=0, column=1, sticky="nsew")
         mid_col.columnconfigure(0, weight=1)
-        mid_col.rowconfigure(0, weight=75)
-        mid_col.rowconfigure(1, weight=25)
+        mid_col.rowconfigure(0, weight=67)
+        mid_col.rowconfigure(1, weight=33)
 
         area_d = self._cell(mid_col)
         area_d.grid(row=0, column=0, sticky="nsew", padx=(0, 1), pady=(0, 1))
         d_hdr = tk.Frame(area_d, bg=ETCS_DARK_BLUE)
-        d_hdr.pack(fill=tk.X, padx=6, pady=(4, 2))
-        tk.Label(d_hdr, text="PLANNING AREA", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY).pack(side=tk.LEFT)
-        self.d_next_lbl = tk.Label(d_hdr, text="NEXT --", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_YELLOW)
+        d_hdr.pack(fill=tk.X, padx=4, pady=(3, 1))
+        self.d9_plus_btn = tk.Button(
+            d_hdr,
+            text="+",
+            font=(MONO_FONT, 8, "bold"),
+            bg=ETCS_DARK_BLUE,
+            fg=ETCS_GREY,
+            activebackground=ETCS_SHADOW,
+            activeforeground=ETCS_WHITE,
+            relief=tk.RAISED,
+            bd=1,
+            width=2,
+            command=lambda: self._step_plan_horizon(1),
+        )
+        self.d9_plus_btn.pack(side=tk.LEFT, padx=(0, 2))
+        self.d12_minus_btn = tk.Button(
+            d_hdr,
+            text="-",
+            font=(MONO_FONT, 8, "bold"),
+            bg=ETCS_DARK_BLUE,
+            fg=ETCS_GREY,
+            activebackground=ETCS_SHADOW,
+            activeforeground=ETCS_WHITE,
+            relief=tk.RAISED,
+            bd=1,
+            width=2,
+            command=lambda: self._step_plan_horizon(-1),
+        )
+        self.d12_minus_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self.d_range_lbl = tk.Label(d_hdr, text="2000m", font=(MONO_FONT, 7, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_MEDIUM_GREY)
+        self.d_range_lbl.pack(side=tk.LEFT)
+        self.d_next_lbl = tk.Label(d_hdr, text="NEXT --", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.d_next_lbl.pack(side=tk.RIGHT)
 
-        self.plan_canvas = tk.Canvas(area_d, width=210, height=205, bg="#04162c", highlightthickness=0)
+        # Unlocated speed-change advisory bar (PL21/PL22 when target_dist_m is None)
+        self.d_adv_lbl = tk.Label(
+            area_d,
+            text="",
+            font=(MONO_FONT, 7, "bold"),
+            bg=ETCS_DARK_BLUE,
+            fg=ETCS_GREY,
+            anchor="w",
+            padx=6,
+        )
+        self.d_adv_lbl.pack(fill=tk.X)
+
+        self.plan_canvas = tk.Canvas(area_d, width=210, height=192, bg=ETCS_DARK_BLUE, highlightthickness=0)
         self.plan_canvas.pack(fill=tk.BOTH, expand=True, padx=6, pady=2)
         self.plan_canvas.bind("<Configure>", lambda _e: self._draw_planning_area(self._last_tel))
 
-        # Dual ATO START GoA2 bar inside bottom of Area D
+        # Dual ATO START GoA2 bar inside bottom of Area D (ERA Table 4 colors)
         ato_box = tk.Frame(area_d, bg=ETCS_DARK_BLUE)
         ato_box.pack(fill=tk.X, padx=6, pady=(2, 5))
         ato_hdr = tk.Frame(ato_box, bg=ETCS_DARK_BLUE)
@@ -275,10 +356,10 @@ class ETCSDMIPanel(tk.Frame):
             btn_row,
             text="ATO START L",
             font=(MONO_FONT, 8, "bold"),
-            bg="#071f17",
-            fg="#4b7a62",
-            activebackground="#15803d",
-            activeforeground="#ffffff",
+            bg=ETCS_SHADOW,
+            fg=ETCS_DARK_GREY,
+            activebackground=ETCS_YELLOW,
+            activeforeground=ETCS_BLACK,
             relief=tk.RAISED,
             bd=2,
             pady=3,
@@ -289,10 +370,10 @@ class ETCSDMIPanel(tk.Frame):
             btn_row,
             text="ATO START R",
             font=(MONO_FONT, 8, "bold"),
-            bg="#071f17",
-            fg="#4b7a62",
-            activebackground="#15803d",
-            activeforeground="#ffffff",
+            bg=ETCS_SHADOW,
+            fg=ETCS_DARK_GREY,
+            activebackground=ETCS_YELLOW,
+            activeforeground=ETCS_BLACK,
             relief=tk.RAISED,
             bd=2,
             pady=3,
@@ -309,8 +390,8 @@ class ETCSDMIPanel(tk.Frame):
 
         g1 = self._cell(area_g)
         g1.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
-        tk.Label(g1, text="DEPART / UK TIME", font=(MONO_FONT, 7), bg=ETCS_DARK_BLUE, fg=ETCS_MEDIUM_GREY).pack(anchor="w", padx=6, pady=(6, 0))
-        self.g_time_lbl = tk.Label(g1, text="--:--  --:--:--", font=(MONO_FONT, 9, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_YELLOW)
+        tk.Label(g1, text="DEPART / LOCAL TIME", font=(MONO_FONT, 7), bg=ETCS_DARK_BLUE, fg=ETCS_MEDIUM_GREY).pack(anchor="w", padx=6, pady=(6, 0))
+        self.g_time_lbl = tk.Label(g1, text="--:--  --:--:--", font=(MONO_FONT, 9, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.g_time_lbl.pack(anchor="w", padx=6)
         self.g_accel_lbl = tk.Label(g1, text="a: +0.00 m/s²", font=(MONO_FONT, 8), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.g_accel_lbl.pack(anchor="w", padx=6)
@@ -320,10 +401,10 @@ class ETCSDMIPanel(tk.Frame):
         tk.Label(g2, text="HANDLE / REGIME", font=(MONO_FONT, 7), bg=ETCS_DARK_BLUE, fg=ETCS_MEDIUM_GREY).pack(anchor="e", padx=6, pady=(6, 0))
         self.g_hdl_lbl = tk.Label(g2, text="--", font=(MONO_FONT, 10, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_WHITE)
         self.g_hdl_lbl.pack(anchor="e", padx=6)
-        self.g_reg_lbl = tk.Label(g2, text="COAST", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg="#38bdf8")
+        self.g_reg_lbl = tk.Label(g2, text="COAST", font=(MONO_FONT, 8, "bold"), bg=ETCS_DARK_BLUE, fg=ETCS_GREY)
         self.g_reg_lbl.pack(anchor="e", padx=6)
 
-        # ---- RIGHT COLUMN: Area F Vertical Soft-Key Strip ----
+        # ---- RIGHT COLUMN: Area F Vertical Soft-Key Strip (6 direct-action BRautodrive controls) ----
         area_f = tk.Frame(self, bg=ETCS_BLACK)
         area_f.grid(row=0, column=2, sticky="nsew")
         area_f.columnconfigure(0, weight=1)
@@ -344,7 +425,7 @@ class ETCSDMIPanel(tk.Frame):
                 font=(MONO_FONT, 8, "bold"),
                 bg=ETCS_DARK_BLUE,
                 fg=ETCS_GREY,
-                activebackground="#10294a",
+                activebackground=ETCS_SHADOW,
                 activeforeground=ETCS_WHITE,
                 relief=tk.RAISED,
                 bd=2,
@@ -352,6 +433,41 @@ class ETCSDMIPanel(tk.Frame):
             )
             btn.grid(row=row_i, column=0, sticky="nsew", pady=(0, 1))
             self.f_btns[k] = btn
+
+    def _step_plan_horizon(self, delta: int) -> None:
+        new_idx = max(0, min(len(ETCS_PLANNING_HORIZONS) - 1, self._plan_horizon_idx + delta))
+        if new_idx != self._plan_horizon_idx:
+            self._plan_horizon_idx = new_idx
+            self._draw_planning_area(self._last_tel)
+            self._update_horizon_controls()
+
+    def _update_horizon_controls(self) -> None:
+        horizon_m = ETCS_PLANNING_HORIZONS[self._plan_horizon_idx]
+        self.d_range_lbl.config(text=f"{horizon_m}m")
+        self.d9_plus_btn.config(fg=ETCS_GREY if self._plan_horizon_idx < len(ETCS_PLANNING_HORIZONS) - 1 else ETCS_DARK_GREY)
+        self.d12_minus_btn.config(fg=ETCS_GREY if self._plan_horizon_idx > 0 else ETCS_DARK_GREY)
+
+    def _scroll_messages(self, delta: int) -> None:
+        max_off = max(0, len(self._last_tel.recent_logs) - len(self.e_lines))
+        self._msg_scroll = max(0, min(max_off, self._msg_scroll + delta))
+        self._render_messages(self._last_tel)
+
+    def _render_messages(self, tel: CabTelemetry) -> None:
+        logs = list(reversed(tel.recent_logs))
+        n_rows = len(self.e_lines)
+        max_off = max(0, len(logs) - n_rows)
+        self._msg_scroll = max(0, min(max_off, self._msg_scroll))
+        visible = logs[self._msg_scroll : self._msg_scroll + n_rows]
+        padded = visible + [""] * (n_rows - len(visible))
+        for lbl, line in zip(self.e_lines, padded):
+            lbl.config(text=_compact_dmi_log(line, max_cols=32))
+        self.e10_up_btn.config(fg=ETCS_GREY if self._msg_scroll > 0 else ETCS_DARK_GREY)
+        self.e11_dn_btn.config(fg=ETCS_GREY if self._msg_scroll < max_off else ETCS_DARK_GREY)
+        # Yellow acknowledgement border on Area E message frame when unacknowledged alert is active
+        if tel.aws_trig:
+            self.e_msg_frame.config(highlightbackground=ETCS_YELLOW, highlightthickness=2)
+        else:
+            self.e_msg_frame.config(highlightbackground=ETCS_SHADOW, highlightthickness=1)
 
     def _render_static_csg_dial(self, size: int) -> None:
         """Pre-render 2x supersampled anti-aliased ETCS CSG ticks with Pillow."""
@@ -362,14 +478,14 @@ class ETCSDMIPanel(tk.Frame):
         cx = cy = w / 2.0
         r_ring = size * 0.39 * scale
         bbox = [cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring]
-        draw.arc(bbox, start=126, end=414, fill="#223650", width=int(10 * scale))
+        draw.arc(bbox, start=126, end=414, fill=ETCS_PASP_DARK, width=int(10 * scale))
 
         for v in range(0, int(MAX_MPH) + 1, 5):
             deg = _mph_to_deg(v)
-            major = (v % 25 == 0)
+            major = (v % 20 == 0)
             med = (v % 10 == 0)
             r_out = size * 0.355 * scale
-            r_in = size * (0.29 if major else (0.315 if med else 0.33)) * scale
+            r_in = size * (0.29 if major else (0.315 if med else 0.332)) * scale
             x1, y1 = _polar(cx, cy, r_out, deg)
             x2, y2 = _polar(cx, cy, r_in, deg)
             draw.line([(x1, y1), (x2, y2)], fill=ETCS_WHITE if major else ETCS_GREY, width=int((2.2 if major else 1.2) * scale))
@@ -394,58 +510,65 @@ class ETCSDMIPanel(tk.Frame):
             c.create_image(cx, cy, image=self._dial_photo)
 
         r_ring = size * 0.39
-        # Major dial numbers
-        for v in range(0, int(MAX_MPH) + 1, 25):
+        # Major dial numbers (0..140 mph in 20 mph steps per RSSB GERT8402)
+        for v in range(0, int(MAX_MPH) + 1, 20):
             deg = _mph_to_deg(v)
             tx, ty = _polar(cx, cy, size * 0.24, deg)
             c.create_text(tx, ty, text=str(v), fill=ETCS_WHITE, font=(MONO_FONT, 9, "bold"))
 
-        sup = etcs_supervision_state(tel)
-        hub_bg, hub_fg, a1_bg = etcs_supervision_colors(sup)
+        csg = etcs_csg_state(tel)
+        hub_bg, hub_fg, _ = etcs_supervision_colors(csg.supervision)
 
-        eff_lim = tel.effective_limit_mph
-        tgt_spd = tel.target_speed_mph
-        v_env = _finite(tel.v_env_mph)
+        v_perm = csg.v_perm_mph
+        v_tgt = csg.v_target_mph
+        v_rel = csg.v_release_mph
         v_ref = _finite(tel.v_ref_mph)
         now_spd = _finite(tel.now_speed_mph)
         x0, y0, x1, y1 = cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring
 
-        if eff_lim is not None:
-            perm_deg = _mph_to_deg(eff_lim)
-            tgt_deg = _mph_to_deg(tgt_spd if tgt_spd is not None else eff_lim)
-            if tgt_deg > -144.0:
-                s, e = _tk_arc_angles(-144.0, tgt_deg)
+        # ERA_ERTMS_015560 Table 9 CSG ring segments
+        if v_rel is not None and v_rel > 0.0:
+            rel_deg = _mph_to_deg(v_rel)
+            s, e = _tk_arc_angles(-144.0, rel_deg)
+            c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=ETCS_MEDIUM_GREY, width=9)
+
+        if v_perm is not None:
+            perm_deg = _mph_to_deg(v_perm)
+            tgt_val = min(v_perm, v_tgt) if v_tgt is not None else v_perm
+            tgt_deg = _mph_to_deg(tgt_val)
+            base_start_deg = _mph_to_deg(v_rel) if (v_rel is not None and v_rel > 0.0) else -144.0
+
+            # 0 (or V_release) -> V_target (or V_perm in CSM): Dark Grey
+            if tgt_deg > base_start_deg:
+                s, e = _tk_arc_angles(base_start_deg, tgt_deg)
                 c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=ETCS_DARK_GREY, width=9)
-            if perm_deg > tgt_deg:
+
+            # V_target -> V_perm (TSM / RSM): White in NoS, Yellow in IndS/OvS/WaS/IntS
+            if csg.target_arc_color is not None and perm_deg > tgt_deg:
                 s, e = _tk_arc_angles(tgt_deg, perm_deg)
-                ring_clr = ETCS_YELLOW if (tgt_spd is not None and tgt_spd < eff_lim) else ETCS_GREY
-                c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=ring_clr, width=9)
+                c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=csg.target_arc_color, width=9)
 
-            # Braking envelope warning arc
-            if v_env is not None and v_env < eff_lim:
-                env_deg = _mph_to_deg(v_env)
-                s, e = _tk_arc_angles(env_deg, perm_deg)
-                env_clr = ETCS_RED if sup == "intervention" else ETCS_ORANGE
-                c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=env_clr, width=9)
-                hx1, hy1 = _polar(cx, cy, r_ring + 4, env_deg)
-                hx2, hy2 = _polar(cx, cy, r_ring - 12, env_deg)
-                c.create_line(hx1, hy1, hx2, hy2, fill=env_clr, width=4)
+            # V_perm -> current speed (ONLY in Overspeed / Warning / Intervention)
+            if csg.overspeed_arc_color is not None and now_spd is not None and now_spd > v_perm:
+                ovs_deg = _mph_to_deg(now_spd)
+                if ovs_deg > perm_deg:
+                    s, e = _tk_arc_angles(perm_deg, ovs_deg)
+                    c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=csg.overspeed_arc_color, width=9)
 
-            # Iconic inward permitted-speed hook
+            # Iconic inward permitted-speed hook at V_perm
             px1, py1 = _polar(cx, cy, r_ring + 4, perm_deg)
             px2, py2 = _polar(cx, cy, r_ring - 13, perm_deg)
-            hook_clr = ETCS_RED if sup == "intervention" else (ETCS_YELLOW if sup in ("warning", "overspeed") else ETCS_WHITE)
-            c.create_line(px1, py1, px2, py2, fill=hook_clr, width=5)
+            c.create_line(px1, py1, px2, py2, fill=csg.hook_color, width=5)
 
-        # Cyan ATO v_ref triangle
+        # ATO v_ref advisory triangle (ERA Table 4 White)
         if v_ref is not None:
             rdeg = _mph_to_deg(v_ref)
             tip = _polar(cx, cy, r_ring - 10, rdeg)
             b1 = _polar(cx, cy, r_ring + 3, rdeg - 3.8)
             b2 = _polar(cx, cy, r_ring + 3, rdeg + 3.8)
-            c.create_polygon(*tip, *b1, *b2, fill="#38bdf8", outline="")
+            c.create_polygon(*tip, *b1, *b2, fill=ETCS_WHITE, outline=ETCS_DARK_BLUE)
 
-        # Speed needle + filled supervision-colored center hub
+        # Speed needle + filled supervision-colored center hub (B1)
         spd_val = now_spd if now_spd is not None else 0.0
         sdeg = _mph_to_deg(spd_val)
         n_tip = _polar(cx, cy, size * 0.36, sdeg)
@@ -458,17 +581,17 @@ class ETCSDMIPanel(tk.Frame):
         spd_txt = str(int(round(now_spd))) if now_spd is not None else "--"
         c.create_text(cx, cy, text=spd_txt, fill=hub_fg, font=(MONO_FONT, 16, "bold"))
 
-        # Bottom B6 (Limit), B7 (Mode), and ATO GoA tag
+        # Bottom B6 (Release Speed in RSM), B7 (project-approximated ETCS mode), and ATO GoA tag
         by = h - 18
-        c.create_rectangle(10, by - 12, 58, by + 12, fill=ETCS_DARK_BLUE, outline=ETCS_DARK_GREY)
-        c.create_text(34, by, text=str(eff_lim) if eff_lim is not None else "--", fill=ETCS_YELLOW, font=(MONO_FONT, 10, "bold"))
-        c.create_rectangle(w - 58, by - 12, w - 10, by + 12, fill=ETCS_DARK_BLUE, outline=ETCS_DARK_GREY)
-        mode_sym = "SB" if tel.regime == "hold" else ("FS" if tel.auto_drive else "OS")
-        c.create_text(w - 34, by, text=mode_sym, fill=ETCS_GREY, font=(MONO_FONT, 10, "bold"))
-        c.create_text(cx, by, text=f"ATO · {tel.goa_mode.value}", fill="#38bdf8", font=(MONO_FONT, 9, "bold"))
-
-        # Update Area A1 square color
-        self.a1_lbl.config(bg=a1_bg, fg=ETCS_WHITE if a1_bg == ETCS_RED else (ETCS_BLACK if a1_bg != ETCS_DARK_BLUE else ETCS_DARK_BLUE))
+        if v_rel is not None:
+            c.create_rectangle(10, by - 12, 54, by + 12, fill=ETCS_DARK_BLUE, outline=ETCS_MEDIUM_GREY)
+            c.create_text(32, by, text=str(int(round(v_rel))), fill=ETCS_MEDIUM_GREY, font=(MONO_FONT, 10, "bold"))
+        mode_sym = etcs_approx_mode(tel)
+        mode_bg = ETCS_RED if mode_sym == "TR" else ETCS_DARK_BLUE
+        mode_fg = ETCS_WHITE if mode_sym == "TR" else ETCS_GREY
+        c.create_rectangle(w - 54, by - 12, w - 10, by + 12, fill=mode_bg, outline=ETCS_DARK_GREY)
+        c.create_text(w - 32, by, text=mode_sym, fill=mode_fg, font=(MONO_FONT, 10, "bold"))
+        c.create_text(cx, by, text=f"ATO · {tel.goa_mode.value}", fill=ETCS_GREY, font=(MONO_FONT, 9, "bold"))
 
     def _draw_distance_bar(self, tel: CabTelemetry) -> None:
         if not self.winfo_exists():
@@ -477,27 +600,36 @@ class ETCSDMIPanel(tk.Frame):
         c.delete("all")
         w = max(40, c.winfo_width() if c.winfo_width() > 10 else 44)
         h = max(120, c.winfo_height() if c.winfo_height() > 10 else 168)
-        bx0, bx1 = w - 14, w - 4
+        bx0, bx1 = w - 13, w - 3
         y_top, y_bot = 6, h - 6
         c.create_rectangle(bx0, y_top, bx1, y_bot, fill=ETCS_DARK_BLUE, outline=ETCS_DARK_GREY)
 
-        for lbl_m in (1000, 500, 200, 100, 0):
+        # ERA_ERTMS_015560 Table 12: all 11 ticks (0..1000 m), major long ticks at 0, 500, 1000
+        for lbl_m in range(0, 1001, 100):
             ratio = log_distance_ratio(lbl_m, 1000.0) if lbl_m > 0 else 0.0
             yy = y_bot - ratio * (y_bot - y_top)
-            c.create_text(bx0 - 3, yy, text=str(lbl_m), anchor="e", fill=ETCS_MEDIUM_GREY, font=(MONO_FONT, 7))
-            c.create_line(bx0, yy, bx1, yy, fill=ETCS_DARK_GREY)
+            is_major = lbl_m in (0, 500, 1000)
+            tick_len = 8 if is_major else 4
+            c.create_line(bx0 - tick_len, yy, bx0, yy, fill=ETCS_GREY if is_major else ETCS_MEDIUM_GREY)
+            if is_major:
+                c.create_text(bx0 - tick_len - 2, yy, text=str(lbl_m), anchor="e", fill=ETCS_GREY, font=(MONO_FONT, 7))
 
+        csg = etcs_csg_state(tel)
         tgt_dist = _finite(tel.target_dist_m)
-        ratio = log_distance_ratio(tgt_dist, 1000.0)
-        if ratio > 0.0:
-            fill_y = y_bot - ratio * (y_bot - y_top)
-            sup = etcs_supervision_state(tel)
-            clr = ETCS_RED if sup == "intervention" else (ETCS_YELLOW if _finite(tel.v_env_mph) is not None else ETCS_GREY)
-            c.create_rectangle(bx0 + 1, fill_y, bx1 - 1, y_bot - 1, fill=clr, outline="")
-
-        self.a2_lbl.config(text=f"{int(round(tgt_dist))}" if tgt_dist is not None else "--")
-        tgt = tel.target_speed_mph
-        self.a4_lbl.config(text=str(tgt) if tgt is not None else "--")
+        target_active = (
+            tgt_dist is not None
+            and (csg.regime in ("TSM", "RSM") or tel.signal_aspect == "RED" or tel.stop_mark)
+        )
+        if target_active:
+            ratio = log_distance_ratio(tgt_dist, 1000.0)
+            if ratio > 0.0:
+                fill_y = y_bot - ratio * (y_bot - y_top)
+                # ERA Section 8.2.2.1: A3 bar is always Grey (#C3C3C3)
+                c.create_rectangle(bx0 + 1, fill_y, bx1 - 1, y_bot - 1, fill=ETCS_GREY, outline="")
+            rounded_m = etcs_round_target_distance(tgt_dist)
+            self.a2_lbl.config(text=str(rounded_m) if rounded_m is not None else "")
+        else:
+            self.a2_lbl.config(text="")
 
     def _draw_planning_area(self, tel: CabTelemetry) -> None:
         if not self.winfo_exists():
@@ -509,58 +641,113 @@ class ETCSDMIPanel(tk.Frame):
         y_top, y_bot = 10, h - 10
         x_scale = 34
         x_trk_end = 94
+        x_pasp0 = x_trk_end + 2
+        x_pasp1 = w - 4
+        pasp_w = max(20, x_pasp1 - x_pasp0)
 
-        # Distance scale & guide lines
+        horizon_m = ETCS_PLANNING_HORIZONS[self._plan_horizon_idx]
+        scale_lines = etcs_planning_scale_lines(horizon_m)
+
+        # Area D7 PASP background fill (official ERA PASP Dark #21314A)
+        c.create_rectangle(x_pasp0, y_top, x_pasp1, y_bot, fill=ETCS_PASP_DARK, outline="")
+
+        # Distance scale & 9 ERA Table 17 guide lines (linear 1st->2nd, log 2nd->9th)
         c.create_line(x_scale, y_top, x_scale, y_bot, fill=ETCS_DARK_GREY)
-        c.create_line(x_trk_end, y_top, x_trk_end, y_bot, fill="#1c3557")
-        for m in (2000, 1000, 500, 250, 0):
-            r = log_distance_ratio(m, 2000.0) if m > 0 else 0.0
+        c.create_line(x_trk_end, y_top, x_trk_end, y_bot, fill=ETCS_DARK_GREY)
+        labeled_lines = {scale_lines[0], scale_lines[5], scale_lines[6], scale_lines[7], scale_lines[8]}
+        major_lines = {scale_lines[0], scale_lines[7], scale_lines[8]}
+        for m in reversed(scale_lines):
+            r = etcs_planning_distance_ratio(m, horizon_m) if m > 0 else 0.0
             yy = y_bot - r * (y_bot - y_top)
-            c.create_text(x_scale - 4, yy, text=str(m), anchor="e", fill=ETCS_MEDIUM_GREY, font=(MONO_FONT, 7))
-            c.create_line(x_scale, yy, w - 4, yy, fill="#102540")
+            is_major = m in major_lines
+            line_clr = ETCS_MEDIUM_GREY if is_major else ETCS_DARK_GREY
+            c.create_line(x_scale, yy, x_pasp1, yy, fill=line_clr, width=2 if is_major else 1)
+            if m in labeled_lines:
+                c.create_text(x_scale - 4, yy, text=str(m), anchor="e", fill=ETCS_GREY if is_major else ETCS_MEDIUM_GREY, font=(MONO_FONT, 7))
 
         # Train zero line
         c.create_line(x_scale, y_bot, x_trk_end, y_bot, fill=ETCS_GREY, width=3)
 
-        # PASP speed profile block
-        pasp_w = max(20, w - x_trk_end - 8)
+        # PASP speed profile bars (ERA Section 8.3.4: 4 discrete widths in PASP Light #294A6B)
         lim = tel.effective_limit_mph or 0
         tgt = tel.target_speed_mph if tel.target_speed_mph is not None else lim
-        lim_w = max(12.0, (min(MAX_MPH, lim) / MAX_MPH) * pasp_w) if lim > 0 else 0.0
-
         tgt_dist = _finite(tel.target_dist_m)
-        dist_r = log_distance_ratio(tgt_dist, 2000.0)
-        y_mark = y_bot - dist_r * (y_bot - y_top)
+        y_mark: Optional[float] = None
+        if tgt_dist is not None:
+            dist_r = etcs_planning_distance_ratio(tgt_dist, horizon_m)
+            y_mark = y_bot - dist_r * (y_bot - y_top)
 
-        if lim_w > 0:
-            if tgt < lim and tgt_dist is not None:
+        if lim > 0:
+            if tgt < lim and y_mark is not None:
+                # Located speed reduction / EoA: draw stepped PASP at real distance
                 if (y_bot - y_mark) > 1.0:
-                    c.create_rectangle(x_trk_end + 2, y_mark, x_trk_end + 2 + lim_w, y_bot, fill=ETCS_PASP_LIGHT, outline=ETCS_GREY)
-                if (y_mark - y_top) > 1.0:
-                    tgt_w = max(6.0, (min(MAX_MPH, tgt) / MAX_MPH) * pasp_w)
-                    c.create_rectangle(x_trk_end + 2, y_top, x_trk_end + 2 + tgt_w, y_mark, fill=ETCS_PASP_DARK, outline=ETCS_YELLOW)
-                c.create_text(x_trk_end + 8, y_top + 10, text=str(tgt), anchor="w", fill=ETCS_YELLOW, font=(MONO_FONT, 8, "bold"))
+                    c.create_rectangle(x_pasp0, y_mark, x_pasp0 + pasp_w, y_bot, fill=ETCS_PASP_LIGHT, outline="")
+                tgt_ratio = etcs_pasp_width_ratio(tgt, lim)
+                if tgt_ratio > 0.0 and (y_mark - y_top) > 1.0:
+                    tgt_w = pasp_w * tgt_ratio
+                    c.create_rectangle(x_pasp0, y_top, x_pasp0 + tgt_w, y_mark, fill=ETCS_PASP_LIGHT, outline="")
+                # Downward speed discontinuity triangle (PL22) + speed numeral
+                tx = x_pasp0 + 8
+                c.create_polygon(tx - 4, y_mark - 6, tx + 4, y_mark - 6, tx, y_mark, fill=ETCS_WHITE, outline="")
+                c.create_text(tx + 8, max(y_top + 8, y_mark - 8), text=str(tgt), anchor="w", fill=ETCS_WHITE, font=(MONO_FONT, 8, "bold"))
+                # Horizontal Yellow Indication Marker across D7 (ERA Section 8.3.4)
+                c.create_line(x_pasp0, y_mark, x_pasp1, y_mark, fill=ETCS_YELLOW, width=2)
             else:
-                c.create_rectangle(x_trk_end + 2, y_top, x_trk_end + 2 + lim_w, y_bot, fill=ETCS_PASP_LIGHT, outline=ETCS_GREY)
-            c.create_text(x_trk_end + 8, y_bot - 10, text=str(lim), anchor="w", fill=ETCS_WHITE, font=(MONO_FONT, 8, "bold"))
+                c.create_rectangle(x_pasp0, y_top, x_pasp0 + pasp_w, y_bot, fill=ETCS_PASP_LIGHT, outline="")
+            c.create_text(x_pasp0 + 8, y_bot - 10, text=str(lim), anchor="w", fill=ETCS_WHITE, font=(MONO_FONT, 8, "bold"))
 
-        # Track condition / Signal / Stop mark marker
-        if tel.signal_aspect == "RED":
-            m_txt, m_bg, m_fg = "EOA RED", "#7f1d1d", "#fee2e2"
-        elif tel.signal_aspect == "SHUNT":
-            m_txt, m_bg, m_fg = "SHUNT", "#164e63", "#cffafe"
-        elif tel.stop_mark:
-            m_txt, m_bg, m_fg = "STOP MK", "#7c2d12", "#ffedd5"
-        elif tel.signal_aspect in ("Y", "YY"):
-            m_txt, m_bg, m_fg = f"SIG {tel.signal_aspect}", "#713f12", "#fef9c3"
-        elif tel.signal_aspect == "GREEN":
-            m_txt, m_bg, m_fg = "SIG G", "#064e3b", "#ecfdf5"
-        else:
-            m_txt, m_bg, m_fg = "TRACK", "#1e293b", "#cbd5e1"
+        # Unlocated speed-change advisory (Guardrail: never plot PL21/PL22 at a made-up distance)
+        upcoming = tel.upcoming_limit_mph
+        adv_txt = ""
+        adv_fg = ETCS_GREY
+        adv_bg = ETCS_DARK_BLUE
+        if lim > 0:
+            if tgt < lim and y_mark is None:
+                adv_txt = f"▼ {tgt} mph (DIST --)"
+                adv_fg = ETCS_YELLOW
+                adv_bg = ETCS_SHADOW
+            elif upcoming is not None and upcoming > lim:
+                adv_txt = f"▲ {upcoming} mph (DIST --)"
+                adv_fg = ETCS_WHITE
+                adv_bg = ETCS_SHADOW
+            elif upcoming is not None and upcoming < lim and y_mark is None:
+                adv_txt = f"▼ {upcoming} mph (DIST --)"
+                adv_fg = ETCS_YELLOW
+                adv_bg = ETCS_SHADOW
+        self.d_adv_lbl.config(text=adv_txt, fg=adv_fg, bg=adv_bg)
 
-        my = max(y_top + 10, min(y_bot - 12, y_mark))
-        c.create_rectangle(x_scale + 4, my - 9, x_trk_end - 4, my + 9, fill=m_bg, outline=m_fg)
-        c.create_text((x_scale + x_trk_end) / 2.0, my, text=m_txt, fill=m_fg, font=(MONO_FONT, 7, "bold"))
+        # Located Track condition / Signal / Stop mark marker (only placed on distance grid when distance is known)
+        if y_mark is not None:
+            if tel.signal_aspect == "RED":
+                m_txt, m_bg, m_fg = "EOA RED", ETCS_RED, ETCS_WHITE
+            elif tel.signal_aspect == "SHUNT":
+                m_txt, m_bg, m_fg = "SHUNT", ETCS_SHADOW, ETCS_WHITE
+            elif tel.stop_mark:
+                m_txt, m_bg, m_fg = "STOP MK", ETCS_ORANGE, ETCS_BLACK
+            elif tel.signal_aspect in ("Y", "YY"):
+                m_txt, m_bg, m_fg = f"SIG {tel.signal_aspect}", ETCS_YELLOW, ETCS_BLACK
+            elif tel.signal_aspect == "GREEN":
+                m_txt, m_bg, m_fg = "SIG G", ETCS_SHADOW, ETCS_GREY
+            else:
+                m_txt, m_bg, m_fg = "TRACK", ETCS_SHADOW, ETCS_GREY
+
+            my = max(y_top + 10, min(y_bot - 12, y_mark))
+            c.create_rectangle(x_scale + 4, my - 9, x_trk_end - 4, my + 9, fill=m_bg, outline=m_fg)
+            c.create_text((x_scale + x_trk_end) / 2.0, my, text=m_txt, fill=m_fg, font=(MONO_FONT, 7, "bold"))
+
+    def _draw_radio_status(self, connected: bool) -> None:
+        """Draw ERA_ERTMS_015560 E1 Safe Radio Connection icon (ST03 up / ST04 lost)."""
+        c = self.e1_canvas
+        c.delete("all")
+        clr = ETCS_GREY if connected else ETCS_DARK_GREY
+        # Upward & downward radio link arrows (ST03)
+        c.create_line(9, 22, 9, 6, fill=clr, width=2)
+        c.create_polygon(9, 4, 5, 10, 13, 10, fill=clr, outline="")
+        c.create_line(21, 6, 21, 22, fill=clr, width=2)
+        c.create_polygon(21, 24, 17, 18, 25, 18, fill=clr, outline="")
+        if not connected:
+            # Diagonal break slash (ST04)
+            c.create_line(4, 24, 26, 4, fill=ETCS_GREY, width=2)
 
     def _schedule_pulse(self) -> None:
         if self._pulse_after_id is not None:
@@ -583,24 +770,26 @@ class ETCSDMIPanel(tk.Frame):
         if not self.winfo_exists():
             return
         if tel.ready_to_depart and tel.goa_mode == GoAMode.GOA2:
-            bg = "#22c55e" if self._pulse_phase else "#15803d"
+            bg = ETCS_YELLOW if self._pulse_phase else ETCS_SHADOW
+            fg = ETCS_BLACK if self._pulse_phase else ETCS_YELLOW
             for btn in (self.ato_start_l, self.ato_start_r):
-                btn.config(bg=bg, fg="#ffffff", cursor="hand2")
-            self.ato_hint_lbl.config(text=f"READY — PRESS / {tel.ato_start_hotkey}", fg="#4ade80")
+                btn.config(bg=bg, fg=fg, cursor="hand2")
+            self.ato_hint_lbl.config(text=f"READY — PRESS / {tel.ato_start_hotkey}", fg=ETCS_YELLOW)
         else:
             for btn in (self.ato_start_l, self.ato_start_r):
-                btn.config(bg="#071f17", fg="#4b7a62", cursor="arrow")
+                btn.config(bg=ETCS_SHADOW, fg=ETCS_DARK_GREY, cursor="arrow")
             self.ato_hint_lbl.config(text=goa_standby_hint(tel), fg=ETCS_MEDIUM_GREY)
 
         if tel.aws_trig:
             self.c_cells["aws"].config(
-                bg=ETCS_YELLOW if self._pulse_phase else "#78350f",
+                bg=ETCS_YELLOW if self._pulse_phase else ETCS_DARK_BLUE,
                 fg=ETCS_BLACK if self._pulse_phase else ETCS_YELLOW,
+                highlightbackground=ETCS_YELLOW,
             )
         elif tel.aws_caution:
-            self.c_cells["aws"].config(bg=ETCS_YELLOW, fg=ETCS_BLACK)
+            self.c_cells["aws"].config(bg=ETCS_YELLOW, fg=ETCS_BLACK, highlightbackground=ETCS_SHADOW)
         else:
-            self.c_cells["aws"].config(bg=ETCS_DARK_BLUE, fg=ETCS_DARK_GREY)
+            self.c_cells["aws"].config(bg=ETCS_DARK_BLUE, fg=ETCS_DARK_GREY, highlightbackground=ETCS_SHADOW)
 
     def update_telemetry(self, tel: CabTelemetry) -> None:
         """Render the latest telemetry snapshot onto the ETCS DMI widgets."""
@@ -610,16 +799,25 @@ class ETCSDMIPanel(tk.Frame):
         self._draw_csg(tel)
         self._draw_distance_bar(tel)
         self._draw_planning_area(tel)
+        self._update_horizon_controls()
 
-        # Area C cells
-        self.c_cells["ato"].config(fg="#38bdf8" if tel.auto_drive else ETCS_DARK_GREY)
-        self.c_cells["door"].config(fg="#4ade80" if tel.doors_closed else "#38bdf8")
-        self.c_cells["plat"].config(fg="#38bdf8" if tel.at_plat else ETCS_DARK_GREY)
+        # Area C cells (strict ERA Table 4 palette)
+        csg = etcs_csg_state(tel)
+        self.c_cells["ato"].config(fg=ETCS_WHITE if tel.auto_drive else ETCS_DARK_GREY)
+        self.c_cells["door"].config(fg=ETCS_GREY if tel.doors_closed else ETCS_YELLOW)
+        self.c_cells["plat"].config(fg=ETCS_WHITE if tel.at_plat else ETCS_DARK_GREY)
         self.c_cells["stop"].config(fg=ETCS_ORANGE if tel.stop_mark else ETCS_DARK_GREY)
         self.c_cells["notch"].config(
             text=tel.handle_label[:5] if tel.handle_label else "--",
             bg=ETCS_RED if tel.handle_label == "EB" else ETCS_DARK_BLUE,
-            fg="#ffffff" if tel.handle_label == "EB" else ETCS_WHITE,
+            fg=ETCS_WHITE,
+        )
+        # Area C9 Brake Intervention (ST01)
+        brake_intv = csg.supervision == "intervention" or tel.handle_label == "EB"
+        self.c_cells["bi"].config(
+            text="BI" if brake_intv else "",
+            bg=ETCS_RED if brake_intv else ETCS_DARK_BLUE,
+            fg=ETCS_WHITE if brake_intv else ETCS_DARK_BLUE,
         )
 
         # Area D next stop
@@ -631,12 +829,9 @@ class ETCSDMIPanel(tk.Frame):
         else:
             self.d_next_lbl.config(text="NEXT --")
 
-        # Area E monitoring dot & messages
-        self.e1_dot.itemconfig(self._e1_oval, fill="#34d399" if tel.monitoring else "#f59e0b")
-        logs = tel.recent_logs[-3:]
-        padded = list(reversed(logs)) + [""] * (3 - len(logs))
-        for lbl, line in zip(self.e_lines, padded):
-            lbl.config(text=_compact_dmi_log(line))
+        # Area E1 Safe Radio (ST03/ST04) & E5-E9 scrollable 5-line messages
+        self._draw_radio_status(tel.monitoring)
+        self._render_messages(tel)
 
         # Area G timetable & accel
         a_hat = _finite(tel.a_hat_mps2)
@@ -648,21 +843,21 @@ class ETCSDMIPanel(tk.Frame):
         )
         self.g_reg_lbl.config(
             text=tel.regime.upper(),
-            fg=ETCS_RED if tel.regime == "eb" else "#38bdf8",
+            fg=ETCS_RED if tel.regime == "eb" else ETCS_WHITE,
         )
 
-        # Area F soft-keys
+        # Area F soft-keys (strict ERA Table 4 palette)
         self.f_btns["ato"].config(
             text="ATO\nON" if tel.auto_drive else "ATO\nOFF",
-            fg="#4ade80" if tel.auto_drive else ETCS_GREY,
+            fg=ETCS_WHITE if tel.auto_drive else ETCS_GREY,
         )
         self.f_btns["mon"].config(
             text="MON\nRUN" if tel.monitoring else "MON\nPAUSE",
-            fg="#38bdf8" if tel.monitoring else ETCS_ORANGE,
+            fg=ETCS_WHITE if tel.monitoring else ETCS_ORANGE,
         )
         self.f_btns["thr"].config(
             text="ADV\nTHROT" if tel.throttle_mode == "advanced" else "ARC\nTHROT",
-            fg="#c084fc" if tel.throttle_mode == "advanced" else ETCS_GREY,
+            fg=ETCS_WHITE if tel.throttle_mode == "advanced" else ETCS_GREY,
         )
 
         self._apply_pulse_styles(tel)

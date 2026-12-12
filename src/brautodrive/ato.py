@@ -663,6 +663,7 @@ class ATOController:
         shunt_sig: bool = False,
         in_eb: bool = False,
         speeding_warning: bool = False,
+        stop_dist_live: bool = True,
     ) -> ATODecision:
         """Compute desired normalized handle position in [-1.0, +1.0]."""
         p = self.params
@@ -754,7 +755,13 @@ class ATOController:
                 red_a_req = (v_mps * v_mps) / (2.0 * s_rem_red)
                 if red_a_req > eff_max_brake * 0.98:
                     red_eb_trig = True
-            if stop_mark and stop_dist_m is not None and 0.0 <= stop_dist_m <= 30.0 and v_mps >= 6.5:
+            if (
+                stop_mark
+                and stop_dist_live
+                and stop_dist_m is not None
+                and 0.0 <= stop_dist_m <= 30.0
+                and v_mps >= 6.5
+            ):
                 s_rem_stop = max(1.0, float(stop_dist_m) - p.stop_mark_margin_m - lag_m)
                 stop_a_req = (v_mps * v_mps) / (2.0 * s_rem_stop)
                 if stop_a_req > eff_max_brake * 1.25:
@@ -1072,17 +1079,18 @@ class ATOController:
                 v_cruise_upper_mps = min(v_cruise_upper_mps, v_env_mps)
             v_ref_mps = max(v_ref_mps, v_cruise_upper_mps)
 
-        # EOA (red signal / stop mark) no-acceleration balance:
-        # - Never accelerate within eoa_no_accel_dist_m (200 m) of a red signal or
-        #   stop_no_accel_dist_m (45 m) of a stop mark.
-        # - Exception: when approaching a stopping platform whose platform start is CLOSER
-        #   than the red signal (red_dist_m > plat_start_dist_m, e.g. a red starter signal
-        #   at the far end of the platform), allow gently rolling into the platform instead
-        #   of standing still short of it, while still obeying the red braking envelope.
-        # - Farther from a red signal, do not accelerate if already at/above
-        #   eoa_max_accel_mph or if current speed is already enough to coast to the EOA.
-        # - If far from a red signal and too slow to coast there, gently cap traction
-        #   at the coast-to-EOA speed (bounded by eoa_max_accel_mph) without braking early.
+        # EOA (red signal / stop mark) approach & no-acceleration balance:
+        # - Never accelerate close to a red signal (<= 65 m) or within stop_no_accel_dist_m
+        #   (45 m) of a stop mark.
+        # - Never use Davis coast-to-stop distance (s_coast_m) for red signals: steel-wheel
+        #   rolling resistance is so tiny (~0.018 m/s^2) that 12-15 mph coasts > 1 km, causing
+        #   multi-minute slow crawls that risk server ghosting.
+        # - When red_beyond_plat (red starter past upcoming platform start), roll in smoothly
+        #   up to min(plat_entry_speed_mph, eoa_max_accel_mph) under the red braking envelope.
+        # - Between 65 m and eoa_no_accel_dist_m (200 m), never surge above 15 mph, but allow
+        #   drawing forward up to min(15 mph, v_env - 3 mph) if crawling below 15 mph.
+        # - Beyond eoa_no_accel_dist_m (> 200 m), approach briskly up to eoa_max_accel_mph
+        #   (default 30 mph, bounded by v_env), coasting once at/above eoa_max_accel_mph.
         eoa_no_accel = False
         s_coast_m = (v_mps * v_mps) / (2.0 * max(0.01, drag))
         red_margin = max(p.stop_margin_m, 18.0)
@@ -1094,24 +1102,33 @@ class ATOController:
             and red_dist_m > (red_margin + 10.0)
         )
         if red_dist_m is not None and red_dist_m >= 0.0:
-            s_to_red = max(0.0, red_dist_m - red_margin)
+            v_env_mph_now = (v_env_mps * MPS_TO_MPH) if v_env_mps is not None else 999.0
             if red_beyond_plat:
                 roll_cap_mph = min(p.plat_entry_speed_mph, p.eoa_max_accel_mph)
-                if now_speed_mph >= roll_cap_mph or s_coast_m >= s_to_red or on_brake_curve:
+                if now_speed_mph >= roll_cap_mph or on_brake_curve:
                     eoa_no_accel = True
                 else:
                     v_roll_cap_mps = roll_cap_mph * MPH_TO_MPS
                     v_ref_mps = min(v_ref_mps, v_roll_cap_mps)
-            elif (
-                red_dist_m <= p.eoa_no_accel_dist_m
-                or now_speed_mph >= p.eoa_max_accel_mph
-                or s_coast_m >= s_to_red
-            ):
+            elif red_dist_m <= 65.0 or on_brake_curve:
+                eoa_no_accel = True
+            elif red_dist_m <= p.eoa_no_accel_dist_m:
+                draw_cap_mph = min(15.0, p.eoa_max_accel_mph, max(0.0, v_env_mph_now - 3.0))
+                if now_speed_mph >= draw_cap_mph or draw_cap_mph < 5.0:
+                    eoa_no_accel = True
+                else:
+                    v_ref_mps = min(v_ref_mps, draw_cap_mph * MPH_TO_MPS)
+            elif now_speed_mph >= p.eoa_max_accel_mph:
                 eoa_no_accel = True
             else:
-                v_coast_mps = math.sqrt(2.0 * max(0.01, drag) * s_to_red)
-                v_eoa_tract_cap = min(v_coast_mps, p.eoa_max_accel_mph * MPH_TO_MPS)
-                v_ref_mps = min(v_ref_mps, max(v_mps, v_eoa_tract_cap))
+                v_eoa_cap_mps = min(
+                    p.eoa_max_accel_mph * MPH_TO_MPS,
+                    max(0.0, (v_env_mph_now - 2.0) * MPH_TO_MPS),
+                )
+                if v_eoa_cap_mps <= v_mps:
+                    eoa_no_accel = True
+                else:
+                    v_ref_mps = min(v_ref_mps, v_eoa_cap_mps)
 
         if stop_mark and stop_dist_m is not None and stop_dist_m >= 0.0:
             stop_margin = p.stop_mark_margin_m

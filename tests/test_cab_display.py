@@ -10,10 +10,17 @@ import unittest
 from brautodrive.cab_display import (
     CabTelemetry,
     ChordEdgeDetector,
+    ETCS_PLANNING_HORIZONS,
     GoADepartureController,
     GoAMode,
     e233_bc_kpa,
     e233_low_bc_standstill_warning,
+    etcs_approx_mode,
+    etcs_csg_state,
+    etcs_pasp_width_ratio,
+    etcs_planning_distance_ratio,
+    etcs_planning_scale_lines,
+    etcs_round_target_distance,
     etcs_supervision_colors,
     etcs_supervision_state,
     goa_standby_hint,
@@ -23,8 +30,11 @@ from brautodrive.cab_display import (
 from brautodrive.cab_display.telemetry import (
     ETCS_BLACK,
     ETCS_DARK_BLUE,
+    ETCS_DARK_GREY,
     ETCS_GREY,
     ETCS_ORANGE,
+    ETCS_PASP_DARK,
+    ETCS_PASP_LIGHT,
     ETCS_RED,
     ETCS_WHITE,
     ETCS_YELLOW,
@@ -55,12 +65,122 @@ class TestCabTelemetryAndMath(unittest.TestCase):
         self.assertEqual(etcs_supervision_colors("intervention"), (ETCS_RED, ETCS_WHITE, ETCS_RED))
 
     def test_log_distance_ratio_bounds(self) -> None:
+        # ERA_ERTMS_015560 Table 12 piecewise linear (0-100m) + log (100-1000m)
         self.assertEqual(log_distance_ratio(None, 1000.0), 0.0)
         self.assertEqual(log_distance_ratio(0.0, 1000.0), 0.0)
         self.assertEqual(log_distance_ratio(-10.0, 1000.0), 0.0)
-        self.assertAlmostEqual(log_distance_ratio(100.0, 1000.0), 2.0 / 3.0, places=4)
+        self.assertAlmostEqual(log_distance_ratio(50.0, 1000.0), 16.5 / 186.0, places=4)
+        self.assertAlmostEqual(log_distance_ratio(100.0, 1000.0), 33.0 / 186.0, places=4)
+        # 500 m -> Table 12 y=45 out of 186 cells => ratio ~0.7524
+        self.assertAlmostEqual(log_distance_ratio(500.0, 1000.0), 0.7524, places=3)
         self.assertEqual(log_distance_ratio(1000.0, 1000.0), 1.0)
         self.assertEqual(log_distance_ratio(5000.0, 1000.0), 1.0)
+
+    def test_era_table4_pasp_colors_and_helpers(self) -> None:
+        self.assertEqual(ETCS_PASP_DARK, "#21314a")
+        self.assertEqual(ETCS_PASP_LIGHT, "#294a6b")
+
+        # Section 8.2.2.2.6: A2 distance rounded to nearest 10 m
+        self.assertIsNone(etcs_round_target_distance(None))
+        self.assertEqual(etcs_round_target_distance(-5.0), 0)
+        self.assertEqual(etcs_round_target_distance(4.0), 0)
+        self.assertEqual(etcs_round_target_distance(434.0), 430)
+        self.assertEqual(etcs_round_target_distance(437.0), 440)
+
+        # Section 8.3.4: 4-step quantized PASP widths
+        self.assertEqual(etcs_pasp_width_ratio(0, 100), 0.0)
+        self.assertEqual(etcs_pasp_width_ratio(20, 100), 0.25)
+        self.assertEqual(etcs_pasp_width_ratio(50, 100), 0.50)
+        self.assertEqual(etcs_pasp_width_ratio(75, 100), 0.75)
+        self.assertEqual(etcs_pasp_width_ratio(100, 100), 1.0)
+        self.assertEqual(etcs_pasp_width_ratio(125, 100), 1.0)
+
+    def test_etcs_csg_state_regimes_and_colors(self) -> None:
+        # CSM Normal: Dark Grey hook, no target arc, no overspeed arc
+        csm = etcs_csg_state(CabTelemetry(now_speed_mph=70, civil_limit_mph=90))
+        self.assertEqual(csm.regime, "CSM")
+        self.assertIsNone(csm.target_arc_color)
+        self.assertEqual(csm.hook_color, ETCS_DARK_GREY)
+        self.assertIsNone(csm.overspeed_arc_color)
+        self.assertIsNone(csm.v_release_mph)
+
+        # TSM Normal (lower yellow target ahead, before braking curve): White target arc & hook
+        tsm_nos = etcs_csg_state(CabTelemetry(now_speed_mph=70, civil_limit_mph=90, yellow_limit_mph=50))
+        self.assertEqual(tsm_nos.regime, "TSM")
+        self.assertEqual(tsm_nos.supervision, "normal")
+        self.assertEqual(tsm_nos.target_arc_color, ETCS_WHITE)
+        self.assertEqual(tsm_nos.hook_color, ETCS_WHITE)
+        self.assertIsNone(tsm_nos.overspeed_arc_color)
+
+        # TSM Indication (on braking curve v_env < civil_limit): Yellow target arc & hook, v_perm = v_env
+        tsm_ind = etcs_csg_state(
+            CabTelemetry(now_speed_mph=55, civil_limit_mph=90, yellow_limit_mph=40, v_env_mph=65)
+        )
+        self.assertEqual(tsm_ind.regime, "TSM")
+        self.assertEqual(tsm_ind.supervision, "indication")
+        self.assertEqual(tsm_ind.v_perm_mph, 65.0)
+        self.assertEqual(tsm_ind.target_arc_color, ETCS_YELLOW)
+        self.assertEqual(tsm_ind.hook_color, ETCS_YELLOW)
+        self.assertIsNone(tsm_ind.overspeed_arc_color)
+
+        # TSM Warning/Overspeed: Orange overspeed arc
+        tsm_warn = etcs_csg_state(
+            CabTelemetry(now_speed_mph=68, civil_limit_mph=90, yellow_limit_mph=40, v_env_mph=64)
+        )
+        self.assertEqual(tsm_warn.overspeed_arc_color, ETCS_ORANGE)
+
+        # RSM approaching Red EoA at short distance: Release Speed populated
+        rsm = etcs_csg_state(
+            CabTelemetry(now_speed_mph=12, civil_limit_mph=45, v_env_mph=14, target_dist_m=120, signal_aspect="RED")
+        )
+        self.assertEqual(rsm.regime, "RSM")
+        self.assertEqual(rsm.v_release_mph, 15.0)
+        self.assertEqual(rsm.target_arc_color, ETCS_YELLOW)
+
+    def test_etcs_planning_horizons_and_9_scale_lines(self) -> None:
+        self.assertEqual(ETCS_PLANNING_HORIZONS, (1000, 2000, 4000, 8000, 16000, 32000))
+        self.assertEqual(
+            etcs_planning_scale_lines(4000),
+            (0, 100, 200, 300, 400, 500, 1000, 2000, 4000),
+        )
+        for h in ETCS_PLANNING_HORIZONS:
+            lines = etcs_planning_scale_lines(h)
+            self.assertEqual(len(lines), 9)
+            self.assertEqual(lines[0], 0)
+            self.assertEqual(lines[-1], h)
+            ratios = [etcs_planning_distance_ratio(m, h) for m in lines]
+            self.assertEqual(ratios[0], 0.0)
+            self.assertEqual(ratios[-1], 1.0)
+            self.assertTrue(all(ratios[i] < ratios[i + 1] for i in range(len(ratios) - 1)))
+
+    def test_etcs_approx_mode_guardrails(self) -> None:
+        self.assertEqual(etcs_approx_mode(CabTelemetry(monitoring=False, auto_drive=False)), "SB")
+        self.assertEqual(etcs_approx_mode(CabTelemetry(monitoring=True, auto_drive=False)), "FS")
+        self.assertEqual(etcs_approx_mode(CabTelemetry(monitoring=True, auto_drive=True)), "AD")
+        self.assertEqual(etcs_approx_mode(CabTelemetry(monitoring=True, signal_aspect="SHUNT")), "SH")
+        # Ordinary warning/overspeed must NOT emit TR
+        self.assertEqual(
+            etcs_approx_mode(CabTelemetry(now_speed_mph=93, civil_limit_mph=90, monitoring=True)),
+            "FS",
+        )
+        # TR only on active EB or supervision intervention
+        self.assertEqual(etcs_approx_mode(CabTelemetry(handle_label="EB", monitoring=True)), "TR")
+        self.assertEqual(
+            etcs_approx_mode(CabTelemetry(now_speed_mph=98, civil_limit_mph=90, monitoring=True)),
+            "TR",
+        )
+
+    def test_etcs_dmi_uses_only_era_table4_colors(self) -> None:
+        import re
+        from pathlib import Path
+
+        era_table4 = {
+            "#ffffff", "#000000", "#c3c3c3", "#969696", "#555555", "#031122",
+            "#081839", "#dfdf00", "#ea9100", "#bf0002", "#21314a", "#294a6b",
+        }
+        dmi_src = Path(__file__).resolve().parents[1] / "src" / "brautodrive" / "cab_display" / "etcs_dmi.py"
+        non_era = [h for h in re.findall(r"#[0-9a-fA-F]{6}\b", dmi_src.read_text(encoding="utf-8")) if h.lower() not in era_table4]
+        self.assertEqual(non_era, [], f"Found non-Table-4 hex literals in etcs_dmi.py: {non_era}")
 
     def test_e233_bc_kpa_and_low_bc_standstill_warning(self) -> None:
         self.assertEqual(e233_bc_kpa(0.5), 0)

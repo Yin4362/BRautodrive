@@ -371,6 +371,77 @@ class TestATPEmergencyBrakeAndDMI(unittest.TestCase):
         self.assertEqual(dec_weak.regime, "hold")
         self.assertAlmostEqual(dec_weak.handle, -0.55, places=2)
 
+    def test_red_light_approach_does_not_crawl_slowly_far_from_signal(self):
+        # Clip D (N406 at 0.73 mi / 1175 m, 90 mph limit, 15 mph): must accelerate to 30 mph, not coast
+        ctrl = ATOController()
+        dec_far = ctrl.step(now_speed_mph=15.0, target_speed_mph=90.0, now_t=10.0, red_dist_m=1175.0)
+        self.assertGreater(dec_far.handle, 0.0)
+        self.assertIsNotNone(dec_far.v_ref_mph)
+        self.assertAlmostEqual(dec_far.v_ref_mph, 30.0, places=1)
+
+        # Clip E (red_beyond_plat: L335 at 740 m, Freston Jct platform start at 306 m, 12 mph):
+        # must accelerate up to min(plat_entry_speed_mph, eoa_max_accel_mph) instead of coasting at 12 mph
+        ctrl2 = ATOController()
+        dec_plat = ctrl2.step(
+            now_speed_mph=12.0,
+            target_speed_mph=125.0,
+            now_t=20.0,
+            red_dist_m=740.0,
+            plat_start_dist_m=306.0,
+        )
+        self.assertGreater(dec_plat.handle, 0.0)
+        self.assertIsNotNone(dec_plat.v_ref_mph)
+        self.assertGreaterEqual(dec_plat.v_ref_mph, 24.0)
+
+    def test_freston_junction_ocr_slips_and_post_dropout_teleport_guard(self):
+        from brautodrive.hud_pipeline import HudLoopState, update_distance_state
+
+        # 'linism' (actual 'in 115m') must NEVER misparse as 15m
+        self.assertEqual(parse_signal_distance("linism", allow_plain_meters=True), (None, None, None))
+
+        # 3-digit 1xx m OCR slips from Freston Junction platform approach must parse accurately
+        for raw, expected_m in [
+            ("inll6m", 116.0),
+            ("inll3m", 113.0),
+            ("inllim", 111.0),
+            ("inl0Sm.", 105.0),
+            ("inlo3m", 103.0),
+            ("inlOIm", 101.0),
+        ]:
+            _, unit, meters = parse_signal_distance(raw, allow_plain_meters=True)
+            self.assertEqual(unit, "m", raw)
+            self.assertAlmostEqual(meters, expected_m, places=1, msg=raw)
+
+        # Even after a > 1.5 s OCR dropout clears last_dist_mi, a single-frame teleport
+        # from 120 m -> 15 m must still be rejected using last_valid_dist_m
+        st = HudLoopState()
+        d0, _ = update_distance_state(
+            st, now=100.0, dist_read="in120m", p_mi=120.0 / 1609.344, p_unit="m", p_m=120.0,
+            spd=21, has_red_sig=False, at_plat=True, stop_mark=True, creep_active=False,
+        )
+        self.assertAlmostEqual(d0 * 1609.344, 120.0, places=1)
+        # 1.8 s dropout clears last_dist_mi to None
+        d_drop, _ = update_distance_state(
+            st, now=101.8, dist_read="inloom", p_mi=None, p_unit=None, p_m=None,
+            spd=21, has_red_sig=False, at_plat=True, stop_mark=True, creep_active=False,
+        )
+        self.assertIsNone(d_drop)
+        # Single-frame bogus 15 m right after dropout must be rejected (still None)
+        d_glitch, _ = update_distance_state(
+            st, now=102.0, dist_read="in15m", p_mi=15.0 / 1609.344, p_unit="m", p_m=15.0,
+            spd=21, has_red_sig=False, at_plat=True, stop_mark=True, creep_active=False,
+        )
+        self.assertIsNone(d_glitch)
+
+        # Non-live (dead-reckoned) stop_dist_m must never confirm stop-mark EB
+        ato = ATOController()
+        for t in (10.0, 10.3, 10.6):
+            dec = ato.step(
+                now_speed_mph=21.0, target_speed_mph=125.0, now_t=t,
+                stop_mark=True, stop_dist_m=12.0, stop_dist_live=False,
+            )
+            self.assertFalse(dec.emergency_brake)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,8 @@ class HudLoopState:
     last_sig_ink: bool = False
     last_dist_mi: Optional[float] = None
     last_dist_t: float = 0.0
+    last_valid_dist_m: Optional[float] = None
+    last_valid_dist_t: float = 0.0
     dist_drop_cand_m: Optional[float] = None
     dist_drop_streak: int = 0
     dist_none_streak: int = 0
@@ -62,6 +64,8 @@ class HudLoopState:
         self.last_sig_ink = False
         self.last_dist_mi = None
         self.last_dist_t = 0.0
+        self.last_valid_dist_m = None
+        self.last_valid_dist_t = 0.0
         self.dist_drop_cand_m = None
         self.dist_drop_streak = 0
         self.dist_none_streak = 0
@@ -150,6 +154,8 @@ def update_distance_state(
             if can_zero:
                 state.last_dist_mi = 0.0
                 state.last_dist_t = now
+                state.last_valid_dist_m = 0.0
+                state.last_valid_dist_t = now
                 state.last_sig_disp = f"Signal: 0 cm [{dist_read[:14]}]" if dist_read else "Signal: 0 cm"
             elif state.last_dist_mi is not None and (now - state.last_dist_t) > 1.5:
                 state.last_dist_mi = None
@@ -169,9 +175,21 @@ def update_distance_state(
             state.dist_none_streak = 0
             cur_m = p_mi * METERS_PER_MILE
             accept_dist = True
+            ref_m: Optional[float] = None
+            ref_t: float = 0.0
             if state.last_dist_mi is not None and state.last_dist_t > 0.0:
-                prev_m = state.last_dist_mi * METERS_PER_MILE
-                dt_d = max(0.05, now - state.last_dist_t)
+                ref_m = state.last_dist_mi * METERS_PER_MILE
+                ref_t = state.last_dist_t
+            elif (
+                state.last_valid_dist_m is not None
+                and state.last_valid_dist_t > 0.0
+                and (now - state.last_valid_dist_t) <= 6.0
+            ):
+                ref_m = state.last_valid_dist_m
+                ref_t = state.last_valid_dist_t
+            if ref_m is not None and ref_t > 0.0:
+                prev_m = ref_m
+                dt_d = max(0.05, now - ref_t)
                 spd_mps = (float(spd) if spd is not None else 60.0) * 0.44704
                 if prev_m <= 60.0:
                     max_drop_m = max(6.0, spd_mps * dt_d * 1.6 + 5.0)
@@ -196,6 +214,8 @@ def update_distance_state(
             if accept_dist:
                 state.last_dist_mi = p_mi
                 state.last_dist_t = now
+                state.last_valid_dist_m = cur_m
+                state.last_valid_dist_t = now
                 if p_unit == "m" and p_m is not None:
                     state.last_sig_disp = f"Signal: {p_m:g} m"
                 elif p_unit == "mi" and p_mi is not None:

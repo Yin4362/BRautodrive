@@ -1121,28 +1121,38 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertEqual(dec_nodist.v_ref_mph, 0.0)
 
     def test_eoa_no_accel_balance(self) -> None:
-        # 1. Unconditional close-to-EOA zone (<= 200 m): never accelerate at any speed
-        for spd, dist in ((5, 80.0), (10, 150.0), (3, 190.0)):
+        # 1. Close-to-EOA zone (<= 65 m): never accelerate at any speed
+        for spd, dist in ((5, 40.0), (10, 60.0), (3, 65.0)):
             ato = ATOController()
             dec = ato.step(now_speed_mph=spd, target_speed_mph=90, now_t=1.0, red_dist_m=dist)
             self.assertLessEqual(dec.handle, 0.0, f"Accelerated close to EOA ({spd} mph, {dist} m): {dec}")
 
-        # 2. Medium/far EOA with enough speed to coast (e.g. 45 mph after Single Yellow)
-        #    or >= eoa_max_accel_mph: coast smoothly instead of surging into the red signal
-        for spd, dist in ((45, 600.0), (45, 1000.0), (20, 400.0), (35, 3000.0)):
+        # 2. Medium range (65-200 m): do not surge above 15 mph, but draw forward if crawling slowly
+        ato_med_fast = ATOController()
+        dec_med_fast = ato_med_fast.step(now_speed_mph=16, target_speed_mph=90, now_t=1.0, red_dist_m=150.0)
+        self.assertLessEqual(dec_med_fast.handle, 0.0, f"Surged above 15 mph inside 200 m: {dec_med_fast}")
+
+        ato_med_crawl = ATOController()
+        dec_med_crawl = ato_med_crawl.step(now_speed_mph=5, target_speed_mph=90, now_t=1.0, red_dist_m=150.0)
+        self.assertGreater(dec_med_crawl.handle, 0.0, f"Crawled too slowly at 150 m: {dec_med_crawl}")
+        self.assertIsNotNone(dec_med_crawl.v_ref_mph)
+        self.assertLessEqual(dec_med_crawl.v_ref_mph, 15.0)
+
+        # 3. Far EOA (> 200 m) at/above eoa_max_accel_mph: coast smoothly instead of surging
+        for spd, dist in ((45, 600.0), (45, 1000.0), (30, 400.0), (35, 3000.0)):
             ato = ATOController()
             dec = ato.step(now_speed_mph=spd, target_speed_mph=100, now_t=1.0, red_dist_m=dist)
             self.assertLessEqual(dec.handle, 0.0, f"Surged toward EOA ({spd} mph, {dist} m): {dec}")
 
-        # 3. Far EOA (> 200 m) when too slow to coast there (5 mph, 1000 m):
-        #    gently accelerates up to coast-to-EOA speed (far below 90 mph limit), not full surge
+        # 4. Far EOA (> 200 m) below eoa_max_accel_mph (e.g. 15 mph at 1175 m):
+        #    accelerates briskly up to eoa_max_accel_mph (30 mph) so train does not crawl & get ghosted
         ato_far = ATOController()
-        dec_far = ato_far.step(now_speed_mph=5, target_speed_mph=90, now_t=1.0, red_dist_m=1000.0)
-        self.assertGreater(dec_far.handle, 0.0, f"Should gently pick up speed far from EOA: {dec_far}")
+        dec_far = ato_far.step(now_speed_mph=15, target_speed_mph=90, now_t=1.0, red_dist_m=1175.0)
+        self.assertGreater(dec_far.handle, 0.0, f"Should pick up speed far from EOA: {dec_far}")
         self.assertIsNotNone(dec_far.v_ref_mph)
-        self.assertLessEqual(dec_far.v_ref_mph, 20.0, f"EOA pickup target too high: {dec_far}")
+        self.assertAlmostEqual(dec_far.v_ref_mph, 30.0, places=1)
 
-        # 4. Stop mark EOA with enough speed to coast (12 mph, 150 m): coast, do not accelerate
+        # 5. Stop mark EOA with enough speed to coast (12 mph, 150 m): coast, do not accelerate
         ato_sm = ATOController()
         dec_sm = ato_sm.step(
             now_speed_mph=12, target_speed_mph=40, now_t=1.0, stop_dist_m=150.0, stop_mark=True

@@ -283,35 +283,7 @@
       "a_max_brake": 1.2,
       "power_modes": [
         "diesel"
-      ],
-      "brake_curve": {
-        "low": {
-          "a_max": 1.257,
-          "samples": 770
-        },
-        "mid": {
-          "a_max": 0.8588,
-          "samples": 744
-        },
-        "high": {
-          "a_max": 0.9029,
-          "samples": 467
-        }
-      },
-      "tract_curve": {
-        "low": {
-          "a_max": 0.7588,
-          "samples": 1312
-        },
-        "mid": {
-          "a_max": 0.5454,
-          "samples": 1451
-        },
-        "high": {
-          "a_max": 0.4161,
-          "samples": 983
-        }
-      }
+      ]
     }
   ]
 }

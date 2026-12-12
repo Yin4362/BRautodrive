@@ -166,6 +166,8 @@ class BRMonitorApp:
         self.notified_hm = self.prev_spd = self.last_arr_key = None
         self.last_applied = self.cand_lim = self.cfg_target = self.last_sig_key = None
         self.saved_sig_lim = self.last_white_lim = self.last_yel_lim = None
+        self._last_upcoming_lim: Optional[int] = None
+        self._last_upcoming_seen_t = 0.0
         self._lim_debouncer = SpeedLimitDebouncer()
         self._last_yel_seen_t = 0.0
         self._has_depart = False
@@ -795,12 +797,13 @@ class BRMonitorApp:
             else (dec.handle if dec is not None else 0.0)
         )
         hdl_lbl = self.adv_ctrl.format_handle() if use_live_hdl else "--"
-        recent = tuple(e.format() for e in self._status_log.entries[-3:])
+        recent = tuple(e.format() for e in self._status_log.entries[-20:])
 
         return CabTelemetry(
             now_speed_mph=float(self.prev_spd) if self.prev_spd is not None else None,
             civil_limit_mph=self.last_white_lim,
             yellow_limit_mph=self.last_yel_lim,
+            upcoming_limit_mph=self._last_upcoming_lim,
             sig_cap_mph=flags["sig_cap"],
             v_ref_mph=dec.v_ref_mph if dec is not None else None,
             v_env_mph=dec.v_env_mph if dec is not None else None,
@@ -2419,11 +2422,17 @@ class BRMonitorApp:
         yel_lim = None
         if ocr_lim is not None:
             if is_yel:
+                self._last_upcoming_lim = ocr_lim
+                self._last_upcoming_seen_t = now
                 if self.last_white_lim is None or ocr_lim < self.last_white_lim:
                     yel_lim = self.last_yel_lim = ocr_lim
                     self._last_yel_seen_t = now
             else:
                 self.last_white_lim = ocr_lim
+                if self._last_upcoming_lim is not None and (
+                    ocr_lim == self._last_upcoming_lim or (now - self._last_upcoming_seen_t) > 60.0
+                ):
+                    self._last_upcoming_lim = None
                 if self.last_yel_lim is not None:
                     entered_new_lim = ocr_lim <= self.last_yel_lim
                     expired = (now - self._last_yel_seen_t) > 60.0 and (spd is None or spd <= self.last_yel_lim + 5)
@@ -2431,7 +2440,9 @@ class BRMonitorApp:
                         self.last_yel_lim = None
         elif is_yel and raw_n is not None and MIN_LIMIT <= raw_n <= MAX_LIMIT:
             yel_lim = self.last_yel_lim = raw_n
+            self._last_upcoming_lim = raw_n
             self._last_yel_seen_t = now
+            self._last_upcoming_seen_t = now
 
         # Keep remembered yellow future speed limit active even if HUD stops flashing yellow
         if yel_lim is None and self.last_yel_lim is not None:
@@ -2594,6 +2605,7 @@ class BRMonitorApp:
             shunt_sig=bool(lim.get("shunt_sig")),
             in_eb=in_eb_now,
             speeding_warning=speeding_now,
+            stop_dist_live=(dist_mi is not None),
         )
         dec = self.adv_ctrl.last_decision
         regime_tag = f" [{dec.regime}]" if dec is not None else ""
@@ -3240,13 +3252,26 @@ class BRMonitorApp:
 
                     if stop_mark and dist_mi is not None:
                         cand_m = dist_mi * METERS_PER_MILE
-                        # Reject impossible single-frame upward distance jump while already close to a stop mark
-                        if (
+                        elapsed_sm = max(0.0, now - self._last_stop_mark_t) if self._last_stop_mark_t > 0.0 else 999.0
+                        spd_mps_sm = (float(spd) if spd is not None else 35.0) * 0.44704
+                        expected_sm = (
+                            max(0.0, self._last_stop_mark_m - spd_mps_sm * elapsed_sm)
+                            if self._last_stop_mark_m is not None
+                            else None
+                        )
+                        # Reject impossible single-frame upward or downward distance jump on a stop mark
+                        bad_up_jump = (
                             self._last_stop_mark_m is not None
                             and self._last_stop_mark_m <= 60.0
-                            and (now - self._last_stop_mark_t) <= 2.5
+                            and elapsed_sm <= 2.5
                             and cand_m > self._last_stop_mark_m + 40.0
-                        ):
+                        )
+                        bad_down_jump = (
+                            expected_sm is not None
+                            and elapsed_sm <= 6.0
+                            and cand_m < expected_sm - max(25.0, spd_mps_sm * elapsed_sm * 0.5 + 15.0)
+                        )
+                        if bad_up_jump or bad_down_jump:
                             dist_mi = None
                             if self._stop_mark_nodist_since == 0.0:
                                 self._stop_mark_nodist_since = now

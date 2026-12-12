@@ -297,6 +297,7 @@ class AdvancedThrottleController:
         shunt_sig: bool = False,
         in_eb: bool = False,
         speeding_warning: bool = False,
+        stop_dist_live: bool = True,
     ) -> float:
         """Compute desired signed handle position in [-1.0, +1.0] via physics ATO."""
         t = time.monotonic() if now_time is None else now_time
@@ -319,6 +320,7 @@ class AdvancedThrottleController:
                 shunt_sig=shunt_sig,
                 in_eb=in_eb,
                 speeding_warning=speeding_warning,
+                stop_dist_live=stop_dist_live,
             )
             self.last_decision = dec
             return dec.handle

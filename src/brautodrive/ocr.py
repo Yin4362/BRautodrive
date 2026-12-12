@@ -540,20 +540,30 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     if not s or s in {"--", "-", "ee", "na", "n/a", "none", "null"}:
         return None, None, None
     # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi', 'ind.3lmi', 'ind0.25mi', 'indO.27mi', 'ind014mi1', 'inl40m', 'inIm')
-    s = re.sub(r"in\s*[do]\s*[0o]\.(\d+)", r"in 0.\1", s)
-    s = re.sub(r"in\s*[do]\s*(0\.\d+)", r"in \1", s)
-    s = re.sub(r"in\s*[do]\.(\d)", r"in 0.\1", s)
-    s = re.sub(r"in\s*[do]?\s*0(\d{2})\s*m[il1|]", r"in 0.\1 mi", s)
-    s = re.sub(r"in\s*[li|](\.\d+)", r"in 1\1", s)
-    s = re.sub(r"in\s*[li|](\d+(?:\.\d+)?\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", r"in 1\1", s)
+    # Anchor 'in' with (?<![a-z]) so leading-garbage strings like 'linism' (actual 'in 115m') never match 'in 15 m'.
+    s = re.sub(r"(?<![a-z])in\s*[do]\s*[0o]\.(\d+)", r"in 0.\1", s)
+    s = re.sub(r"(?<![a-z])in\s*[do]\s*(0\.\d+)", r"in \1", s)
+    s = re.sub(r"(?<![a-z])in\s*[do]\.(\d)", r"in 0.\1", s)
+    s = re.sub(r"(?<![a-z])in\s*[do]?\s*0(\d{2})\s*m[il1|]", r"in 0.\1 mi", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|](\.\d+)", r"in 1\1", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|](\d+(?:\.\d+)?\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", r"in 1\1", s)
+    # 3-digit 1xx m OCR slips: 'inll6m' -> 'in 116 m', 'inllim' -> 'in 111 m',
+    # 'inl0sm' -> 'in 105 m', 'inlo3m' -> 'in 103 m', 'inloim' -> 'in 101 m'
+    s = re.sub(r"(?<![a-z])in\s*[li|]{2}(\d)\s*m(?![a-z])", r"in 11\1 m", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|]{3}\s*m(?![a-z])", "in 111 m", s)
+    s = re.sub(
+        r"(?<![a-z])in\s*[li|][0o]([0-9li|s])\s*m(?![a-z])",
+        lambda m: "in 10" + {"l": "1", "i": "1", "|": "1", "s": "5"}.get(m.group(1), m.group(1)) + " m",
+        s,
+    )
     # Close-range meter OCR slips: 'inlim'/'inllm' -> 'in 11 m', 'iniSm'/'inlSm' -> 'in 15 m',
     # 'inlé6m' (stray accented char between 'l' and digit) -> 'in 16 m'
-    s = re.sub(r"in\s*[li|]{2}\s*m(?![a-z])", "in 11 m", s)
-    s = re.sub(r"in\s*[li|]s\s*m(?![a-z])", "in 15 m", s)
-    s = re.sub(r"in\s*[li|][^0-9a-z\s](\d)\s*m(?![a-z])", r"in 1\1 m", s)
-    s = re.sub(r"in\s*[li|]o\s*m(?![a-z])", "in 10 m", s)
-    s = re.sub(r"in\s*[li|]\s*m(?![a-z])", "in 1 m", s)
-    s = re.sub(r"in(?=\d)", "in ", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|]{2}\s*m(?![a-z])", "in 11 m", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|]s\s*m(?![a-z])", "in 15 m", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|][^0-9a-z\s](\d)\s*m(?![a-z])", r"in 1\1 m", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|]o\s*m(?![a-z])", "in 10 m", s)
+    s = re.sub(r"(?<![a-z])in\s*[li|]\s*m(?![a-z])", "in 1 m", s)
+    s = re.sub(r"(?<![a-z])in(?=\d)", "in ", s)
     # Normalize 'l'/'|'/upper-'I' misread for '1' inside decimal/number before distance units (e.g. '0.3lmi', '0.4Imi')
     s = re.sub(r"(?<=\d)[li|](?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b)))", "1", s)
     s = re.sub(r"(?<=\.)[li|](?=\d|\s*(?:m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b))", "1", s)
