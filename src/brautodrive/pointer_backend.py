@@ -65,6 +65,47 @@ def map_desktop_to_abs(
     return ax, ay
 
 
+def map_frame_to_x11(
+    frame_x: float,
+    frame_y: float,
+    frame_size: tuple[int, int],
+    target_size: Optional[tuple[int, int]],
+) -> tuple[int, int]:
+    """Map captured frame pixel coordinates to nested X11 display/window coordinates.
+
+    When a Wayland compositor (e.g. KWin) captures a decorated rootful Xwayland
+    window via PipeWire, ``frame_size`` includes the server-side titlebar (and
+    any thin window borders) while the X11 display (``target_size``) starts
+    below the titlebar. Subtracting the titlebar/border inset keeps clicks
+    aligned instead of landing too low by the titlebar height.
+    """
+    fw, fh = int(frame_size[0]), int(frame_size[1])
+    if target_size is None or target_size[0] <= 0 or target_size[1] <= 0 or fw <= 0 or fh <= 0:
+        x = _clamp(float(frame_x), 0.0, float(fw)) if fw > 0 else max(0.0, float(frame_x))
+        y = _clamp(float(frame_y), 0.0, float(fh)) if fh > 0 else max(0.0, float(frame_y))
+        return int(round(x)), int(round(y))
+
+    tw, th = int(target_size[0]), int(target_size[1])
+    if fw == tw and fh == th:
+        x = _clamp(float(frame_x), 0.0, float(tw - 1))
+        y = _clamp(float(frame_y), 0.0, float(th - 1))
+        return int(round(x)), int(round(y))
+
+    dx_excess = fw - tw
+    dy_excess = fh - th
+    if 0 <= dx_excess <= 32 and 0 <= dy_excess <= 120:
+        left_inset = dx_excess / 2.0
+        bottom_inset = left_inset if dy_excess >= left_inset else 0.0
+        top_inset = dy_excess - bottom_inset
+        x = _clamp(float(frame_x) - left_inset, 0.0, float(tw - 1))
+        y = _clamp(float(frame_y) - top_inset, 0.0, float(th - 1))
+        return int(round(x)), int(round(y))
+
+    x = _clamp(float(frame_x) * (float(tw) / float(fw)), 0.0, float(tw - 1))
+    y = _clamp(float(frame_y) * (float(th) / float(fh)), 0.0, float(th - 1))
+    return int(round(x)), int(round(y))
+
+
 class PointerSender:
     """Base interface for sending pointer move, click, and scroll events."""
 
@@ -280,19 +321,30 @@ class XdotoolPointerSender(PointerSender):
         "right": "3",
     }
 
-    def __init__(self, display: Optional[str] = None, window_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        display: Optional[str] = None,
+        window_id: Optional[str] = None,
+        target_size_provider: Optional[Callable[[], Optional[tuple[int, int]]]] = None,
+    ) -> None:
         self.display = display or os.environ.get("BRAUTODRIVE_X11_DISPLAY")
         self.window_id = window_id or os.environ.get("BRAUTODRIVE_X11_WINDOW")
+        self._target_size_provider = target_size_provider
+        self._cached_target_size: Optional[tuple[int, int]] = None
+        self._cached_target_size_ts: float = 0.0
         self._lock = threading.Lock()
 
-    def _run_cmd(self, args: list[str]) -> bool:
+    def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()
         if self.display:
             env["DISPLAY"] = self.display
+        return env
+
+    def _run_cmd(self, args: list[str]) -> bool:
         try:
             res = subprocess.run(
                 args,
-                env=env,
+                env=self._build_env(),
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -300,6 +352,66 @@ class XdotoolPointerSender(PointerSender):
             return res.returncode == 0
         except OSError:
             return False
+
+    def _query_target_size_locked(self, max_age_sec: float = 2.0) -> Optional[tuple[int, int]]:
+        if self._target_size_provider is not None:
+            return self._target_size_provider()
+        now = time.monotonic()
+        if (
+            max_age_sec > 0
+            and self._cached_target_size is not None
+            and (now - self._cached_target_size_ts) <= max_age_sec
+        ):
+            return self._cached_target_size
+
+        env = self._build_env()
+        size: Optional[tuple[int, int]] = None
+
+        if self.window_id:
+            try:
+                res = subprocess.run(
+                    ["xdotool", "getwindowgeometry", "--shell", str(self.window_id)],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                if res.returncode == 0 and isinstance(res.stdout, str):
+                    vals: dict[str, int] = {}
+                    for line in res.stdout.splitlines():
+                        if "=" in line:
+                            k, v = line.split("=", 1)
+                            if k in ("WIDTH", "HEIGHT") and v.strip().isdigit():
+                                vals[k] = int(v.strip())
+                    if vals.get("WIDTH", 0) > 0 and vals.get("HEIGHT", 0) > 0:
+                        size = (vals["WIDTH"], vals["HEIGHT"])
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        if size is None:
+            try:
+                res = subprocess.run(
+                    ["xdotool", "getdisplaygeometry"],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                if res.returncode == 0 and isinstance(res.stdout, str):
+                    parts = res.stdout.strip().split()
+                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                        w, h = int(parts[0]), int(parts[1])
+                        if w > 0 and h > 0:
+                            size = (w, h)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        if size is not None:
+            self._cached_target_size = size
+            self._cached_target_size_ts = now
+        return size
 
     @staticmethod
     def _clamp_frame_coords(frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int]:
@@ -309,7 +421,8 @@ class XdotoolPointerSender(PointerSender):
         return int(round(x)), int(round(y))
 
     def _move_locked(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
-        x, y = self._clamp_frame_coords(frame_x, frame_y, frame_size)
+        target_size = self._query_target_size_locked()
+        x, y = map_frame_to_x11(frame_x, frame_y, frame_size, target_size)
         cmd = ["xdotool", "mousemove"]
         if self.window_id:
             cmd += ["--window", str(self.window_id)]

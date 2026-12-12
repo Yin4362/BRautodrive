@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import sys
 import tkinter as tk
 from tkinter import ttk
@@ -14,6 +16,179 @@ from .telemetry import CabActions, CabTelemetry
 
 UI_FONT = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+
+_X11_LIB = None
+_X11_INIT_DONE = False
+
+_X11_CLIENT_MESSAGE = 33
+_X11_CURRENT_TIME = 0
+_X11_SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
+_X11_SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
+_NET_WM_MOVERESIZE_MOVE = 8
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+        ("_pad", ctypes.c_long * 12),
+    ]
+
+
+def _load_libx11():
+    """Lazily load libX11 on Linux for Motif decoration hints and EWMH drag."""
+    global _X11_LIB, _X11_INIT_DONE
+    if _X11_INIT_DONE:
+        return _X11_LIB
+    _X11_INIT_DONE = True
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        lib_name = ctypes.util.find_library("X11") or "libX11.so.6"
+        lib = ctypes.CDLL(lib_name)
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.restype = ctypes.c_int
+        lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultRootWindow.restype = ctypes.c_ulong
+        lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        lib.XInternAtom.restype = ctypes.c_ulong
+        lib.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.XChangeProperty.restype = ctypes.c_int
+        lib.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        lib.XQueryTree.restype = ctypes.c_int
+        lib.XFree.argtypes = [ctypes.c_void_p]
+        lib.XFree.restype = ctypes.c_int
+        lib.XUngrabPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XUngrabPointer.restype = ctypes.c_int
+        lib.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.c_void_p,
+        ]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XSync.restype = ctypes.c_int
+        _X11_LIB = lib
+    except Exception:
+        _X11_LIB = None
+    return _X11_LIB
+
+
+def _x11_toplevel_window_id(lib, dpy, tk_win_id: int) -> int:
+    """Resolve Tk's X11 wrapper window (the actual WM client window)."""
+    root_r = ctypes.c_ulong()
+    parent_r = ctypes.c_ulong()
+    children = ctypes.c_void_p()
+    nchildren = ctypes.c_uint()
+    if lib.XQueryTree(
+        dpy,
+        tk_win_id,
+        ctypes.byref(root_r),
+        ctypes.byref(parent_r),
+        ctypes.byref(children),
+        ctypes.byref(nchildren),
+    ):
+        if children.value:
+            lib.XFree(children)
+        if parent_r.value and parent_r.value != root_r.value:
+            return int(parent_r.value)
+    return int(tk_win_id)
+
+
+def _set_x11_window_decorations(tk_win: tk.Misc, decorated: bool) -> bool:
+    """Toggle WM titlebar/borders via _MOTIF_WM_HINTS on X11 and XWayland."""
+    lib = _load_libx11()
+    if lib is None:
+        return False
+    try:
+        tk_win.update_idletasks()
+        win_id = int(tk_win.winfo_id())
+    except Exception:
+        return False
+    dpy = lib.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        target_id = _x11_toplevel_window_id(lib, dpy, win_id)
+        atom = lib.XInternAtom(dpy, b"_MOTIF_WM_HINTS", 0)
+        if not atom:
+            return False
+        # flags=2 (MWM_HINTS_DECORATIONS), functions=0, decorations=1/0, input_mode=0, status=0
+        hints = (ctypes.c_ulong * 5)(2, 0, 1 if decorated else 0, 0, 0)
+        lib.XChangeProperty(dpy, target_id, atom, atom, 32, 0, hints, 5)
+        lib.XSync(dpy, 0)
+        return True
+    except Exception:
+        return False
+    finally:
+        lib.XCloseDisplay(dpy)
+
+
+def _start_x11_wm_move(tk_win: tk.Misc, x_root: int, y_root: int) -> bool:
+    """Ask the X11/XWayland WM to initiate an interactive window move."""
+    lib = _load_libx11()
+    if lib is None:
+        return False
+    try:
+        win_id = int(tk_win.winfo_id())
+    except Exception:
+        return False
+    dpy = lib.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        target_id = _x11_toplevel_window_id(lib, dpy, win_id)
+        root_win = lib.XDefaultRootWindow(dpy)
+        atom = lib.XInternAtom(dpy, b"_NET_WM_MOVERESIZE", 0)
+        if not atom or not root_win:
+            return False
+        lib.XUngrabPointer(dpy, _X11_CURRENT_TIME)
+        ev = _XClientMessageEvent()
+        ev.type = _X11_CLIENT_MESSAGE
+        ev.send_event = 1
+        ev.display = dpy
+        ev.window = target_id
+        ev.message_type = atom
+        ev.format = 32
+        ev.data[0] = int(x_root)
+        ev.data[1] = int(y_root)
+        ev.data[2] = _NET_WM_MOVERESIZE_MOVE
+        ev.data[3] = 1  # Button1
+        ev.data[4] = 1  # Source indication: normal application
+        mask = _X11_SUBSTRUCTURE_REDIRECT_MASK | _X11_SUBSTRUCTURE_NOTIFY_MASK
+        ok = bool(lib.XSendEvent(dpy, root_win, 0, mask, ctypes.byref(ev)))
+        lib.XSync(dpy, 0)
+        return ok
+    except Exception:
+        return False
+    finally:
+        lib.XCloseDisplay(dpy)
 
 
 class CabDisplayWindow(tk.Toplevel):
@@ -34,6 +209,7 @@ class CabDisplayWindow(tk.Toplevel):
         self._mode = initial_mode if initial_mode in ("etcs", "e233") else "etcs"
         self._topmost = True
         self._borderless = False
+        self._wm_dragging = False
         self._drag_origin: tuple[int, int] = (0, 0)
         self._active_panel: Optional[tk.Frame] = None
         self._last_tel: CabTelemetry = CabTelemetry()
@@ -53,6 +229,7 @@ class CabDisplayWindow(tk.Toplevel):
         self._bar.grid(row=0, column=0, sticky="ew")
         self._bar.bind("<ButtonPress-1>", self._start_drag)
         self._bar.bind("<B1-Motion>", self._do_drag)
+        self._bar.bind("<ButtonRelease-1>", self._end_drag)
 
         self._title_lbl = tk.Label(
             self._bar,
@@ -64,6 +241,7 @@ class CabDisplayWindow(tk.Toplevel):
         self._title_lbl.pack(side=tk.LEFT)
         self._title_lbl.bind("<ButtonPress-1>", self._start_drag)
         self._title_lbl.bind("<B1-Motion>", self._do_drag)
+        self._title_lbl.bind("<ButtonRelease-1>", self._end_drag)
 
         # Mode buttons
         self._etcs_btn = tk.Button(
@@ -180,13 +358,20 @@ class CabDisplayWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._handle_close)
 
     def _start_drag(self, event) -> None:
+        self._wm_dragging = False
         self._drag_origin = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+        if self._borderless and sys.platform.startswith("linux"):
+            if _start_x11_wm_move(self, event.x_root, event.y_root):
+                self._wm_dragging = True
 
     def _do_drag(self, event) -> None:
-        if self._borderless:
+        if self._borderless and not self._wm_dragging:
             x = event.x_root - self._drag_origin[0]
             y = event.y_root - self._drag_origin[1]
             self.geometry(f"+{x}+{y}")
+
+    def _end_drag(self, _event=None) -> None:
+        self._wm_dragging = False
 
     def _toggle_topmost(self) -> None:
         self._topmost = not self._topmost
@@ -202,11 +387,25 @@ class CabDisplayWindow(tk.Toplevel):
 
     def _toggle_borderless(self) -> None:
         self._borderless = not self._borderless
-        try:
-            self.overrideredirect(self._borderless)
-            self.attributes("-topmost", self._topmost)
-        except tk.TclError:
-            self._borderless = False
+        applied_motif = False
+        if sys.platform.startswith("linux"):
+            applied_motif = _set_x11_window_decorations(self, not self._borderless)
+        if applied_motif:
+            try:
+                self.attributes("-topmost", self._topmost)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                if sys.platform.startswith("linux"):
+                    self.withdraw()
+                    self.overrideredirect(self._borderless)
+                    self.deiconify()
+                else:
+                    self.overrideredirect(self._borderless)
+                self.attributes("-topmost", self._topmost)
+            except tk.TclError:
+                self._borderless = False
         self._hud_btn.config(
             text="HUD" if self._borderless else "Frame",
             bg="#0d9488" if self._borderless else "#334155",

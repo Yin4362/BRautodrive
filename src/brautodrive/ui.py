@@ -8,7 +8,7 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from .ato import resolve_stop_mark_control, speed_reduction_envelope_mph
+from .ato import CautionSignalTracker, resolve_stop_mark_control, speed_reduction_envelope_mph
 from .cab_display import (
     CabActions,
     CabDisplayWindow,
@@ -86,6 +86,7 @@ from .ocr import (
 from .ocr_engine import RegionOCRCache, reset_ocr_engine
 from .pointer_backend import close_pointer_sender, get_pointer_sender
 from .profiles import (
+    GOA4_REGION_KEYS,
     TrainProfile,
     load_region_profiles,
     load_train_profiles,
@@ -157,11 +158,15 @@ class BRMonitorApp:
         self.door_prompt_seen = False
         self.open_doors_ready = False
         self.open_doors_trig = False
+        self._open_doors_sent_t = 0.0
         self.doors_open = False
         self.close_doors_ready = False
         self.close_doors_trig = False
+        self._close_doors_sent_t = 0.0
         self.signal_bell_ready = False
         self.signal_bell_trig = False
+        self._signal_bell_sent_t = 0.0
+        self._aws_sent_t = 0.0
         self._stop_wait_since = 0.0
         self._creep_active = False
         self._creep_pulse_start = 0.0
@@ -172,6 +177,10 @@ class BRMonitorApp:
         self._stop_mark_nodist_since = 0.0
         self._spd_jump_cand = None
         self._spd_jump_streak = 0
+        self._caution_tracker = CautionSignalTracker()
+        self._aws_caution_latched = False
+        self._red_clear_streak = 0
+        self._hud_occluded = False
         self._last_idle_alert_key = None
         self._last_raw_spd_ok = False
         self._last_start_engines_t = 0.0
@@ -209,6 +218,7 @@ class BRMonitorApp:
         self._latest_frame = None
         self._capturer = None
         self._reopen_capturer = False
+        self._loop_thread: threading.Thread | None = None
         self._region_editor = None
         self._settings_dialog = None
         self._embedded_cab_panel: tk.Frame | None = None
@@ -258,7 +268,8 @@ class BRMonitorApp:
         root.bind("<Escape>", lambda _: self._set_fs(False))
         # Pre-warm virtual keyboard backend so udev/KWin binds it before first input
         threading.Thread(target=get_key_sender, daemon=True).start()
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._loop_thread = threading.Thread(target=self._loop, daemon=True)
+        self._loop_thread.start()
         root.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build_ui(self):
@@ -718,6 +729,7 @@ class BRMonitorApp:
             doors_closed=not self.doors_open,
             door_state=door_st,
             aws_trig=self.aws_trig,
+            aws_caution=self._aws_caution_latched,
             monitoring=self.monitoring,
             auto_drive=self.auto_drive,
             auto_limit=self.auto_limit,
@@ -807,8 +819,14 @@ class BRMonitorApp:
         if prev.ocr_backend != settings.ocr_backend or prev.ocr_workers != settings.ocr_workers:
             reset_ocr_engine()
         if prev.capture_backend != settings.capture_backend or prev.target_window != settings.target_window:
-            with self.lock:
-                self._reopen_capturer = True
+            if self._loop_thread is None or not self._loop_thread.is_alive():
+                with self.lock:
+                    self._reopen_capturer = False
+                self._loop_thread = threading.Thread(target=self._loop, daemon=True)
+                self._loop_thread.start()
+            else:
+                with self.lock:
+                    self._reopen_capturer = True
 
         try:
             save_app_settings(settings)
@@ -830,15 +848,15 @@ class BRMonitorApp:
         dlg = tk.Toplevel(self.root)
         self._settings_dialog = dlg
         dlg.title("參數設定 (Parameters)")
-        dlg.geometry("840x580")
-        dlg.minsize(720, 480)
+        dlg.geometry("880x600")
+        dlg.minsize(760, 480)
         bg, card, fg, mut = "#141820", "#1e293b", "#f1f5f9", "#94a3b8"
         dlg.configure(bg=bg)
         dlg.transient(self.root)
 
         style = ttk.Style(dlg)
         style.configure("Settings.TNotebook", background=bg, borderwidth=0)
-        style.configure("Settings.TNotebook.Tab", padding=(10, 5), font=(UI_FONT, 9, "bold"))
+        style.configure("Settings.TNotebook.Tab", padding=(8, 5), font=(UI_FONT, 9, "bold"))
 
         hdr = tk.Frame(dlg, bg=bg, padx=14, pady=10)
         hdr.pack(fill=tk.X)
@@ -925,7 +943,7 @@ class BRMonitorApp:
                 ).grid(row=row, column=3, sticky="w", pady=5)
 
         # Display & GoA tab
-        disp_tab = _make_scrollable_tab("顯示與 GoA (Display/GoA)")
+        disp_tab = _make_scrollable_tab("顯示與 GoA")
         disp_mode_v = tk.StringVar(value=self.app_settings.display_mode)
         goa_mode_v = tk.StringVar(value=self.app_settings.goa_mode)
         alpha_v = tk.StringVar(value=f"{self.app_settings.window_alpha:.2f}")
@@ -948,7 +966,7 @@ class BRMonitorApp:
         tk.Label(disp_tab, text="預設 LAlt+RAlt（以 + 串接多鍵同時按下）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=3, column=2, sticky="w", padx=(10, 0))
 
         # Capture, Input, Focus & OCR tab
-        io_tab = _make_scrollable_tab("擷取與輸入 (Capture/Input)")
+        io_tab = _make_scrollable_tab("擷取與輸入")
         io_tab.columnconfigure(1, weight=0)
         io_tab.columnconfigure(2, weight=1)
         cap_backend_v = tk.StringVar(value=self.app_settings.capture_backend)
@@ -1021,7 +1039,7 @@ class BRMonitorApp:
         tk.Label(io_tab, text=f"範圍 [{MIN_OCR_WORKERS}..{MAX_OCR_WORKERS}]（libtesseract 執行緒池大小）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=9, column=2, sticky="w", padx=(10, 0))
 
         # GoA4 Route tab
-        goa4_tab = _make_scrollable_tab("GoA4 路線 (GoA4)")
+        goa4_tab = _make_scrollable_tab("GoA4 路線")
         goa4_tab.columnconfigure(1, weight=1)
         g4 = self.app_settings.goa4
         goa4_reset_flag = [False]
@@ -1605,11 +1623,15 @@ class BRMonitorApp:
         self.door_prompt_seen = False
         self.open_doors_ready = False
         self.open_doors_trig = False
+        self._open_doors_sent_t = 0.0
         self.doors_open = False
         self.close_doors_ready = False
         self.close_doors_trig = False
+        self._close_doors_sent_t = 0.0
         self.signal_bell_ready = False
         self.signal_bell_trig = False
+        self._signal_bell_sent_t = 0.0
+        self._aws_sent_t = 0.0
         self.door_closed_trig = False
         self.door_closed_fast_start = False
         self.plat_braked = False
@@ -1633,6 +1655,10 @@ class BRMonitorApp:
         self._spd_jump_cand = None
         self._spd_jump_streak = 0
         self.aws_trig = False
+        self._aws_caution_latched = False
+        self._red_clear_streak = 0
+        self._hud_occluded = False
+        self._caution_tracker.reset()
         self._last_sig_aspect = "UNKNOWN"
         self._last_target_dist_m = None
         self._last_idle_alert_key = None
@@ -1757,6 +1783,8 @@ class BRMonitorApp:
             self.detail_v.set("已恢復偵測（AWS 與自動關門已同步開啟）...")
         else:
             self.aws_trig = False
+            self._aws_caution_latched = False
+            self._caution_tracker.reset()
             self.door_closed_trig = False
             self.open_doors_ready = False
             self.open_doors_trig = False
@@ -1794,6 +1822,7 @@ class BRMonitorApp:
             signal_bell_ready=self.signal_bell_ready,
             door_prompt_seen=self.door_prompt_seen,
             aws_trig=self.aws_trig,
+            aws_caution=self._aws_caution_latched,
             yellow_limit=self.last_yel_lim,
             sig_cap=flags["sig_cap"],
             ato_regime=dec.regime if dec is not None else None,
@@ -1977,14 +2006,24 @@ class BRMonitorApp:
             )
             self._last_raw_spd_ok = val is not None
             if val is not None and self.prev_spd is not None and abs(val - self.prev_spd) > MAX_SPD_JUMP:
-                # Reject single-frame OCR jump glitches, but unlock after 2 consistent
-                # readings so prev_spd can never permanently deadlock (e.g. stuck at 1 mph).
+                # Reject single-frame OCR jump glitches, requiring extra confirmation on
+                # likely digit-truncation drops (e.g. '41' -> '4' or '15' -> '5').
+                looks_truncated = (
+                    val < self.prev_spd
+                    and self.prev_spd >= 15
+                    and (
+                        val <= 9
+                        or abs(val * 10 - self.prev_spd) <= 10
+                        or (self.prev_spd >= 100 and (self.prev_spd % 100) == val)
+                    )
+                )
+                req_streak = 4 if looks_truncated else 2
                 if self._spd_jump_cand is not None and abs(val - self._spd_jump_cand) <= 10:
                     self._spd_jump_streak += 1
                 else:
                     self._spd_jump_cand = val
                     self._spd_jump_streak = 1
-                if self._spd_jump_streak < 2:
+                if self._spd_jump_streak < req_streak:
                     val = None
                 else:
                     self._spd_jump_cand = None
@@ -2090,51 +2129,54 @@ class BRMonitorApp:
             has_red = r_dots >= 1
             has_green = g_dots >= 1
             eff_y = y_dots if y_dots > 0 else (l_dots if (not has_red and not has_green and 1 <= l_dots <= 2) else 0)
-        has_clear_sig = (not has_red) and (shunt_sig or (y_dots >= 1) or (g_dots >= 1) or (l_dots >= 1 and not stop_mark))
+        has_clear_sig = (not has_red) and (shunt_sig or (y_dots >= 1) or (g_dots >= 1))
 
         if spd == 0 and self.zero_streak >= ZERO_READS and has_red:
             self.red_stopped_hold = True
             self.red_braked = False
+            self._red_clear_streak = 0
         elif self.red_stopped_hold and (not has_red) and has_clear_sig:
-            self.red_stopped_hold = False
+            self._red_clear_streak += 1
+            if self._red_clear_streak >= 2:
+                self.red_stopped_hold = False
+                self._red_clear_streak = 0
+        else:
+            self._red_clear_streak = 0
 
         if not has_red:
             self.red_braked = False
-
-        raw_sig_cap = None
-        if self.auto_limit and (not has_red) and (not has_green) and (not stop_mark) and (not shunt_sig):
-            if eff_y == 1:
-                raw_sig_cap = 45
-            elif eff_y >= 2:
-                raw_sig_cap = 60
+        if has_green:
+            self._aws_caution_latched = False
 
         sig_cap = sig_tag = None
         force_45 = False
-        if raw_sig_cap is not None:
-            if dist_mi is not None and spd is not None:
-                p_ato = self.adv_ctrl.ato.params
-                learned_svc = self.adv_ctrl.ato.brake_curve.effective_service_decel(
+        if self.auto_limit:
+            p_ato = self.adv_ctrl.ato.params
+            learned_svc = (
+                self.adv_ctrl.ato.brake_curve.effective_service_decel(
                     float(spd), p_ato.a_service, p_ato.a_max_brake
                 )
-                sig_decel = min(p_ato.a_signal_approach, learned_svc * 0.80)
-                v_env_mph = speed_reduction_envelope_mph(
-                    dist_mi * METERS_PER_MILE,
-                    raw_sig_cap,
-                    spd,
-                    a_decel=sig_decel,
-                )
-                civil_ref = self.last_yel_lim if self.last_yel_lim is not None else self.last_white_lim
-                # Keep cruising at line speed while the yellow/double-yellow signal is still far away
-                if (civil_ref is None or v_env_mph < civil_ref) and v_env_mph <= (spd + 5.0):
-                    env_cap = max(raw_sig_cap, int(round(v_env_mph / 5.0) * 5))
-                    sig_cap = env_cap
-                    force_45 = (raw_sig_cap == 45) and (env_cap <= 45)
-                    lbl = "單黃訊號" if raw_sig_cap == 45 else "雙黃訊號"
-                    sig_tag = f"{lbl}({dist_mi:.2f}mi)->上限{env_cap}"
-            else:
-                sig_cap = raw_sig_cap
-                force_45 = raw_sig_cap == 45
-                sig_tag = "單黃訊號->強制上限45" if raw_sig_cap == 45 else "兩粒黃/亮圓點->上限60"
+                if spd is not None
+                else p_ato.a_service
+            )
+            sig_decel = min(p_ato.a_signal_approach, learned_svc * 0.80)
+            civil_ref = self.last_yel_lim if self.last_yel_lim is not None else self.last_white_lim
+            sig_cap, force_45, sig_tag = self._caution_tracker.update(
+                now=now,
+                eff_y=eff_y,
+                has_red=has_red,
+                has_green=has_green,
+                stop_mark=stop_mark,
+                shunt_sig=shunt_sig,
+                dist_mi=dist_mi,
+                spd_mph=spd,
+                civil_ref_mph=civil_ref,
+                a_decel=sig_decel,
+                t_delay=p_ato.t_delay,
+                advanced_mode=(self.throttle_mode == "advanced"),
+            )
+        else:
+            self._caution_tracker.reset()
 
         saved_disp = None
         if sig_cap is not None:
@@ -2334,6 +2376,8 @@ class BRMonitorApp:
             at_plat=eff_at_plat,
             stop_mark=False if departing_goa2 else stop_mark,
             creep_forward=creep_forward,
+            caution_active=(lim.get("sig_cap") is not None),
+            shunt_sig=bool(lim.get("shunt_sig")),
         )
         dec = self.adv_ctrl.last_decision
         regime_tag = f" [{dec.regime}]" if dec is not None else ""
@@ -2344,6 +2388,18 @@ class BRMonitorApp:
         )
 
         def _worker():
+            eb_req = bool(dec is not None and dec.emergency_brake)
+            if eb_req:
+                moved = self.adv_ctrl.apply_emergency_brake(True, stop_ev=self.stop_ev)
+                hdl = self.adv_ctrl.format_handle()
+                if moved:
+                    self._ui(
+                        hdl=f"Handle: {hdl}",
+                        alt=f"ATP 緊急制動 (EB)：現速 {spd}，接近紅燈/停車標，自動觸發緊急煞車",
+                    )
+                return
+            if self.adv_ctrl.eb_active:
+                self.adv_ctrl.apply_emergency_brake(False, stop_ev=self.stop_ev)
             moved = self.adv_ctrl.apply_target_position(desired, stop_ev=self.stop_ev)
             hdl = self.adv_ctrl.format_handle()
             if moved:
@@ -2425,7 +2481,8 @@ class BRMonitorApp:
                             with self.lock:
                                 self._latest_frame = frame
                     else:
-                        frame = sct.grab_hud_frame(list(regs.values()))
+                        hud_boxes = [box for k, box in regs.items() if k not in GOA4_REGION_KEYS]
+                        frame = sct.grab_hud_frame(hud_boxes)
                     if frame is None:
                         time.sleep(LOOP_SLEEP)
                         continue
@@ -2439,6 +2496,7 @@ class BRMonitorApp:
                             self.key_busy_since = 0.0
                             self.last_act_t = now
 
+                    live_gauge_ok = False
                     if tp.control_mode == "two_handle":
                         brake_box = regs.get("brake_gauge") or regs.get("throttle_gauge")
                         power_box = regs.get("power_gauge")
@@ -2456,15 +2514,75 @@ class BRMonitorApp:
                             else None
                         )
                         if p_pos is not None or b_pos is not None:
+                            live_gauge_ok = True
                             self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos)
                             if self.throttle_mode == "advanced":
                                 self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
                     elif "throttle_gauge" in regs:
                         g_pos = read_throttle_bar(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
                         if g_pos is not None:
+                            live_gauge_ok = True
                             self.adv_ctrl.sync_from_gauge(g_pos)
                             if self.throttle_mode == "advanced":
                                 self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+
+                    # Zero-lag HUD occlusion check (e.g. in-game Map 'M' or pause menu hiding
+                    # the bottom driving HUD): when the throttle/brake gauge vanishes, verify
+                    # speed & speed-limit digits immediately before reading signals so map pixels
+                    # can NEVER clear red_stopped_hold or trigger P4/4 / fake STOP MK.
+                    has_gauge_box = (
+                        bool(regs.get("brake_gauge") or regs.get("throttle_gauge") or regs.get("power_gauge"))
+                        if tp.control_mode == "two_handle"
+                        else ("throttle_gauge" in regs)
+                    )
+                    if has_gauge_box and not live_gauge_ok:
+                        probe_spd = ocr_speed_digits(
+                            grab_rgb(sct, regs["now_speed"], frame=frame),
+                            inv=inv_txt,
+                            min_val=0,
+                            max_val=MAX_LIMIT,
+                            multiples_of_5=False,
+                            **okw,
+                        )[0]
+                        probe_lim = (
+                            None
+                            if probe_spd is not None
+                            else ocr_speed_digits(
+                                grab_rgb(sct, regs["speed_limit"], frame=frame),
+                                inv=inv_txt,
+                                min_val=MIN_LIMIT,
+                                max_val=MAX_LIMIT,
+                                multiples_of_5=True,
+                                **okw,
+                            )[0]
+                        )
+                        if probe_spd is None and probe_lim is None:
+                            self._last_raw_spd_ok = False
+                            if not self._hud_occluded:
+                                self._hud_occluded = True
+                                self._ui(alt="駕駛 HUD 被遮擋（地圖/選單開啟中），暫停油門控制並保持安全狀態")
+                            if need_full:
+                                act = self.goa4_ctrl.step(
+                                    frame,
+                                    False,
+                                    now,
+                                    active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                                    regions=regs,
+                                )
+                                if act is not None and act.log_message:
+                                    self._ui(alt=act.log_message)
+                                if act is not None and act.consist_stats is not None:
+                                    self._apply_consist_stats(act.consist_stats)
+                                if act is not None and act.pause_ato and self.auto_drive:
+                                    self._set_auto_drive(False, "偵測到路線結束/選路畫面，暫停自動駕駛")
+                                if act is not None and act.reset_route_state:
+                                    self._reset_route_state()
+                            self._push_cab_telemetry()
+                            time.sleep(LOOP_SLEEP)
+                            continue
+                    if self._hud_occluded:
+                        self._hud_occluded = False
+                        self._ui(alt="駕駛 HUD 已恢復顯示，繼續監測與控制")
 
                     if self.remindUI:
                         active_power_flag = self._power_hold_active
@@ -2510,14 +2628,19 @@ class BRMonitorApp:
                                 self.open_doors_ready = True
                                 self.doors_open = False
                                 self.close_doors_ready = False
-                                if self._auto_doors_enabled() and not self.open_doors_trig:
+                                can_retry_open = (not self.open_doors_trig) or ((now - self._open_doors_sent_t) >= 2.5)
+                                if self._auto_doors_enabled() and can_retry_open:
+                                    is_retry = self.open_doors_trig
                                     self.open_doors_trig = True
+                                    self._open_doors_sent_t = now
                                     self.plat_t_done = True
-                                    threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
-                                    self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門")
+                                    threading.Thread(target=press_key, args=("t", 0.10), daemon=True).start()
+                                    retry_tag = "（重試）" if is_retry else ""
+                                    self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門{retry_tag}")
                             else:
                                 self.open_doors_ready = False
                                 self.open_doors_trig = False
+                                self._open_doors_sent_t = 0.0
 
                             if rflags["doors_open"]:
                                 if not self.doors_open:
@@ -2525,6 +2648,7 @@ class BRMonitorApp:
                                     self.open_doors_ready = False
                                     self.close_doors_ready = False
                                     self.close_doors_trig = False
+                                    self._close_doors_sent_t = 0.0
                                     self._ui(alt=f"remindUI 偵測到 Doors open（上客中：{remind_raw}）")
                             elif self.doors_open and not rflags["close_doors"]:
                                 self.doors_open = False
@@ -2535,35 +2659,51 @@ class BRMonitorApp:
                                 if not self.close_doors_ready:
                                     self.close_doors_ready = True
                                     self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
-                                if self._auto_doors_enabled() and not self.close_doors_trig and not self._has_depart:
+                                can_retry_close = (not self.close_doors_trig) or ((now - self._close_doors_sent_t) >= 3.5)
+                                if self._auto_doors_enabled() and can_retry_close and not self._has_depart:
+                                    is_retry = self.close_doors_trig
                                     self.close_doors_trig = True
+                                    self._close_doors_sent_t = now
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
                                     threading.Thread(target=press_t3, daemon=True).start()
-                                    self._ui(alt="上客完成（Close doors），按 T 鍵關門")
+                                    retry_tag = "（重試）" if is_retry else ""
+                                    self._ui(alt=f"上客完成（Close doors），按 T 鍵關門{retry_tag}")
                             else:
                                 self.close_doors_trig = False
+                                self._close_doors_sent_t = 0.0
 
                             if rflags["signal_bell"]:
                                 self.open_doors_ready = False
                                 self.doors_open = False
                                 self.close_doors_ready = False
                                 self.signal_bell_ready = True
-                                if self._auto_doors_enabled() and not self.signal_bell_trig:
+                                can_retry_bell = (not self.signal_bell_trig) or ((now - self._signal_bell_sent_t) >= 2.5)
+                                if self._auto_doors_enabled() and can_retry_bell:
+                                    is_retry = self.signal_bell_trig
                                     self.signal_bell_trig = True
+                                    self._signal_bell_sent_t = now
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                    threading.Thread(target=press_key, args=("t", 0.06), daemon=True).start()
-                                    self._ui(alt=f"remindUI 偵測到 Signal Bell（{remind_raw}），已按 T 鍵鳴鈴發車")
+                                    threading.Thread(target=press_key, args=("t", 0.10), daemon=True).start()
+                                    retry_tag = "（重試）" if is_retry else ""
+                                    self._ui(alt=f"remindUI 偵測到 Signal Bell（{remind_raw}），已按 T 鍵鳴鈴發車{retry_tag}")
                             else:
                                 self.signal_bell_ready = False
                                 self.signal_bell_trig = False
+                                self._signal_bell_sent_t = 0.0
 
                             if rflags["cancel_aws"]:
-                                if not self.aws_trig:
+                                can_retry_aws = (not self.aws_trig) or ((now - self._aws_sent_t) >= 2.0)
+                                if can_retry_aws:
+                                    is_retry = self.aws_trig
                                     self.aws_trig = True
-                                    threading.Thread(target=press_key, args=("q", 0.06), daemon=True).start()
-                                    self._ui(alt=f"偵測到 Cancel AWS（{remind_raw}），已按 Q 鍵")
+                                    self._aws_sent_t = now
+                                    self._aws_caution_latched = True
+                                    threading.Thread(target=press_key, args=("q", 0.10), daemon=True).start()
+                                    retry_tag = "（重試）" if is_retry else ""
+                                    self._ui(alt=f"偵測到 Cancel AWS（{remind_raw}），已按 Q 鍵{retry_tag}")
                             else:
                                 self.aws_trig = False
+                                self._aws_sent_t = 0.0
 
                             if self.goa_ctrl.auto_doors_enabled and self._power_hold_active is None:
                                 if rflags.get("start_engines") and (now - self._last_start_engines_t) >= 1.5:
@@ -2828,6 +2968,7 @@ class BRMonitorApp:
                             hud_visible,
                             now,
                             active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                            regions=regs,
                         )
                     else:
                         act = None
@@ -2857,12 +2998,15 @@ class BRMonitorApp:
                         else:
                             self._last_sig_aspect = "UNKNOWN"
 
-                        dist_cands = []
+                        # Prefer signal/stop-mark distance for the Planning Area marker so an
+                        # EOA RED or SIG marker is plotted at its actual distance instead of the
+                        # station NEXT distance (which is already displayed in Area D header).
                         if dist_mi is not None and dist_mi >= 0.0:
-                            dist_cands.append(dist_mi * METERS_PER_MILE)
-                        if arr_act and arr_mi is not None and arr_mi >= 0.0:
-                            dist_cands.append(arr_mi * METERS_PER_MILE)
-                        self._last_target_dist_m = min(dist_cands) if dist_cands else None
+                            self._last_target_dist_m = dist_mi * METERS_PER_MILE
+                        elif arr_act and arr_mi is not None and arr_mi >= 0.0:
+                            self._last_target_dist_m = arr_mi * METERS_PER_MILE
+                        else:
+                            self._last_target_dist_m = None
 
                     self._ui(
                         now=now_disp if spd_ok else None,

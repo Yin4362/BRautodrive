@@ -88,7 +88,8 @@ class ATODecision:
     v_env_mph: Optional[float]    # Distance braking envelope speed (if active)
     a_cmd: float                  # Commanded longitudinal acceleration (m/s^2)
     a_hat: float                  # Estimated current acceleration (m/s^2)
-    regime: str                   # "tract", "cruise", "coast", "brake", "flare", "hold"
+    regime: str                   # "tract", "cruise", "coast", "brake", "flare", "hold", "eb"
+    emergency_brake: bool = False # True when ATP Emergency Brake ('E') intervention is active
 
 
 def davis_decel(v_mps: float, params: ATOParams) -> float:
@@ -131,6 +132,127 @@ def speed_reduction_envelope_mph(
     return v_env * MPS_TO_MPH
 
 
+class CautionSignalTracker:
+    """Block-aware caution-signal (Single/Double Yellow) speed-cap tracker.
+
+    Eliminates target-speed hunting while preserving good pace on repeating yellows:
+      1. Continuous ``min(civil, v_env)`` curve in Advanced mode (no ``spd + 5`` cliff
+         and no 5 mph step chatter).
+      2. Dead-reckons signal distance across brief OCR dropouts (<= 2.0 s).
+      3. Monotonic ratchet on the *same* signal & aspect (never climbs due to jitter),
+         releasing immediately when the aspect upgrades (Single -> Double Yellow / Green)
+         or when a new signal block starts (distance jumps upward >= 0.12 mi / 190 m).
+      4. Single Yellow targets 42 mph with a 40 m pre-signal margin so short Red blocks
+         are entered safely; Double Yellow targets 65 mph with a 30 m margin.
+    """
+
+    SINGLE_YELLOW_TARGET_MPH = 42.0
+    DOUBLE_YELLOW_TARGET_MPH = 65.0
+    SINGLE_YELLOW_MARGIN_M = 40.0
+    DOUBLE_YELLOW_MARGIN_M = 30.0
+    DIST_DROPOUT_HOLD_S = 2.0
+    NEW_BLOCK_JUMP_M = 190.0  # ~0.12 mi upward distance jump = passed into next block
+
+    def __init__(self):
+        self.aspect: int = 0          # 0 = none, 1 = single yellow, 2 = double yellow
+        self.min_cap_mph: Optional[float] = None
+        self.last_dist_m: Optional[float] = None
+        self.last_dist_t: float = 0.0
+
+    def reset(self) -> None:
+        self.aspect = 0
+        self.min_cap_mph = None
+        self.last_dist_m = None
+        self.last_dist_t = 0.0
+
+    def update(
+        self,
+        *,
+        now: float,
+        eff_y: int,
+        has_red: bool,
+        has_green: bool,
+        stop_mark: bool,
+        shunt_sig: bool,
+        dist_mi: Optional[float],
+        spd_mph: Optional[float],
+        civil_ref_mph: Optional[float],
+        a_decel: float,
+        t_delay: float = 0.90,
+        advanced_mode: bool = True,
+    ) -> tuple[Optional[int], bool, Optional[str]]:
+        """Return ``(sig_cap_mph, force_45, tag)``."""
+        if has_green or stop_mark or shunt_sig or has_red or eff_y <= 0:
+            self.reset()
+            return None, False, None
+
+        aspect_lvl = 1 if eff_y == 1 else 2
+        raw_target = (
+            self.SINGLE_YELLOW_TARGET_MPH if aspect_lvl == 1 else self.DOUBLE_YELLOW_TARGET_MPH
+        )
+        margin_m = (
+            self.SINGLE_YELLOW_MARGIN_M if aspect_lvl == 1 else self.DOUBLE_YELLOW_MARGIN_M
+        )
+
+        # Aspect upgraded (Single Yellow -> Double Yellow): release ratchet immediately
+        if self.aspect == 1 and aspect_lvl == 2:
+            self.min_cap_mph = None
+
+        # Track distance with dead-reckoning across brief OCR dropouts
+        eff_dist_m: Optional[float] = None
+        if dist_mi is not None:
+            cur_m = max(0.0, float(dist_mi) * MI_TO_M)
+            if self.last_dist_m is not None and (cur_m - self.last_dist_m) >= self.NEW_BLOCK_JUMP_M:
+                # Entered a new signal block -> allow picking up speed to new block's envelope
+                self.min_cap_mph = None
+            self.last_dist_m = cur_m
+            self.last_dist_t = now
+            eff_dist_m = cur_m
+        elif self.last_dist_m is not None and (now - self.last_dist_t) <= self.DIST_DROPOUT_HOLD_S:
+            dt = max(0.0, now - self.last_dist_t)
+            v_mps = max(0.0, float(spd_mph or 0.0)) * MPH_TO_MPS
+            eff_dist_m = max(0.0, self.last_dist_m - v_mps * dt)
+
+        if eff_dist_m is not None and spd_mph is not None:
+            v_env = speed_reduction_envelope_mph(
+                eff_dist_m,
+                raw_target,
+                spd_mph,
+                a_decel=a_decel,
+                margin_m=margin_m,
+                t_delay=t_delay,
+            )
+            if advanced_mode:
+                cand = max(raw_target, round(v_env, 1))
+            else:
+                cand = max(raw_target, float(int(round(v_env / 5.0) * 5)))
+        else:
+            cand = raw_target
+
+        # Monotonic ratchet within the same signal block & non-upgrading aspect
+        if self.min_cap_mph is not None and aspect_lvl <= self.aspect:
+            cap = min(self.min_cap_mph, cand)
+        else:
+            cap = cand
+
+        self.aspect = aspect_lvl
+        if civil_ref_mph is not None and cap >= float(civil_ref_mph):
+            return None, False, None
+
+        self.min_cap_mph = cap
+        if advanced_mode:
+            sig_cap = int(round(cap))
+        else:
+            sig_cap = max(int(round(raw_target / 5.0) * 5), int(round(cap / 5.0) * 5))
+        force_45 = (aspect_lvl == 1) and (sig_cap <= 45)
+        lbl = "單黃訊號" if aspect_lvl == 1 else "雙黃訊號"
+        if eff_dist_m is not None:
+            tag = f"{lbl}({eff_dist_m / MI_TO_M:.2f}mi)->上限{sig_cap}"
+        else:
+            tag = f"{lbl}->上限{sig_cap}"
+        return sig_cap, force_45, tag
+
+
 def resolve_stop_mark_control(
     *,
     stop_mark: bool,
@@ -162,12 +284,17 @@ def resolve_stop_mark_control(
         and last_stop_mark_t > 0.0
         and (now - last_stop_mark_t) <= 6.0
     )
+    brief_flicker = (
+        has_recent_mark
+        and (now - last_stop_mark_t) <= 1.5
+        and last_stop_mark_m <= 220.0
+    )
 
     if stop_dist_m is not None:
         if stop_dist_m <= 0.0:
             force_stop = True
         eff_no_accel = stop_dist_m <= 45.0
-    elif has_recent_mark and (stop_mark or (at_plat and last_stop_mark_m <= 60.0) or last_stop_mark_m <= 30.0):
+    elif has_recent_mark and (stop_mark or brief_flicker or (at_plat and last_stop_mark_m <= 60.0) or last_stop_mark_m <= 30.0):
         elapsed = max(0.0, now - last_stop_mark_t)
         v_mps = max(0.0, float(spd_mph or 0.0) * MPH_TO_MPS)
         est_m = max(0.0, last_stop_mark_m - v_mps * elapsed)
@@ -240,6 +367,7 @@ class BrakeCurveRecorder:
     def __init__(self, data: Optional[dict] = None) -> None:
         self._bands: dict[str, list[float]] = {b: [0.0, 0.0] for b in self.BANDS}  # [ema_a, count]
         self._braking_since: Optional[float] = None
+        self._last_mag: float = 0.0
         if data:
             self.load_dict(data)
 
@@ -259,27 +387,31 @@ class BrakeCurveRecorder:
         handle_pos: float,
         now_t: float,
     ) -> Optional[float]:
-        """Record a deceleration sample when sustained service braking is active."""
+        """Record a deceleration sample when sustained steady service braking is active."""
         brake_mag = -handle_pos
-        if brake_mag < 0.25 or v_mph < 5.0 or a_hat >= -0.12:
+        if brake_mag < 0.40 or v_mph < 5.0 or a_hat >= -0.12:
             self._braking_since = None
+            self._last_mag = 0.0
             return None
-        if self._braking_since is None:
+        # Require steady brake handle so partial-release air-brake lag does not divide
+        # residual high deceleration by a small brake_mag and spike a_max_brake upward.
+        if self._braking_since is None or abs(brake_mag - self._last_mag) > 0.10:
             self._braking_since = now_t
+            self._last_mag = brake_mag
             return None
-        # Wait >= 0.8s after brake onset so actuator build-up lag has settled
-        if (now_t - self._braking_since) < 0.8:
+        # Wait >= 1.0s at steady brake so actuator build-up/release lag has settled
+        if (now_t - self._braking_since) < 1.0:
             return None
 
         net_brake = max(0.0, -a_hat - drag)
-        est_max = _clamp(net_brake / brake_mag, 0.45, 1.80)
+        est_max = _clamp(net_brake / brake_mag, 0.45, 1.50)
         band = self._band_for(v_mph)
         ema, cnt = self._bands[band]
         if cnt <= 0.0:
             ema = est_max
         else:
-            # Fast session EMA so switching consists adapts within 1-2 brake events
-            alpha = 0.35
+            # Smooth EMA so noisy ticks cannot whip braking envelopes mid-approach
+            alpha = 0.10
             ema = alpha * est_max + (1.0 - alpha) * ema
         self._bands[band] = [ema, cnt + 1.0]
         return ema
@@ -299,10 +431,14 @@ class BrakeCurveRecorder:
         return weight * ema + (1.0 - weight) * default
 
     def effective_service_decel(self, v_mph: float, default_service: float, default_max: float) -> float:
-        """Scale nominal service deceleration proportionally to learned brake capability."""
+        """Scale nominal service deceleration proportionally to learned brake capability.
+
+        Never exceeds ``default_service`` so noisy high brake estimates cannot push
+        stopping curves to brake later than configured service deceleration.
+        """
         eff_max = self.effective_max_brake(v_mph, default_max)
         ratio = default_service / max(0.2, default_max)
-        return _clamp(eff_max * ratio, 0.35, 1.25)
+        return _clamp(min(default_service, eff_max * ratio), 0.35, 1.25)
 
     @property
     def total_samples(self) -> int:
@@ -436,6 +572,7 @@ class ATOController:
         self._plat_entered_t: Optional[float] = None
         self._plat_dist_m: float = 0.0
         self._coast_latch: bool = False
+        self._eb_active: bool = False
         self.last_decision: Optional[ATODecision] = None
 
     def reset(self) -> None:
@@ -447,6 +584,7 @@ class ATOController:
         self._plat_entered_t = None
         self._plat_dist_m = 0.0
         self._coast_latch = False
+        self._eb_active = False
         self.last_decision = None
 
     def _update_accel_estimate(self, v_mps: float, now_t: float) -> float:
@@ -489,6 +627,8 @@ class ATOController:
         stop_mark: bool = False,
         creep_forward: bool = False,
         actual_handle: Optional[float] = None,
+        caution_active: bool = False,
+        shunt_sig: bool = False,
     ) -> ATODecision:
         """Compute desired normalized handle position in [-1.0, +1.0]."""
         p = self.params
@@ -532,6 +672,47 @@ class ATOController:
             if (self.brake_curve.total_samples > 0 or self.tract_curve.total_samples > 0)
             else p
         )
+
+        # ATP Emergency Brake ('E') intervention for imminent SPAD (Red EOA) or extreme
+        # close-range stop-mark overshoot (e.g. terminus buffer stop <= 35 m).
+        # Never fires on normal distant station stop-mark approaches (> 35 m).
+        eb_a_req = 0.0
+        eb_thresh_mult = 0.98
+        eb_eoa_active = False
+        if not creep_forward and now_speed_mph > 0.5:
+            lag_m = v_mps * (p.t_delay * 0.5)
+            if red_dist_m is not None and red_dist_m >= 0.0:
+                eb_eoa_active = True
+                s_rem = max(1.0, float(red_dist_m) - max(p.stop_margin_m, 10.0) - lag_m)
+                eb_a_req = max(eb_a_req, (v_mps * v_mps) / (2.0 * s_rem))
+            elif stop_mark and stop_dist_m is not None and 0.0 <= stop_dist_m <= 35.0:
+                eb_eoa_active = True
+                eb_thresh_mult = 1.15
+                s_rem = max(1.0, float(stop_dist_m) - p.stop_mark_margin_m - lag_m)
+                eb_a_req = max(eb_a_req, (v_mps * v_mps) / (2.0 * s_rem))
+
+        if not eb_eoa_active or now_speed_mph <= 0.5:
+            self._eb_active = False
+        elif self._eb_active:
+            if eb_a_req < eff_max_brake * 0.72:
+                self._eb_active = False
+        elif v_mps >= 3.5 and eb_a_req > eff_max_brake * eb_thresh_mult:
+            self._eb_active = True
+
+        if self._eb_active:
+            self._integral = 0.0
+            self._coast_latch = False
+            dec = ATODecision(
+                handle=-1.0,
+                v_ref_mph=0.0,
+                v_env_mph=0.0,
+                a_cmd=-(eff_max_brake * 1.25),
+                a_hat=a_hat,
+                regime="eb",
+                emergency_brake=True,
+            )
+            self.last_decision = dec
+            return dec
 
         # Gentle self-correction creep targeting the OCR stop mark / signal position
         if creep_forward and red_dist_m is None:
@@ -593,13 +774,14 @@ class ATOController:
             return dec
 
         # Standstill hold at platform / red signal / explicit force_stop at 0 speed.
-        # If the brake is already applied at least as hard as hold_brake_pos (e.g. B5/6 vs B3/6),
-        # keep the current brake notch instead of repeatedly fighting to partially release while stopped.
+        # If the brake is already firmly applied (within 12% of hold_brake_pos or stronger),
+        # keep the current brake position instead of repeatedly micro-nudging while stopped.
         if (force_stop or at_plat) and now_speed_mph <= 0.5:
             self._integral = 0.0
+            hold_thresh = min(-0.35, p.hold_brake_pos + 0.12)
             hold_u = (
                 actual_handle
-                if (actual_handle is not None and actual_handle <= p.hold_brake_pos)
+                if (actual_handle is not None and actual_handle <= hold_thresh)
                 else p.hold_brake_pos
             )
             dec = ATODecision(
@@ -738,15 +920,18 @@ class ATOController:
         # Open-line cruising grace target: ride the overspeed grace window up to
         # limit + cruise_grace_mph (capped safely below overspeed_brake_margin_mph),
         # then latch into coast until speed bleeds down by coast_reengage_drop_mph.
+        # Disabled in shunt/depot/low-speed zones (< 30 mph) and caution approaches.
         open_line_cruise = (
             not on_brake_curve
             and not force_stop
             and not at_plat
             and not no_accel
+            and not caution_active
+            and not shunt_sig
             and stop_dist_m is None
             and red_dist_m is None
             and eff_limit_mph is not None
-            and eff_limit_mph >= 15.0
+            and eff_limit_mph >= 30.0
             and (v_env_mps is None or (v_ceil_mps is not None and v_ceil_mps <= v_env_mps))
         )
         if open_line_cruise and p.cruise_grace_mph > 0.0:
@@ -789,15 +974,18 @@ class ATOController:
 
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
-        # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit);
-        # coast and let running resistance bleed speed off unless on a stopping curve or in platform.
+        # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit)
+        # on open-line civil limits; tighten to 1.0 mph on caution signals, shunt signals,
+        # or low-speed depot/throat limits (<= 20 mph).
+        strict_limit = caution_active or shunt_sig or (eff_limit_mph is not None and eff_limit_mph <= 20.0)
+        eff_overspeed_margin = 1.0 if strict_limit else p.overspeed_brake_margin_mph
         within_overspeed_tol = (
             not on_brake_curve
             and not force_stop
             and not at_plat
             and eff_limit_mph is not None
             and eff_limit_mph > 0.0
-            and now_speed_mph <= (eff_limit_mph + p.overspeed_brake_margin_mph)
+            and now_speed_mph <= (eff_limit_mph + eff_overspeed_margin)
         )
 
         # Schmitt-trigger coasting latch: prevents 1-mph chatter (e.g. 98->coast->97->P4->98).

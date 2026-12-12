@@ -85,6 +85,7 @@ class CabTelemetry:
     doors_closed: bool = True
     door_state: str = "closed"  # "closed", "open_ready", "open", "close_ready", "bell"
     aws_trig: bool = False
+    aws_caution: bool = False
     monitoring: bool = True
     auto_drive: bool = False
     auto_limit: bool = True

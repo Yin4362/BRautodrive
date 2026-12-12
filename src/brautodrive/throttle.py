@@ -44,6 +44,7 @@ class AdvancedThrottleController:
         self._lock = threading.Lock()
         self.power_pos: float = 0.0  # 0.0 .. +1.0
         self.brake_pos: float = 0.0  # 0.0 .. +1.0 (magnitude of braking)
+        self.eb_active: bool = False
         self.busy: bool = False
         self.last_cmd_time: float = 0.0
         self._base_ato_params: ATOParams = ato_params or ATOParams()
@@ -113,6 +114,7 @@ class AdvancedThrottleController:
         with self._lock:
             self.power_pos = _clamp(power_pos, 0.0, 1.0)
             self.brake_pos = _clamp(brake_pos, 0.0, 1.0)
+            self.eb_active = False
             self.ato.reset()
             self.last_decision = None
 
@@ -127,12 +129,16 @@ class AdvancedThrottleController:
             if pos >= 0.05:
                 self.power_pos = self._quantize_power(pos)
                 self.brake_pos = 0.0
+                self.eb_active = False
             elif pos <= -0.05:
                 self.power_pos = 0.0
                 self.brake_pos = self._quantize_brake(-pos)
+                if pos > -0.82:
+                    self.eb_active = False
             else:
                 self.power_pos = 0.0
                 self.brake_pos = 0.0
+                self.eb_active = False
 
     def sync_from_two_handle_gauges(
         self,
@@ -151,6 +157,8 @@ class AdvancedThrottleController:
             if brake_pos is not None:
                 b = _clamp(brake_pos, 0.0, 1.0)
                 self.brake_pos = 0.0 if b < 0.05 else self._quantize_brake(b)
+                if b < 0.82:
+                    self.eb_active = False
 
     def _quantize_power(self, pos: float) -> float:
         pos = _clamp(pos, 0.0, 1.0)
@@ -167,7 +175,9 @@ class AdvancedThrottleController:
         return mag
 
     def format_handle(self) -> str:
-        """Human-readable handle label, e.g. 'P3/4', 'OFF', 'B50%', or 'P1/4+B1/3'."""
+        """Human-readable handle label, e.g. 'P3/4', 'OFF', 'B50%', 'EB', or 'P1/4+B1/3'."""
+        if self.eb_active:
+            return "EB"
         p = self.profile
         parts = []
         if self.power_pos > 0.02:
@@ -198,6 +208,8 @@ class AdvancedThrottleController:
         at_plat: bool = False,
         stop_mark: bool = False,
         creep_forward: bool = False,
+        caution_active: bool = False,
+        shunt_sig: bool = False,
     ) -> float:
         """Compute desired signed handle position in [-1.0, +1.0] via physics ATO."""
         t = time.monotonic() if now_time is None else now_time
@@ -215,6 +227,8 @@ class AdvancedThrottleController:
             stop_mark=stop_mark,
             creep_forward=creep_forward,
             actual_handle=self.handle_pos,
+            caution_active=caution_active,
+            shunt_sig=shunt_sig,
         )
         self.last_decision = dec
         return dec.handle
@@ -311,6 +325,43 @@ class AdvancedThrottleController:
             frac = min(1.0, held / max(0.001, dur))
             return _clamp(curr_b + delta * frac, 0.0, 1.0)
         return target_b
+
+    def apply_emergency_brake(
+        self,
+        engage: bool,
+        stop_ev: Optional[threading.Event] = None,
+    ) -> bool:
+        """Engage or release Emergency Brake ('E'). Returns True if keys were sent."""
+        with self._lock:
+            if self.busy:
+                return False
+            if bool(engage) == self.eb_active:
+                return False
+            self.busy = True
+            p = self.profile
+            curr_p = self.power_pos
+
+        try:
+            with self.sender.target_window():
+                if engage:
+                    # Cut traction first so the train does not keep accelerating
+                    # while holding 'E' to fill BR's [E] Emergency progress bar (~1.5s).
+                    if curr_p > 0.02:
+                        self._move_power_segment(curr_p, 0.0, stop_ev)
+                        time.sleep(0.04)
+                    self._hold("e", 1.6, stop_ev)
+                else:
+                    rel_key = p.brake_release_key if p.control_mode == "two_handle" else p.power_up_key
+                    self._tap(rel_key, 1, p.brake_delay_ms, stop_ev)
+            with self._lock:
+                self.eb_active = bool(engage)
+                self.power_pos = 0.0
+                self.brake_pos = 1.0
+            return True
+        finally:
+            with self._lock:
+                self.busy = False
+                self.last_cmd_time = time.monotonic()
 
     def apply_target_position(
         self,

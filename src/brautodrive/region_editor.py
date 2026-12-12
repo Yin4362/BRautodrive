@@ -73,6 +73,12 @@ REGION_SPECS: tuple[RegionSpec, ...] = (
     RegionSpec("throttle_gauge", "單手柄油門條 (Throttle, 選填)", "#c084fc", False, "throttle"),
     RegionSpec("brake_gauge", "雙手柄煞車條 (Brake, 選填)", "#e879f9", False, "two_handle_brake"),
     RegionSpec("power_gauge", "雙手柄動力條 (Power, 選填)", "#2dd4bf", False, "two_handle_power"),
+    RegionSpec("goa4_summary", "GoA4 結算視窗區 (Summary, 選填)", "#22d3ee", False, "goa4_panel"),
+    RegionSpec("goa4_start_btn", "GoA4 開始按鈕區 (Start Btn, 選填)", "#4ade80", False, "goa4_panel"),
+    RegionSpec("goa4_sidebar_header", "GoA4 側欄標題區 (Sidebar Hdr, 選填)", "#fb7185", False, "goa4_panel"),
+    RegionSpec("goa4_origin", "GoA4 起點車站區 (Origin, 選填)", "#fda4af", False, "goa4_panel"),
+    RegionSpec("goa4_route_cards", "GoA4 路線卡片區 (Route Cards, 選填)", "#f59e0b", False, "goa4_panel"),
+    RegionSpec("consist_stats", "列車編組資訊區 (Consist Stats, 選填)", "#a3e635", False, "goa4_panel"),
 )
 
 REGION_SPEC_MAP: dict[str, RegionSpec] = {spec.key: spec for spec in REGION_SPECS}
@@ -409,6 +415,11 @@ def evaluate_region_preview(key: str, crop_img: Image.Image, profile: RegionProf
         if mode == "ocr_clock":
             raw = ocr_img(crop_img, "0123456789:", psm=7, inv=inv_txt, **okw)
             return f"Clock: {raw!r}" if raw else "Clock: (空白)"
+
+        if mode == "goa4_panel":
+            raw = ocr_img(crop_img, psm=6, inv=True, scale=2, border=8, median_filter=False)
+            snippet = " ".join(raw.split())[:120]
+            return f"Panel: {snippet!r}" if snippet else "Panel: (空白)"
 
         raw = ocr_img(crop_img, psm=7, inv=inv_txt, **okw)
         return f"OCR: {raw!r}" if raw else "OCR: (空白)"

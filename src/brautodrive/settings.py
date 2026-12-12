@@ -32,10 +32,10 @@ class SettingSpec:
 
 
 SETTING_GROUPS: tuple[tuple[str, str], ...] = (
-    ("physics", "物理與煞車 (Physics)"),
-    ("station", "進站與微調 (Station)"),
-    ("cruise", "巡航與 PID (Cruise/PID)"),
-    ("timing", "輪詢節奏 (Timing)"),
+    ("physics", "物理與煞車"),
+    ("station", "進站與微調"),
+    ("cruise", "巡航與 PID"),
+    ("timing", "輪詢節奏"),
 )
 
 VALID_DISPLAY_MODES: tuple[str, ...] = ("classic", "etcs", "e233")

@@ -380,14 +380,14 @@ class TestThrottleFocusBatching(unittest.TestCase):
         # Region profile shift for two_handle mode leaves timetable intact and adds power_gauge
         rprofs, _ = load_region_profiles()
         rp = rprofs["sober_1080p_windowed"]
-        self.assertEqual(rp.two_handle_hud_shift_x, -42)
+        self.assertEqual(rp.two_handle_hud_shift_x, -36)
         r_comb = rp.regions_for_control_mode("combined")
         r_two = rp.regions_for_control_mode("two_handle")
-        self.assertEqual(r_two["now_speed"]["left"], r_comb["now_speed"]["left"] - 42)
-        self.assertEqual(r_two["signal"]["left"], r_comb["signal"]["left"] - 42)
+        self.assertEqual(r_two["now_speed"]["left"], r_comb["now_speed"]["left"] - 36)
+        self.assertEqual(r_two["signal"]["left"], r_comb["signal"]["left"] - 36)
         self.assertEqual(r_two["depart"]["left"], r_comb["depart"]["left"])
-        self.assertEqual(r_two["brake_gauge"]["left"], r_comb["throttle_gauge"]["left"] - 42)
-        self.assertEqual(r_two["power_gauge"]["left"], r_two["brake_gauge"]["left"] + 84)
+        self.assertEqual(r_two["brake_gauge"]["left"], r_comb["throttle_gauge"]["left"] - 40)
+        self.assertEqual(r_two["power_gauge"]["left"], r_two["brake_gauge"]["left"] + 91)
 
         # Built-in train profiles mark Class 321, Class 142/150/153, and Class 90 as two_handle
         tprofs, _ = load_train_profiles()

@@ -41,6 +41,7 @@ class StatusSnapshot:
     signal_bell_ready: bool = False
     door_prompt_seen: bool = False
     aws_trig: bool = False
+    aws_caution: bool = False
     yellow_limit: Optional[int] = None
     sig_cap: Optional[int] = None
     ato_regime: Optional[str] = None
@@ -67,6 +68,8 @@ def compute_status_badges(snap: StatusSnapshot) -> tuple[StatusBadge, ...]:
 
     if snap.aws_trig:
         badges.append(StatusBadge("aws", "AWS 觸發", "#b45309", "#fef3c7"))
+    elif snap.aws_caution:
+        badges.append(StatusBadge("aws_caution", "AWS 注意", "#a16207", "#fef08a"))
 
     if snap.creep_active:
         badges.append(StatusBadge("creep", "微調前進", "#7c3aed", "#f3e8ff"))

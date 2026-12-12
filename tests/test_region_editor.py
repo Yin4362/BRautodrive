@@ -269,6 +269,52 @@ class TestRegionValidationAndPreview(unittest.TestCase):
         self.assertIn("OCR 錯誤", res)
         self.assertIn("tesseract missing", res)
 
+    def test_goa4_regions_present_in_profiles_and_specs_and_respected_by_vision(self):
+        from brautodrive.goa4_vision import RouteScreen, detect_consist_stats, detect_screen
+        from brautodrive.profiles import GOA4_REGION_KEYS
+
+        profiles, _ = load_region_profiles()
+        for key in GOA4_REGION_KEYS:
+            self.assertIn(key, REGION_SPEC_MAP)
+        for name, prof in profiles.items():
+            for key in GOA4_REGION_KEYS:
+                self.assertIn(key, prof.regions, f"Missing {key} in profile {name}")
+
+        # Verify detect_screen respects custom goa4_start_btn outside default bottom bar
+        img = Image.new("RGB", (1000, 600), (15, 18, 22))
+        draw = ImageDraw.Draw(img)
+        # Put green pill in top-left (outside default bottom bar 0.30..0.70, 0.88..1.00)
+        draw.rectangle((40, 40, 220, 90), fill=(38, 178, 86))
+        with patch("brautodrive.goa4_vision._ocr_crop", return_value="Start Route"):
+            det_default = detect_screen(img)
+            self.assertEqual(det_default.screen, RouteScreen.NONE)
+            det_custom = detect_screen(
+                img,
+                regions={"goa4_start_btn": {"left": 20, "top": 20, "width": 240, "height": 100}},
+            )
+            self.assertEqual(det_custom.screen, RouteScreen.CONFIRM_START)
+            self.assertIsNotNone(det_custom.action_button)
+            self.assertAlmostEqual(det_custom.action_button[0], 130.0, delta=2.0)
+
+        # Verify detect_consist_stats respects custom consist_stats region
+        panel_text = (
+            "Consist Stats\n"
+            "Top Speed 125 mph\n"
+            "Acceleration 0.75 m/s2\n"
+            "Braking 1.00 m/s2\n"
+            "Length 130 m\n"
+            "Coaches 5\n"
+        )
+        with patch("brautodrive.goa4_vision._ocr_crop", return_value=panel_text) as mock_ocr:
+            stats = detect_consist_stats(
+                img,
+                regions={"consist_stats": {"left": 10, "top": 10, "width": 200, "height": 180}},
+            )
+            self.assertIsNotNone(stats)
+            self.assertEqual(stats.top_speed_mph, 125)
+            cropped = mock_ocr.call_args.args[0]
+            self.assertEqual(cropped.size, (200, 180))
+
 
 if __name__ == "__main__":
     unittest.main()

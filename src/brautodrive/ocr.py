@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .config import METERS_PER_MILE
+from .digit_templates import extract_hud_digit_map, match_speed_digits, segment_hud_digits
 from .ocr_engine import ocr_recognize, ocr_recognize_with_conf
 
 
@@ -83,7 +84,7 @@ def read_throttle_bar(img):
     for y in range(rgb.height):
         for x in range(x_start, rgb.width):
             r, g, b = px[x, y]
-            if r >= 180 and g <= 75 and b <= 75:
+            if r >= 150 and g <= 80 and b <= 80 and (r - g) >= 75 and (r - b) >= 75:
                 ys.append(y)
     if len(ys) < 6:
         return None
@@ -363,6 +364,7 @@ def has_stop_mark(img, dots=None):
     red_xs = []
     white_cnt = 0
     upper_white_cnt = 0
+    upper_black_cnt = 0
     w_x0, w_x1, w_y0, w_y1 = w, -1, h, -1
     y_x0, y_x1, y_y0, y_y1 = w, -1, h, -1
     purple_cnt = 0
@@ -370,6 +372,7 @@ def has_stop_mark(img, dots=None):
     white_wide_rows = 0
     wide_thresh = max(8, int(w * 0.22))
     upper_h = int(h * 0.85)
+    plaque_h = max(1, int(h * 0.62))
 
     for y in range(h):
         run = 0
@@ -379,6 +382,8 @@ def has_stop_mark(img, dots=None):
             # Buffer stop uses vivid pure red (e.g. RGB(176, 0, 0)), distinct from pastel red signal (210, 97, 97)
             if r >= 145 and g <= 45 and b <= 45 and r - g >= 110:
                 red_xs.append(x)
+            if y < plaque_h and r <= 28 and g <= 28 and b <= 28:
+                upper_black_cnt += 1
             if r >= 175 and g >= 175 and b >= 175 and (max(r, g, b) - min(r, g, b)) <= 25:
                 white_cnt += 1
                 if y < upper_h:
@@ -460,6 +465,15 @@ def has_stop_mark(img, dots=None):
             and (w_y1 - w_y0 + 1) >= max(12, int(h * 0.22))
         ):
             return True
+        # 5. Black-background car stop plaque with white digits (e.g. '1-6', '5-6', '6' Car Stop)
+        if (
+            y_dots == 0
+            and upper_black_cnt >= max(80, int(w * plaque_h * 0.16))
+            and upper_white_cnt >= 16
+            and (w_x1 - w_x0 + 1) >= max(6, int(w * 0.10))
+            and (w_y1 - w_y0 + 1) >= max(6, int(h * 0.10))
+        ):
+            return True
 
     return False
 
@@ -524,21 +538,31 @@ def parse_signal_distance(txt, allow_plain_meters=False):
     s = " ".join(txt.lower().replace(",", ".").replace("。", ".").split()).strip()
     if not s or s in {"--", "-", "ee", "na", "n/a", "none", "null"}:
         return None, None, None
-    # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi', 'ind.3lmi')
+    # Handle OCR merging 'in' with digits (e.g. 'in0.15mi', '.in0.18mi', 'in l.5mi', 'ind.3lmi', 'ind0.25mi', 'indO.27mi', 'ind014mi1', 'inl40m', 'inIm')
+    s = re.sub(r"in\s*[do]\s*[0o]\.(\d+)", r"in 0.\1", s)
+    s = re.sub(r"in\s*[do]\s*(0\.\d+)", r"in \1", s)
     s = re.sub(r"in\s*[do]\.(\d)", r"in 0.\1", s)
+    s = re.sub(r"in\s*[do]?\s*0(\d{2})\s*m[il1|]", r"in 0.\1 mi", s)
     s = re.sub(r"in\s*[li|](\.\d+)", r"in 1\1", s)
+    s = re.sub(r"in\s*[li|](\d+(?:\.\d+)?\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", r"in 1\1", s)
+    s = re.sub(r"in\s*[li|]o\s*m(?![a-z])", "in 10 m", s)
+    s = re.sub(r"in\s*[li|]\s*m(?![a-z])", "in 1 m", s)
     s = re.sub(r"in(?=\d)", "in ", s)
-    # Normalize 'l'/'|' misread for '1' inside decimal/number before distance units (e.g. '0.3lmi' -> '0.31mi')
-    s = re.sub(r"(?<=\d)[l|](?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b)))", "1", s)
-    s = re.sub(r"(?<=\.)[l|](?=\d|\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", "1", s)
+    # Normalize 'l'/'|'/upper-'I' misread for '1' inside decimal/number before distance units (e.g. '0.3lmi', '0.4Imi')
+    s = re.sub(r"(?<=\d)[li|](?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b)))", "1", s)
+    s = re.sub(r"(?<=\.)[li|](?=\d|\s*(?:m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b))", "1", s)
     # Normalize 'o' misread for '0' adjacent to digits, decimal point, or distance units (e.g. 'Om' -> '0m', '1Om' -> '10m', 'O.02mi' -> '0.02mi')
-    s = re.sub(r"(?<![a-z])o(?=\s*(?:\.\d|\d|m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))", "0", s)
-    s = re.sub(r"(?<=\d)o(?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|yds?\b|yards?\b|ft\b))|\b)", "0", s)
+    s = re.sub(r"(?<![a-z])o(?=\s*(?:\.\d|\d|m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b))", "0", s)
+    s = re.sub(r"(?<=\d)o(?=\d|\.|(?:\s*(?:m(?![a-z])|mi\b|miles?\b|m[lt1|]\b|yds?\b|yards?\b|ft\b))|\b)", "0", s)
     # Normalize leading-dot decimals (e.g. '.05 mi' -> '0.05 mi')
     s = re.sub(r"(?<![0-9a-z])\.(\d+)", r"0.\1", s)
-    # Common OCR slips on units: 'rn' -> 'm', 'ml'/'m1'/'m|' -> 'mi'
+    # Common OCR slips on units: 'rn' -> 'm', 'ml'/'m1'/'m|'/'mt'/'mi1' -> 'mi'
     s = re.sub(r"(\d+(?:\.\d+)?)\s*rn(?![a-z])", r"\1 m", s)
-    s = re.sub(r"(\d+(?:\.\d+)?)\s*m[l1|](?![a-z])", r"\1 mi", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*mi[1l|](?![a-z])", r"\1 mi", s)
+    s = re.sub(r"(\d+(?:\.\d+)?)\s*m[l1|t](?![a-z])", r"\1 mi", s)
+    # British Railway NEVER displays decimal meters (meters are always integers, e.g. '140m');
+    # a decimal distance followed by 'm' (e.g. '0.46m', '0.08m', '1.25m') is ALWAYS truncated 'mi'!
+    s = re.sub(r"(?<![a-z0-9.])(\d+\.\d+)\s*m(?![a-z])", r"\1 mi", s)
 
     m_yd = re.search(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:yards?|yds?)(?![a-z])", s)
     if m_yd:
@@ -739,11 +763,35 @@ def ocr_speed_digits(
     """
     if _is_blank_crop(img):
         return None, ""
+    if inv:
+        t_val, t_raw, _ = match_speed_digits(
+            img,
+            min_val=min_val,
+            max_val=max_val,
+            multiples_of_5=multiples_of_5,
+        )
+        if t_val is not None:
+            return t_val, t_raw
     first_raw = ""
     votes: dict[int, int] = {}
     raw_by_val: dict[int, str] = {}
     digit_spans = _find_digit_spans(img) if inv else []
-    min_digits = min(len(digit_spans), 3) if inv else 0
+    seg_cnt = 0
+    if inv:
+        norm_map, _ = extract_hud_digit_map(img)
+        seg_patches = segment_hud_digits(norm_map)
+        seg_cnt = len(seg_patches)
+        # Wide merged pair (e.g. touching '15' with w=14, h=14) counts as >= 2 digits
+        if norm_map is not None and seg_patches:
+            ys = np.where(norm_map.max(axis=1) >= 0.35)[0]
+            gh = (int(ys[-1]) - int(ys[0]) + 1) if len(ys) >= 4 else 0
+            if gh > 0:
+                est_cnt = 0
+                for sx0, sx1, _ in seg_patches:
+                    sw = sx1 - sx0
+                    est_cnt += 2 if (sw >= max(10, int(gh * 0.88))) else 1
+                seg_cnt = max(seg_cnt, est_cnt)
+    min_digits = min(max(len(digit_spans), seg_cnt), 3) if inv else 0
 
     def _record(raw: str):
         nonlocal first_raw

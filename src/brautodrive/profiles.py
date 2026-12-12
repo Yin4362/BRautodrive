@@ -71,6 +71,15 @@ CENTER_HUD_REGION_KEYS: tuple[str, ...] = (
     "throttle_gauge",
 )
 
+GOA4_REGION_KEYS: tuple[str, ...] = (
+    "goa4_summary",
+    "goa4_start_btn",
+    "goa4_sidebar_header",
+    "goa4_origin",
+    "goa4_route_cards",
+    "consist_stats",
+)
+
 
 @dataclass
 class RegionProfile:
@@ -273,15 +282,13 @@ def load_region_profiles(path: Optional[str] = None) -> tuple[dict[str, RegionPr
         pass
 
     if not profiles:
-        from .config import RAW_REGIONS
-
-        profiles["win_4k"] = RegionProfile(
-            name="win_4k",
-            description="Windows 4K fallback",
-            reference_size=(3840, 2160),
-            regions={k: _box_from_xyxy(list(v)) for k, v in RAW_REGIONS.items()},
+        profiles["default"] = RegionProfile(
+            name="default",
+            description="Empty fallback (configure in Region Editor)",
+            reference_size=(1920, 1080),
+            regions={},
         )
-        default_name = "win_4k"
+        default_name = "default"
 
     if default_name not in profiles:
         default_name = next(iter(profiles))

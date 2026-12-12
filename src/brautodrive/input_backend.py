@@ -1680,6 +1680,12 @@ class XdotoolKeySender(KeySender):
     def __init__(self, display: Optional[str] = None, window_id: Optional[str] = None) -> None:
         self.display = display or os.environ.get("BRAUTODRIVE_X11_DISPLAY")
         self.window_id = window_id or os.environ.get("BRAUTODRIVE_X11_WINDOW")
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def target_window(self) -> Iterator[None]:
+        with self._lock:
+            yield
 
     def _run(self, action: str, key: str) -> None:
         cmd = ["xdotool", action]
@@ -1692,10 +1698,12 @@ class XdotoolKeySender(KeySender):
         subprocess.run(cmd, env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def key_down(self, key: str) -> None:
-        self._run("keydown", key)
+        with self._lock:
+            self._run("keydown", key)
 
     def key_up(self, key: str) -> None:
-        self._run("keyup", key)
+        with self._lock:
+            self._run("keyup", key)
 
 
 class NullKeySender(KeySender):

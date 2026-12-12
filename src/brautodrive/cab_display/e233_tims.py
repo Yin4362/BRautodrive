@@ -516,6 +516,8 @@ class E233TIMSPanel(tk.Frame):
                 bg="#ef4444" if self._pulse_phase else "#7f1d1d",
                 fg="#ffffff",
             )
+        elif tel.aws_caution:
+            self.vlamps["aws"].config(bg="#eab308", fg="#111827")
         else:
             self.vlamps["aws"].config(bg=BG_LAMP_OFF, fg="#6b7280")
 

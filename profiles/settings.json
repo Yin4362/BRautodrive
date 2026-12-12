@@ -30,18 +30,17 @@
   "read_interval": 0.25,
   "speed_limit_read_interval": 0.08,
   "display_mode": "classic",
-  "window_alpha": 0.83,
+  "window_alpha": 0.89,
   "goa_mode": "GoA3",
   "ato_start_hotkey": "LAlt+RAlt",
   "goa4": {
     "policy": "coins_per_min",
     "service_types": [
-      "Intercity"
+      "Shuttle"
     ],
     "allowed_destinations": [
-      "Cuffley",
-      "Pencarn",
-      "Avonhill"
+      "Fayre",
+      "Brynmouth"
     ],
     "excluded_destinations": [],
     "spread_mode": false,
@@ -57,8 +56,8 @@
     "hud_missing_grace_sec": 1.2,
     "hud_ready_timeout_sec": 15.0
   },
-  "capture_backend": "roblox",
-  "input_backend": "win32_sendinput",
+  "capture_backend": "auto",
+  "input_backend": "xdotool",
   "pointer_backend": "auto",
   "target_window": "",
   "auto_focus": true,

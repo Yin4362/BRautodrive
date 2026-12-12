@@ -1,25 +1,8 @@
-"""Configuration constants and screen capture regions for BRautodrive.
+"""Configuration constants for BRautodrive.
 
-Note: Default REGIONS coordinates are calibrated for 3840x2160 (4K) resolution.
+Screen capture regions are defined in ``profiles/regions.json`` and edited via
+the Region Editor (see :mod:`brautodrive.profiles`).
 """
-
-RAW_REGIONS = {
-    "depart": (552, 1949, 638, 1974),
-    "expt_depart": (853, 2005, 1001, 2027),
-    "target_hm": (884, 1966, 1005, 2000),
-    "current_hms": (893, 2106, 1001, 2132),
-    "remindUI": (1761, 58, 2073, 135),
-    "now_speed": (97, 2080, 147, 2109),
-    "speed_limit": (97, 2113, 142, 2136),
-    "arrsta": (551, 2100, 685, 2133),
-    "signal": (243, 1930, 383, 2094),
-    "distance": (243, 2113, 368, 2139),
-}
-
-REGIONS = {
-    k: {"left": x1, "top": y1, "width": x2 - x1, "height": y2 - y1}
-    for k, (x1, y1, x2, y2) in RAW_REGIONS.items()
-}
 
 # Window dimensions
 WIN_W, WIN_H = 880, 580

@@ -17,30 +17,30 @@
       "a_max_brake": 1.2,
       "brake_curve": {
         "low": {
-          "a_max": 0.9039,
-          "samples": 277
+          "a_max": 1.5212,
+          "samples": 390
         },
         "mid": {
-          "a_max": 0.9889,
-          "samples": 300
+          "a_max": 1.4224,
+          "samples": 406
         },
         "high": {
-          "a_max": 1.0438,
-          "samples": 308
+          "a_max": 0.9417,
+          "samples": 351
         }
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.8219,
-          "samples": 437
+          "a_max": 0.7455,
+          "samples": 694
         },
         "mid": {
-          "a_max": 0.7365,
-          "samples": 575
+          "a_max": 0.4995,
+          "samples": 808
         },
         "high": {
-          "a_max": 0.6958,
-          "samples": 601
+          "a_max": 0.4309,
+          "samples": 710
         }
       }
     },
@@ -120,12 +120,12 @@
       "a_max_brake": 1.0,
       "brake_curve": {
         "low": {
-          "a_max": 1.2232,
-          "samples": 220
+          "a_max": 0.9884,
+          "samples": 389
         },
         "mid": {
-          "a_max": 1.3715,
-          "samples": 200
+          "a_max": 1.0501,
+          "samples": 337
         },
         "high": {
           "a_max": 0.9966,
@@ -134,16 +134,16 @@
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.7471,
-          "samples": 399
+          "a_max": 0.7659,
+          "samples": 625
         },
         "mid": {
-          "a_max": 0.5908,
-          "samples": 475
+          "a_max": 0.4853,
+          "samples": 750
         },
         "high": {
-          "a_max": 0.3678,
-          "samples": 24
+          "a_max": 0.491,
+          "samples": 35
         }
       }
     },
@@ -231,30 +231,30 @@
       "brake_delay_ms": 50,
       "brake_curve": {
         "low": {
-          "a_max": 1.1468,
-          "samples": 115
+          "a_max": 0.7832,
+          "samples": 661
         },
         "mid": {
-          "a_max": 0.8535,
-          "samples": 140
+          "a_max": 0.8082,
+          "samples": 599
         },
         "high": {
-          "a_max": 0.7614,
-          "samples": 81
+          "a_max": 0.6544,
+          "samples": 278
         }
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.7207,
-          "samples": 213
+          "a_max": 0.7271,
+          "samples": 970
         },
         "mid": {
-          "a_max": 0.4937,
-          "samples": 284
+          "a_max": 0.7738,
+          "samples": 1067
         },
         "high": {
-          "a_max": 0.6666,
-          "samples": 205
+          "a_max": 0.8048,
+          "samples": 575
         }
       }
     }

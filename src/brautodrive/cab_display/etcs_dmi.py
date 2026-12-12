@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 import tkinter as tk
+import unicodedata
 from typing import Optional
 
 from PIL import Image, ImageDraw, ImageTk
@@ -51,6 +53,31 @@ def _tk_arc_angles(start_deg: float, end_deg: float) -> tuple[float, float]:
     tk_start = 90.0 - end_deg
     extent = max(0.0, end_deg - start_deg)
     return tk_start, extent
+
+
+def _compact_dmi_log(line: str, max_cols: int = 38) -> str:
+    """Format a status log line to fit cleanly inside ETCS DMI Area E without mid-number clipping."""
+    s = line.strip()
+    m = re.match(
+        r"^(\[\d{2}:\d{2}:\d{2}\])\s+進階油門（[^）]+）\s*(\[[^\]]+\])：現速\s*(\S+)\s*->\s*目標\s*(\S+)，手柄調整至\s*(\S+)",
+        s,
+    )
+    if m:
+        s = f"{m.group(1)} {m.group(2)} {m.group(3)}→{m.group(4)} {m.group(5)}"
+    else:
+        s = re.sub(r"偵測到 Cancel AWS（[^）]*），已按 Q 鍵", "Cancel AWS -> Q", s)
+
+    cols = 0
+    out: list[str] = []
+    for ch in s:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cols + w > max_cols:
+            if out:
+                out[-1] = "…"
+            break
+        out.append(ch)
+        cols += w
+    return "".join(out)
 
 
 class ETCSDMIPanel(tk.Frame):
@@ -538,6 +565,8 @@ class ETCSDMIPanel(tk.Frame):
                 bg=ETCS_YELLOW if self._pulse_phase else "#78350f",
                 fg=ETCS_BLACK if self._pulse_phase else ETCS_YELLOW,
             )
+        elif tel.aws_caution:
+            self.c_cells["aws"].config(bg=ETCS_YELLOW, fg=ETCS_BLACK)
         else:
             self.c_cells["aws"].config(bg=ETCS_DARK_BLUE, fg=ETCS_DARK_GREY)
 
@@ -553,7 +582,11 @@ class ETCSDMIPanel(tk.Frame):
         self.c_cells["door"].config(fg="#4ade80" if tel.doors_closed else "#38bdf8")
         self.c_cells["plat"].config(fg="#38bdf8" if tel.at_plat else ETCS_DARK_GREY)
         self.c_cells["stop"].config(fg=ETCS_ORANGE if tel.stop_mark else ETCS_DARK_GREY)
-        self.c_cells["notch"].config(text=tel.handle_label[:5] if tel.handle_label else "--")
+        self.c_cells["notch"].config(
+            text=tel.handle_label[:5] if tel.handle_label else "--",
+            bg=ETCS_RED if tel.handle_label == "EB" else ETCS_DARK_BLUE,
+            fg="#ffffff" if tel.handle_label == "EB" else ETCS_WHITE,
+        )
 
         # Area D next stop
         if tel.at_plat:
@@ -568,13 +601,19 @@ class ETCSDMIPanel(tk.Frame):
         logs = tel.recent_logs[-3:]
         padded = list(reversed(logs)) + [""] * (3 - len(logs))
         for lbl, line in zip(self.e_lines, padded):
-            lbl.config(text=line[:48])
+            lbl.config(text=_compact_dmi_log(line))
 
         # Area G timetable & accel
         self.g_time_lbl.config(text=f"{tel.depart_hm}  {tel.current_hms}")
         self.g_accel_lbl.config(text=f"a: {tel.a_hat_mps2:+.2f} m/s²")
-        self.g_hdl_lbl.config(text=tel.handle_label)
-        self.g_reg_lbl.config(text=tel.regime.upper())
+        self.g_hdl_lbl.config(
+            text=tel.handle_label,
+            fg=ETCS_RED if tel.handle_label == "EB" else ETCS_WHITE,
+        )
+        self.g_reg_lbl.config(
+            text=tel.regime.upper(),
+            fg=ETCS_RED if tel.regime == "eb" else "#38bdf8",
+        )
 
         # Area F soft-keys
         self.f_btns["ato"].config(

@@ -68,7 +68,7 @@
           992
         ],
         "distance": [
-          813,
+          821,
           1015,
           886,
           1035
@@ -90,9 +90,45 @@
           920,
           1145,
           1035
+        ],
+        "goa4_summary": [
+          192,
+          157,
+          1728,
+          920
+        ],
+        "goa4_start_btn": [
+          576,
+          920,
+          1344,
+          1046
+        ],
+        "goa4_sidebar_header": [
+          0,
+          84,
+          384,
+          251
+        ],
+        "goa4_origin": [
+          0,
+          42,
+          384,
+          146
+        ],
+        "goa4_route_cards": [
+          10,
+          152,
+          317,
+          920
+        ],
+        "consist_stats": [
+          1642,
+          89,
+          1905,
+          439
         ]
       },
-      "two_handle_hud_shift_x": -42
+      "two_handle_hud_shift_x": -36
     },
     "win_4k": {
       "description": "Windows 3840x2160 (4K) legacy layout",
@@ -164,6 +200,42 @@
           2113,
           368,
           2139
+        ],
+        "goa4_summary": [
+          384,
+          324,
+          3456,
+          1901
+        ],
+        "goa4_start_btn": [
+          1152,
+          1901,
+          2688,
+          2160
+        ],
+        "goa4_sidebar_header": [
+          0,
+          173,
+          768,
+          518
+        ],
+        "goa4_origin": [
+          0,
+          86,
+          768,
+          302
+        ],
+        "goa4_route_cards": [
+          19,
+          313,
+          634,
+          1901
+        ],
+        "consist_stats": [
+          3283,
+          184,
+          3809,
+          907
         ]
       }
     },
@@ -233,9 +305,9 @@
           1033
         ],
         "distance": [
-          821,
+          823,
           1050,
-          889,
+          886,
           1065
         ],
         "brake_gauge": [
@@ -255,9 +327,45 @@
           956,
           1106,
           1065
+        ],
+        "goa4_summary": [
+          192,
+          162,
+          1728,
+          950
+        ],
+        "goa4_start_btn": [
+          576,
+          950,
+          1344,
+          1080
+        ],
+        "goa4_sidebar_header": [
+          0,
+          86,
+          384,
+          259
+        ],
+        "goa4_origin": [
+          0,
+          43,
+          384,
+          151
+        ],
+        "goa4_route_cards": [
+          10,
+          157,
+          317,
+          950
+        ],
+        "consist_stats": [
+          1642,
+          92,
+          1905,
+          454
         ]
       },
-      "two_handle_hud_shift_x": -42
+      "two_handle_hud_shift_x": -36
     }
   }
 }

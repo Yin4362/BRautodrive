@@ -246,16 +246,21 @@ def select_route_card(
         return None, f"no {stage} cards matched ({fail_reason}); filter_fallback=stop"
 
     # Progressive relaxation in reverse priority order:
-    # 1. spread_mode -> 2. duration/stops -> 3. allowed_destinations -> 4. service_types -> 5. first card
+    # 1. spread_mode -> 2. duration/stops -> 3. service_types (keep allowed_destinations)
+    # -> 4. allowed_destinations -> 5. both -> 6. first card
     relax_steps: tuple[tuple[str, dict[str, bool]], ...] = (
         ("relaxed spread_mode", {"use_spread": False}),
         ("relaxed duration/stops", {"use_spread": False, "use_dur_stops": False}),
+        (
+            "relaxed service_types",
+            {"use_spread": False, "use_dur_stops": False, "use_service": False},
+        ),
         (
             "relaxed allowed_destinations",
             {"use_spread": False, "use_dur_stops": False, "use_allowed": False},
         ),
         (
-            "relaxed service_types",
+            "relaxed service_types and allowed_destinations",
             {"use_spread": False, "use_dur_stops": False, "use_allowed": False, "use_service": False},
         ),
     )
@@ -392,8 +397,21 @@ class GoA4Controller:
         self.visit_counts[canonical] = self.visit_counts.get(canonical, 0) + 1
         self.visit_order.append(canonical)
 
-    def _poll_consist_stats(self, frame: Image.Image) -> tuple[Optional[ConsistStats], Optional[str]]:
-        stats = self._consist_detector(frame)
+    @staticmethod
+    def _call_detector(fn, frame: Image.Image, regions: Optional[dict[str, dict[str, int]]]):
+        if regions is not None:
+            try:
+                return fn(frame, regions=regions)
+            except TypeError:
+                pass
+        return fn(frame)
+
+    def _poll_consist_stats(
+        self,
+        frame: Image.Image,
+        regions: Optional[dict[str, dict[str, int]]] = None,
+    ) -> tuple[Optional[ConsistStats], Optional[str]]:
+        stats = self._call_detector(self._consist_detector, frame, regions)
         if stats is None or stats == self._last_consist_stats:
             return None, None
         self._last_consist_stats = stats
@@ -566,6 +584,7 @@ class GoA4Controller:
         now: float,
         *,
         active: bool = False,
+        regions: Optional[dict[str, dict[str, int]]] = None,
     ) -> GoA4Action:
         """Advance the GoA4 controller by one monitor tick.
 
@@ -599,14 +618,14 @@ class GoA4Controller:
         self._last_poll_at = now
 
         # 2. Always check what is currently on screen
-        det = self._detector(frame)
+        det = self._call_detector(self._detector, frame, regions)
 
         if det.screen == RouteScreen.NONE:
             if self.state == STATE_WAIT_HUD_READY:
                 self._wait_hud_screen_cleared = True
                 return self._step_wait_hud_ready_no_screen(hud_visible, now)
 
-            stats, stats_msg = (None, None) if hud_visible else self._poll_consist_stats(frame)
+            stats, stats_msg = (None, None) if hud_visible else self._poll_consist_stats(frame, regions=regions)
             if self.state != STATE_IDLE:
                 if (
                     hud_visible

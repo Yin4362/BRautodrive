@@ -12,6 +12,7 @@ from brautodrive.pointer_backend import (
     get_pointer_sender,
     map_desktop_to_abs,
     map_frame_to_desktop,
+    map_frame_to_x11,
 )
 
 
@@ -172,15 +173,29 @@ class TestPointerBackend(unittest.TestCase):
             sender.close()
             fake_ui.close.assert_called_once()
 
+    def test_map_frame_to_x11_handles_titlebar_borders_identity_and_scaling(self) -> None:
+        # Decorated Xwayland window (1920x1046 frame with 30px top titlebar -> 1920x1016 X11 display)
+        self.assertEqual(map_frame_to_x11(960, 650, (1920, 1046), (1920, 1016)), (960, 620))
+        # Click inside titlebar clamps to y=0
+        self.assertEqual(map_frame_to_x11(960, 10, (1920, 1046), (1920, 1016)), (960, 0))
+        # Thin 1px side/bottom borders + 31px top titlebar
+        self.assertEqual(map_frame_to_x11(961, 651, (1922, 1048), (1920, 1016)), (960, 620))
+        # Undecorated 1:1 match
+        self.assertEqual(map_frame_to_x11(960, 620, (1920, 1016), (1920, 1016)), (960, 620))
+        # Scaled capture (e.g. gamescope output scaling)
+        self.assertEqual(map_frame_to_x11(1280, 720, (2560, 1440), (1920, 1080)), (960, 540))
+        # Unavailable target size falls back to frame-clamped coords
+        self.assertEqual(map_frame_to_x11(960, 650, (1920, 1046), None), (960, 650))
+
     def test_xdotool_pointer_sender_click_and_scroll(self) -> None:
-        sender = XdotoolPointerSender(display=":1", window_id="12345")
+        sender = XdotoolPointerSender(display=":1", window_id="12345", target_size_provider=lambda: (1920, 1046))
         completed = MagicMock(returncode=0)
         with patch("brautodrive.pointer_backend.subprocess.run", return_value=completed) as mock_run:
             self.assertTrue(sender.click(100, 200, (1920, 1046), hold=0.0))
             self.assertEqual(mock_run.call_count, 2)
             move_cmd = mock_run.call_args_list[0].args[0]
             click_cmd = mock_run.call_args_list[1].args[0]
-            self.assertEqual(move_cmd[:4], ["xdotool", "mousemove", "--window", "12345"])
+            self.assertEqual(move_cmd, ["xdotool", "mousemove", "--window", "12345", "100", "200"])
             self.assertEqual(click_cmd, ["xdotool", "click", "--window", "12345", "1"])
             self.assertEqual(mock_run.call_args_list[0].kwargs["env"]["DISPLAY"], ":1")
 
@@ -190,6 +205,37 @@ class TestPointerBackend(unittest.TestCase):
             self.assertIn("5", scroll_cmd)
             self.assertIn("--repeat", scroll_cmd)
             self.assertIn("3", scroll_cmd)
+
+    def test_xdotool_pointer_sender_subtracts_titlebar_from_display_geometry(self) -> None:
+        sender = XdotoolPointerSender(display=":1")
+
+        def fake_run(cmd, **_kwargs):
+            if cmd == ["xdotool", "getdisplaygeometry"]:
+                return MagicMock(returncode=0, stdout="1920 1016\n")
+            return MagicMock(returncode=0, stdout="")
+
+        with patch("brautodrive.pointer_backend.subprocess.run", side_effect=fake_run) as mock_run:
+            self.assertTrue(sender.click(960, 650, (1920, 1046), hold=0.0))
+            cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertEqual(
+                cmds,
+                [
+                    ["xdotool", "getdisplaygeometry"],
+                    ["xdotool", "mousemove", "960", "620"],
+                    ["xdotool", "click", "1"],
+                ],
+            )
+            # Second call reuses cached display geometry without re-querying xdotool
+            mock_run.reset_mock()
+            self.assertTrue(sender.click(100, 230, (1920, 1046), hold=0.0))
+            cmds2 = [c.args[0] for c in mock_run.call_args_list]
+            self.assertEqual(
+                cmds2,
+                [
+                    ["xdotool", "mousemove", "100", "200"],
+                    ["xdotool", "click", "1"],
+                ],
+            )
 
     def test_win32_pointer_sender_click_and_scroll(self) -> None:
         recorded_inputs = []

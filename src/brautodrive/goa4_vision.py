@@ -97,6 +97,27 @@ def _crop_frac(
     return img.crop((x1, y1, x2, y2)), (x1, y1)
 
 
+def _crop_region_or_frac(
+    img: Image.Image,
+    regions: Optional[dict[str, dict[str, int]]],
+    key: str,
+    x1f: float,
+    y1f: float,
+    x2f: float,
+    y2f: float,
+) -> tuple[Image.Image, tuple[int, int]]:
+    """Crop ``img`` using configured ``regions[key]`` when present, else fractional fallback."""
+    if regions and key in regions:
+        box = regions[key]
+        w, h = img.size
+        x1 = max(0, min(w - 1, int(box["left"])))
+        y1 = max(0, min(h - 1, int(box["top"])))
+        x2 = max(x1 + 1, min(w, x1 + int(box["width"])))
+        y2 = max(y1 + 1, min(h, y1 + int(box["height"])))
+        return img.crop((x1, y1, x2, y2)), (x1, y1)
+    return _crop_frac(img, x1f, y1f, x2f, y2f)
+
+
 def _ocr_crop(
     img: Image.Image,
     *,
@@ -280,7 +301,9 @@ def parse_card_text(
     m_mins_range = re.search(r"(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*mins?\b", body, re.IGNORECASE)
     if m_mins_range:
         a, b = int(m_mins_range.group(1)), int(m_mins_range.group(2))
-        mins_min, mins_max = (a, b) if a <= b else (b, a)
+        # If the right side is smaller than the left (e.g. OCR clipped '31 - 31' -> '31 - 3'),
+        # treat the right bound as truncated rather than collapsing mins_min down to 3.
+        mins_min, mins_max = (a, b) if a <= b else (a, a)
         coins_source = body[: m_mins_range.start()] + " " + body[m_mins_range.end() :]
     else:
         m_mins_single = re.search(r"(\d{1,3})\s*mins?\b", body, re.IGNORECASE)
@@ -295,7 +318,7 @@ def parse_card_text(
     m_coins_range = re.search(r"(\d{2,4})\s*[-–—]\s*(\d{2,4})", coins_source)
     if m_coins_range:
         a, b = int(m_coins_range.group(1)), int(m_coins_range.group(2))
-        coins_min, coins_max = (a, b) if a <= b else (b, a)
+        coins_min, coins_max = (a, b) if a <= b else (a, a)
     else:
         m_coins_single = re.search(r"\b(\d{2,4})\b", coins_source)
         if m_coins_single:
@@ -468,7 +491,7 @@ def _classify_badges(card_img: Image.Image) -> tuple[str, ...]:
     max_dim = max(min_dim + 4, int(card_h * 0.42))
 
     yellow_mask = (r >= 165) & (g >= 130) & (b <= 115) & ((r - b) >= 60)
-    purple_mask = (r >= 115) & (b >= 155) & (g <= 135) & ((b - g) >= 35)
+    purple_mask = (r >= 115) & (b >= 155) & (g <= 170) & ((b - g) >= 35)
     blue_mask = (b >= 140) & (g >= 85) & (r <= 110) & ((b - r) >= 45)
     max_c = np.maximum(np.maximum(r, g), b)
     min_c = np.minimum(np.minimum(r, g), b)
@@ -587,18 +610,22 @@ def _segment_cards_by_borders(
     return boxes
 
 
-def _segment_cards(frame: Image.Image, header_bottom_y: int) -> list[tuple[int, int, int, int]]:
+def _segment_cards(
+    frame: Image.Image,
+    header_bottom_y: int,
+    regions: Optional[dict[str, dict[str, int]]] = None,
+) -> list[tuple[int, int, int, int]]:
     """Segment dark rounded route cards vertically inside the left sidebar."""
     w, h = frame.size
     y1f = max(0.08, min(0.80, header_bottom_y / max(1, h)))
-    region, (ox, oy) = _crop_frac(frame, 0.005, y1f, 0.150, 0.88)
+    region, (ox, oy) = _crop_region_or_frac(frame, regions, "goa4_route_cards", 0.005, y1f, 0.150, 0.88)
 
     border_boxes = _segment_cards_by_borders(region, ox, oy, h)
     if border_boxes:
         return border_boxes
 
     # Fallback: contrast-blob segmentation (for borderless synthetic cards)
-    region_fb, (ox_fb, oy_fb) = _crop_frac(frame, 0.004, y1f, 0.165, 0.88)
+    region_fb, (ox_fb, oy_fb) = _crop_region_or_frac(frame, regions, "goa4_route_cards", 0.004, y1f, 0.165, 0.88)
     gray = np.asarray(ImageOps.grayscale(region_fb), dtype=np.float32)
     if gray.size == 0:
         return []
@@ -735,7 +762,11 @@ def _parse_card_from_frame(
     )
 
 
-def _extract_origin_station(frame: Image.Image, header_text: str) -> Optional[str]:
+def _extract_origin_station(
+    frame: Image.Image,
+    header_text: str,
+    regions: Optional[dict[str, dict[str, int]]] = None,
+) -> Optional[str]:
     """Parse ``From <Station>`` from the top-left header pill."""
     for candidate in (header_text,):
         m = re.search(r"\bfrom\s+([A-Za-z][A-Za-z0-9\s'&-]{1,36})", candidate, re.IGNORECASE)
@@ -743,7 +774,7 @@ def _extract_origin_station(frame: Image.Image, header_text: str) -> Optional[st
             line = m.group(1).splitlines()[0].strip()
             if line:
                 return line
-    origin_crop, _ = _crop_frac(frame, 0.00, 0.04, 0.20, 0.14)
+    origin_crop, _ = _crop_region_or_frac(frame, regions, "goa4_origin", 0.00, 0.04, 0.20, 0.14)
     origin_txt = _ocr_crop(origin_crop, psm=6, invert=True, scale=2)
     m = re.search(r"\bfrom\s+([A-Za-z][A-Za-z0-9\s'&-]{1,36})", origin_txt, re.IGNORECASE)
     if m:
@@ -758,7 +789,10 @@ def _extract_origin_station(frame: Image.Image, header_text: str) -> Optional[st
 # ---------------------------------------------------------------------------
 
 
-def detect_screen(frame: Image.Image) -> ScreenDetection:
+def detect_screen(
+    frame: Image.Image,
+    regions: Optional[dict[str, dict[str, int]]] = None,
+) -> ScreenDetection:
     """Detect active British Railway end-of-route / route-selection screen from a full frame."""
     if frame is None or frame.width < 64 or frame.height < 64:
         return ScreenDetection(screen=RouteScreen.NONE)
@@ -767,7 +801,7 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
     w, h = rgb.size
 
     # 1. ROUTE_COMPLETED: green pill stacked above red pill in center zone
-    center_crop, center_off = _crop_frac(rgb, 0.10, 0.15, 0.90, 0.88)
+    center_crop, center_off = _crop_region_or_frac(rgb, regions, "goa4_summary", 0.10, 0.15, 0.90, 0.88)
     center_arr = np.asarray(center_crop, dtype=np.int16)
     min_w = max(40, int(w * 0.08))
     max_w = int(w * 0.75)
@@ -812,7 +846,7 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
                 )
 
     # 2. CONFIRM_START: green "Start Route" pill in bottom bar
-    bot_crop, bot_off = _crop_frac(rgb, 0.30, 0.88, 0.70, 1.00)
+    bot_crop, bot_off = _crop_region_or_frac(rgb, regions, "goa4_start_btn", 0.30, 0.88, 0.70, 1.00)
     bot_arr = np.asarray(bot_crop, dtype=np.int16)
     bot_green = _find_color_pill(
         bot_arr,
@@ -832,7 +866,7 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
             )
 
     # 3. CHOOSE_DESTINATION / CHOOSE_PATTERN: left sidebar header OCR + card segmentation
-    hdr_crop, (_, hdr_y1) = _crop_frac(rgb, 0.00, 0.08, 0.20, 0.24)
+    hdr_crop, (_, hdr_y1) = _crop_region_or_frac(rgb, regions, "goa4_sidebar_header", 0.00, 0.08, 0.20, 0.24)
     hdr_txt = _ocr_crop(hdr_crop, psm=6, invert=True, scale=2)
     hdr_low = hdr_txt.lower()
 
@@ -843,16 +877,23 @@ def detect_screen(frame: Image.Image) -> ScreenDetection:
         sidebar_screen = RouteScreen.CHOOSE_PATTERN
 
     if sidebar_screen is not None:
-        origin = _extract_origin_station(rgb, hdr_txt)
+        origin = _extract_origin_station(rgb, hdr_txt, regions=regions)
         if sidebar_screen == RouteScreen.CHOOSE_DESTINATION:
             header_bottom_y = int(h * 0.145)
         else:
             header_bottom_y = int(h * 0.185)
-        card_boxes = _segment_cards(rgb, header_bottom_y)
+        card_boxes = _segment_cards(rgb, header_bottom_y, regions=regions)
         cards = tuple(
             _parse_card_from_frame(rgb, idx, bbox) for idx, bbox in enumerate(card_boxes)
         )
-        sidebar_center = (w * 0.08, (header_bottom_y + h * 0.88) / 2.0)
+        if regions and "goa4_route_cards" in regions:
+            rc = regions["goa4_route_cards"]
+            sidebar_center = (
+                float(rc["left"]) + float(rc["width"]) / 2.0,
+                float(rc["top"]) + float(rc["height"]) / 2.0,
+            )
+        else:
+            sidebar_center = (w * 0.08, (header_bottom_y + h * 0.88) / 2.0)
         return ScreenDetection(
             screen=sidebar_screen,
             action_button=None,
@@ -878,7 +919,7 @@ def _detect_consist_service_pills(panel_rgb: Image.Image, panel_text: str) -> tu
     if int(yellow_m.sum()) >= min_px:
         found.append((int(np.where(yellow_m)[1].min()), "Intercity"))
 
-    purple_m = sat & (r >= 110) & (b >= 150) & (g <= 135) & ((b - g) >= 35)
+    purple_m = sat & (r >= 110) & (b >= 150) & (g <= 170) & ((b - g) >= 35)
     if int(purple_m.sum()) >= min_px:
         found.append((int(np.where(purple_m)[1].min()), "Shuttle"))
 
@@ -1200,11 +1241,14 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
     )
 
 
-def detect_consist_stats(frame: Image.Image) -> Optional[ConsistStats]:
+def detect_consist_stats(
+    frame: Image.Image,
+    regions: Optional[dict[str, dict[str, int]]] = None,
+) -> Optional[ConsistStats]:
     """Passively detect and parse ``Consist Stats`` from the right-hand Consist Builder panel."""
     if frame is None or frame.width < 64 or frame.height < 64:
         return None
-    panel, _ = _crop_frac(frame.convert("RGB"), 0.855, 0.085, 0.992, 0.42)
+    panel, _ = _crop_region_or_frac(frame.convert("RGB"), regions, "consist_stats", 0.855, 0.085, 0.992, 0.42)
     text = _ocr_crop(panel, psm=6, invert=True, scale=2)
     low = text.lower()
     if "consist stats" not in low and not ("consist" in low and "stats" in low):
