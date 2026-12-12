@@ -442,6 +442,121 @@ class TestATPEmergencyBrakeAndDMI(unittest.TestCase):
             )
             self.assertFalse(dec.emergency_brake)
 
+    def test_post_red_signal_close_to_station_accelerates_to_proper_pace(self):
+        from brautodrive.ato import resolve_stop_mark_control
+
+        # 1. Stopped at 0 mph close to station (plat_start_dist_m=150m <= 0.20mi, so caller passes no_accel=True)
+        #    after red signal clears (red_dist_m=None): must accelerate briskly toward plat_entry_speed_mph (25 mph)
+        ctrl = ATOController()
+        dec_zero = ctrl.step(
+            now_speed_mph=0.0,
+            target_speed_mph=60.0,
+            now_t=10.0,
+            no_accel=True,
+            plat_start_dist_m=150.0,
+            at_plat=False,
+        )
+        self.assertGreater(dec_zero.handle, 0.5, f"Stayed stationary after red cleared near station: {dec_zero}")
+        self.assertIsNotNone(dec_zero.v_ref_mph)
+        self.assertAlmostEqual(dec_zero.v_ref_mph, 25.0, places=1)
+
+        # Still accelerates at 10 mph, but does NOT surge when already fast (35 mph)
+        dec_slow = ctrl.step(
+            now_speed_mph=10.0,
+            target_speed_mph=60.0,
+            now_t=11.0,
+            no_accel=True,
+            plat_start_dist_m=140.0,
+            at_plat=False,
+        )
+        self.assertGreater(dec_slow.handle, 0.3, f"Failed to accelerate from 10 mph near station: {dec_slow}")
+        dec_fast = ATOController().step(
+            now_speed_mph=35.0,
+            target_speed_mph=60.0,
+            now_t=10.0,
+            no_accel=True,
+            plat_start_dist_m=150.0,
+            at_plat=False,
+        )
+        self.assertLessEqual(dec_fast.handle, 0.0, f"Surged at high speed near station: {dec_fast}")
+
+        # 2. red_beyond_plat with no_accel=True at 12 mph must still accelerate up to 25 mph (not stall at 12 mph)
+        dec_rbp = ATOController().step(
+            now_speed_mph=12.0,
+            target_speed_mph=90.0,
+            now_t=10.0,
+            no_accel=True,
+            red_dist_m=400.0,
+            plat_start_dist_m=180.0,
+            at_plat=False,
+        )
+        self.assertGreater(dec_rbp.handle, 0.3, f"Stalled at 12 mph with red_beyond_plat: {dec_rbp}")
+        self.assertAlmostEqual(dec_rbp.v_ref_mph, 25.0, places=1)
+
+        # 3. Stop mark visible after red clears (e.g. 150 m or 80 m ahead) at 5 mph:
+        #    must NOT cut power at 4-5 mph due to Davis s_coast_m; must accelerate up to 12 mph
+        for dist_m in (150.0, 80.0):
+            dec_sm = ATOController().step(
+                now_speed_mph=5.0,
+                target_speed_mph=45.0,
+                now_t=10.0,
+                no_accel=True,
+                stop_dist_m=dist_m,
+                plat_start_dist_m=max(0.0, dist_m - 60.0),
+                stop_mark=True,
+                at_plat=False,
+            )
+            self.assertGreater(dec_sm.handle, 0.2, f"Cut power at 5 mph with stop mark at {dist_m}m: {dec_sm}")
+            self.assertAlmostEqual(dec_sm.v_ref_mph, 12.0, places=1)
+
+        # 4. Live stop mark <= 45 m (e.g. 30 m) before platform at 0 mph after red clears:
+        #    must draw forward cleanly (up to 8 mph) instead of staying stationary
+        sm_dist, sm_force, sm_no_accel = resolve_stop_mark_control(
+            stop_mark=True,
+            dist_mi=30.0 / 1609.344,
+            at_plat=False,
+            now=10.0,
+            spd_mph=0.0,
+            last_stop_mark_m=None,
+            last_stop_mark_t=0.0,
+            nodist_since=0.0,
+        )
+        self.assertFalse(sm_force)
+        self.assertFalse(sm_no_accel)
+        dec_close_sm = ATOController().step(
+            now_speed_mph=0.0,
+            target_speed_mph=45.0,
+            now_t=10.0,
+            no_accel=True,
+            stop_dist_m=sm_dist,
+            plat_start_dist_m=15.0,
+            stop_mark=True,
+            at_plat=False,
+            stop_dist_live=True,
+        )
+        self.assertGreater(dec_close_sm.handle, 0.2, f"Stayed stationary 30m from stop mark: {dec_close_sm}")
+        self.assertAlmostEqual(dec_close_sm.v_ref_mph, 8.0, places=1)
+
+        # 5. Safety invariants must still hold:
+        #    - Red signal before platform -> never accelerate
+        dec_red_before = ATOController().step(
+            now_speed_mph=0.0, target_speed_mph=60.0, now_t=10.0,
+            no_accel=True, red_dist_m=50.0, plat_start_dist_m=150.0, at_plat=False,
+        )
+        self.assertLessEqual(dec_red_before.handle, 0.0)
+        #    - Stop mark with unreadable distance -> never accelerate even with plat_start_dist_m
+        dec_sm_nodist = ATOController().step(
+            now_speed_mph=0.0, target_speed_mph=60.0, now_t=10.0,
+            no_accel=True, stop_dist_m=None, plat_start_dist_m=150.0, stop_mark=True, at_plat=False,
+        )
+        self.assertLessEqual(dec_sm_nodist.handle, 0.0)
+        #    - Stop mark <= 45 m while already at_plat -> never accelerate
+        dec_at_plat_sm = ATOController().step(
+            now_speed_mph=5.0, target_speed_mph=45.0, now_t=10.0,
+            no_accel=True, stop_dist_m=30.0, stop_mark=True, at_plat=True, stop_dist_live=True,
+        )
+        self.assertLessEqual(dec_at_plat_sm.handle, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

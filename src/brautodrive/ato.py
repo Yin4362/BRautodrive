@@ -306,7 +306,12 @@ def resolve_stop_mark_control(
     if stop_dist_m is not None:
         if stop_dist_m <= 0.0:
             force_stop = True
-        eff_no_accel = stop_dist_m <= 45.0
+        eff_no_accel = (stop_dist_m <= 45.0) and (
+            at_plat
+            or stop_dist_m <= 6.5
+            or spd_mph is None
+            or spd_mph >= 8.0
+        )
     elif has_recent_mark and (stop_mark or brief_flicker or (at_plat and last_stop_mark_m <= 60.0) or last_stop_mark_m <= 30.0):
         elapsed = max(0.0, now - last_stop_mark_t)
         v_mps = max(0.0, float(spd_mph or 0.0) * MPH_TO_MPS)
@@ -1092,7 +1097,6 @@ class ATOController:
         # - Beyond eoa_no_accel_dist_m (> 200 m), approach briskly up to eoa_max_accel_mph
         #   (default 30 mph, bounded by v_env), coasting once at/above eoa_max_accel_mph.
         eoa_no_accel = False
-        s_coast_m = (v_mps * v_mps) / (2.0 * max(0.01, drag))
         red_margin = max(p.stop_margin_m, 18.0)
         red_beyond_plat = bool(
             red_dist_m is not None
@@ -1131,14 +1135,53 @@ class ATOController:
                     v_ref_mps = min(v_ref_mps, v_eoa_cap_mps)
 
         if stop_mark and stop_dist_m is not None and stop_dist_m >= 0.0:
-            stop_margin = p.stop_mark_margin_m
-            s_to_stop = max(0.0, stop_dist_m - stop_margin)
-            if stop_dist_m <= p.stop_no_accel_dist_m or s_coast_m >= s_to_stop:
-                eoa_no_accel = True
+            v_env_mph_now = (v_env_mps * MPS_TO_MPH) if v_env_mps is not None else 999.0
+            if stop_dist_m <= p.stop_no_accel_dist_m:
+                # Close to stop mark (<= 45 m): never accelerate if already at platform,
+                # using dead-reckoned distance, or moving briskly; only allow a gentle
+                # draw-forward from standstill/crawl when live distance shows ample room.
+                draw_cap_mph = min(8.0, max(0.0, v_env_mph_now - 2.0))
+                if (
+                    at_plat
+                    or not stop_dist_live
+                    or stop_dist_m <= (p.stop_mark_margin_m + 5.0)
+                    or now_speed_mph >= draw_cap_mph
+                    or draw_cap_mph < 4.0
+                    or on_brake_curve
+                ):
+                    eoa_no_accel = True
+                else:
+                    v_ref_mps = min(v_ref_mps, draw_cap_mph * MPH_TO_MPS)
+            else:
+                # Beyond stop_no_accel_dist_m (> 45 m): do not use Davis s_coast_m (which
+                # cuts traction at 3-5 mph); approach cleanly up to 12 mph (<= 200 m) or
+                # plat_in_start_mph (> 200 m), bounded by the stop-mark braking envelope.
+                stop_cap_base = p.plat_in_start_mph if stop_dist_m > 200.0 else 12.0
+                stop_cap_mph = min(stop_cap_base, max(0.0, v_env_mph_now - 2.0))
+                if now_speed_mph >= stop_cap_mph or on_brake_curve:
+                    eoa_no_accel = True
+                else:
+                    v_ref_mps = min(v_ref_mps, stop_cap_mph * MPH_TO_MPS)
 
-        # When rolling into a platform whose red starter signal is past platform start,
-        # do not let caller's near-platform no_accel trap the train at standstill / crawl (< 12 mph).
-        eff_caller_no_accel = no_accel and not (red_beyond_plat and not force_stop and now_speed_mph < 12.0)
+        # Near-station caller no_accel (PLAT_NO_ACCEL_MI) is meant to prevent high-speed
+        # surging before platform entry, NOT to trap a train stopped or crawling after a
+        # red signal clears (or with a red starter beyond platform start). Allow smooth
+        # acceleration up to approach_cap_mph while still obeying any red/stop-mark EOA.
+        approach_cap_mph = (
+            min(p.plat_entry_speed_mph, p.eoa_max_accel_mph)
+            if red_beyond_plat
+            else p.plat_entry_speed_mph
+        )
+        allow_plat_approach_accel = (
+            plat_start_dist_m is not None
+            and not at_plat
+            and not force_stop
+            and not (stop_mark and stop_dist_m is None)
+            and now_speed_mph < approach_cap_mph
+        )
+        if no_accel and allow_plat_approach_accel:
+            v_ref_mps = min(v_ref_mps, approach_cap_mph * MPH_TO_MPS)
+        eff_caller_no_accel = no_accel and not allow_plat_approach_accel
         eff_no_accel = eff_caller_no_accel or eoa_no_accel or self._overspeed_braking
 
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast

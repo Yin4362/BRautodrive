@@ -281,6 +281,34 @@
       "brake_delay_ms": 50,
       "a_max_tract": 1.3,
       "a_max_brake": 1.2,
+      "brake_curve": {
+        "low": {
+          "a_max": 1.0985,
+          "samples": 132
+        },
+        "mid": {
+          "a_max": 0.8585,
+          "samples": 113
+        },
+        "high": {
+          "a_max": 0.45,
+          "samples": 1
+        }
+      },
+      "tract_curve": {
+        "low": {
+          "a_max": 0.5714,
+          "samples": 348
+        },
+        "mid": {
+          "a_max": 0.6817,
+          "samples": 421
+        },
+        "high": {
+          "a_max": 0.4703,
+          "samples": 19
+        }
+      },
       "power_modes": [
         "diesel"
       ]

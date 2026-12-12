@@ -2318,7 +2318,7 @@ class BRMonitorApp:
             and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 65.0)
         )
 
-        if red_beyond_plat:
+        if red_beyond_plat or stop_mark:
             self.red_stopped_hold = False
             self._red_clear_streak = 0
         elif spd == 0 and self.zero_streak >= ZERO_READS and red_close:
@@ -2582,7 +2582,7 @@ class BRMonitorApp:
         # Platform creep curve inside ATOController caps and decays target speed when at_plat=True.
         eff_target = lim["target"]
 
-        if (no_accel and not departing_goa2 and not (red_beyond_plat and (spd is None or spd < 12))) or force_stop:
+        if (no_accel and not departing_goa2) or force_stop:
             eff_no_accel = True
 
         in_eb_now = bool(self._gauge_in_eb or self.adv_ctrl.eb_active)

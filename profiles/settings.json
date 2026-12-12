@@ -41,7 +41,8 @@
     ],
     "allowed_destinations": [
       "Pencarn",
-      "Cuffley"
+      "Cuffley",
+      "Avonhill"
     ],
     "excluded_destinations": [],
     "spread_mode": false,
