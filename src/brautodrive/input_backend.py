@@ -24,12 +24,46 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Callable, Iterator, Optional
+import uuid
+
+_KWIN_DBUS_LOCK = threading.Lock()
+_KWIN_SCRIPT_COUNTER = 0
+_SHARED_FOCUSER_LOCK = threading.Lock()
+_SHARED_KWIN_FOCUSER: Optional["KWinWindowFocuser"] = None
+_SHARED_WIN32_FOCUSER: Optional["Win32WindowFocuser"] = None
+
+
+def get_shared_kwin_focuser(restore_focus: bool = True) -> "KWinWindowFocuser":
+    """Return a process-wide shared ``KWinWindowFocuser`` so keyboard & pointer share focus state."""
+    global _SHARED_KWIN_FOCUSER
+    with _SHARED_FOCUSER_LOCK:
+        if _SHARED_KWIN_FOCUSER is None or _SHARED_KWIN_FOCUSER.restore_focus != bool(restore_focus):
+            _SHARED_KWIN_FOCUSER = KWinWindowFocuser(restore_focus=restore_focus)
+        return _SHARED_KWIN_FOCUSER
+
+
+def get_shared_win32_focuser(restore_focus: bool = True) -> "Win32WindowFocuser":
+    """Return a process-wide shared ``Win32WindowFocuser`` so keyboard & pointer share focus state."""
+    global _SHARED_WIN32_FOCUSER
+    with _SHARED_FOCUSER_LOCK:
+        if _SHARED_WIN32_FOCUSER is None or _SHARED_WIN32_FOCUSER.restore_focus != bool(restore_focus):
+            _SHARED_WIN32_FOCUSER = Win32WindowFocuser(restore_focus=restore_focus)
+        return _SHARED_WIN32_FOCUSER
+
+
+def reset_shared_focusers() -> None:
+    """Clear cached shared focusers (e.g. after settings reload)."""
+    global _SHARED_KWIN_FOCUSER, _SHARED_WIN32_FOCUSER
+    with _SHARED_FOCUSER_LOCK:
+        _SHARED_KWIN_FOCUSER = None
+        _SHARED_WIN32_FOCUSER = None
 
 
 @dataclass(frozen=True)
@@ -86,64 +120,69 @@ class KWinWindowFocuser:
         self._cached_geometry_ts: float = 0.0
 
     def is_available(self) -> bool:
-        if self._available is not None:
-            return self._available
-        if sys.platform != "linux":
-            self._available = False
-            return False
-        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland"):
-            self._available = False
-            return False
-        try:
-            import dbus
+        with self._lock:
+            if self._available is not None:
+                return self._available
+            if sys.platform != "linux":
+                self._available = False
+                return False
+            if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland"):
+                self._available = False
+                return False
+            try:
+                import dbus
 
-            bus = dbus.SessionBus()
-            obj = bus.get_object("org.kde.KWin", "/Scripting")
-            dbus.Interface(obj, "org.freedesktop.DBus.Peer").Ping()
-            self._available = True
-        except Exception:
-            self._available = False
-        return self._available
+                with _KWIN_DBUS_LOCK:
+                    bus = dbus.SessionBus()
+                    obj = bus.get_object("org.kde.KWin", "/Scripting")
+                    dbus.Interface(obj, "org.freedesktop.DBus.Peer").Ping()
+                self._available = True
+            except Exception:
+                self._available = False
+            return self._available
 
     def _run_kwin_js(self, js_code: str, wait_sec: float = 0.02) -> bool:
         """Load, execute, and unload a short-lived KWin 6 script."""
+        global _KWIN_SCRIPT_COUNTER
         try:
             import dbus
 
-            bus = dbus.SessionBus()
-            scripting = bus.get_object("org.kde.KWin", "/Scripting")
-            iface = dbus.Interface(scripting, "org.kde.kwin.Scripting")
+            with _KWIN_DBUS_LOCK:
+                bus = dbus.SessionBus()
+                scripting = bus.get_object("org.kde.KWin", "/Scripting")
+                iface = dbus.Interface(scripting, "org.kde.kwin.Scripting")
 
-            self._script_counter += 1
-            plugin_name = f"brautodrive_focus_{os.getpid()}_{self._script_counter}"
+                _KWIN_SCRIPT_COUNTER += 1
+                self._script_counter = _KWIN_SCRIPT_COUNTER
+                plugin_name = f"brautodrive_focus_{os.getpid()}_{_KWIN_SCRIPT_COUNTER}_{uuid.uuid4().hex[:6]}"
 
-            fd, path = tempfile.mkstemp(suffix=".js", prefix="br_kwin_")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(js_code)
-                sid = iface.loadScript(path, plugin_name, signature="ss")
-                if int(sid) < 0:
-                    return False
+                fd, path = tempfile.mkstemp(suffix=".js", prefix="br_kwin_")
                 try:
-                    script_obj = bus.get_object("org.kde.KWin", f"/Scripting/Script{sid}")
-                    dbus.Interface(script_obj, "org.kde.kwin.Script").run()
-                    if wait_sec > 0:
-                        time.sleep(wait_sec)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(js_code)
+                    sid = iface.loadScript(path, plugin_name, signature="ss")
+                    if int(sid) < 0:
+                        return False
+                    try:
+                        script_obj = bus.get_object("org.kde.KWin", f"/Scripting/Script{sid}")
+                        dbus.Interface(script_obj, "org.kde.kwin.Script").run()
+                        if wait_sec > 0:
+                            time.sleep(wait_sec)
+                    finally:
+                        try:
+                            iface.unloadScript(plugin_name)
+                        except Exception:
+                            pass
                 finally:
                     try:
-                        iface.unloadScript(plugin_name)
-                    except Exception:
+                        os.unlink(path)
+                    except OSError:
                         pass
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
             return True
         except Exception:
             return False
 
-    def _poll_journal_for_nonce(self, nonce: str, max_wait_sec: float = 0.12) -> Optional[str]:
+    def _poll_journal_for_nonce(self, nonce: str, max_wait_sec: float = 0.25) -> Optional[str]:
         """Poll kwin_wayland journal briefly until the script's nonce line is flushed."""
         deadline = time.monotonic() + max_wait_sec
         while True:
@@ -155,7 +194,7 @@ class KWinWindowFocuser:
                         "-u",
                         "plasma-kwin_wayland.service",
                         "-n",
-                        "30",
+                        "60",
                         "--no-pager",
                         "-o",
                         "cat",
@@ -239,7 +278,7 @@ if (matchesTarget(act) && !act.minimized) {{
             time.sleep(self.settle_sec)
             return None, None
 
-        payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.12)
+        payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.25)
         if payload is None:
             # Journal flush missed or unavailable: still wait settle_sec so keys do not fire prematurely
             rem = self.settle_sec - (time.monotonic() - t_switch)
@@ -378,7 +417,7 @@ if (target) {{
 """
             if not self._run_kwin_js(js, wait_sec=0.015):
                 return None
-            payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.12)
+            payload = self._poll_journal_for_nonce(nonce, max_wait_sec=0.25)
             geom = self._parse_geometry_payload(payload)
             if geom is not None:
                 self._cached_geometry = geom
@@ -390,25 +429,30 @@ if (target) {{
         if not self.is_available():
             yield
             return
-        with self._lock:
-            self._depth += 1
-            entered_outer = self._depth == 1
-            try:
-                if entered_outer:
+        # Hold self._lock ONLY around focus enter/exit transitions (never across yield)
+        # so urgent AWS/EB key presses are never blocked behind a 5s power-hold thread.
+        entered = False
+        try:
+            with self._lock:
+                self._depth += 1
+                entered = True
+                if self._depth == 1:
                     self._switched = False
                     self._saved_prev_id, self._saved_prev_desktop = self._focus_target_and_capture_prev()
-                yield
-            finally:
-                self._depth = max(0, self._depth - 1)
-                if self._depth == 0:
-                    prev_id = self._saved_prev_id
-                    prev_desk = self._saved_prev_desktop
-                    switched = self._switched
-                    self._saved_prev_id = None
-                    self._saved_prev_desktop = None
-                    self._switched = False
-                    if switched and self.restore_focus and prev_id:
-                        self._restore_window(prev_id, prev_desk)
+            yield
+        finally:
+            if entered:
+                with self._lock:
+                    self._depth = max(0, self._depth - 1)
+                    if self._depth == 0:
+                        prev_id = self._saved_prev_id
+                        prev_desk = self._saved_prev_desktop
+                        switched = self._switched
+                        self._saved_prev_id = None
+                        self._saved_prev_desktop = None
+                        self._switched = False
+                        if switched and self.restore_focus and prev_id:
+                            self._restore_window(prev_id, prev_desk)
 
 
 class Win32WindowFocuser:
@@ -457,59 +501,61 @@ class Win32WindowFocuser:
         self._cached_geometry_ts: float = 0.0
 
     def _ensure_apis(self) -> bool:
-        if self._user32 is not None and self._kernel32 is not None:
+        with self._lock:
+            if self._user32 is not None and self._kernel32 is not None:
+                return True
+            if sys.platform != "win32":
+                return False
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            user32.IsWindow.argtypes = [wintypes.HWND]
+            user32.IsWindow.restype = wintypes.BOOL
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+            user32.BringWindowToTop.argtypes = [wintypes.HWND]
+            user32.BringWindowToTop.restype = wintypes.BOOL
+            user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+            user32.SwitchToThisWindow.restype = None
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+            user32.AttachThreadInput.restype = wintypes.BOOL
+
+            kernel32.GetCurrentThreadId.argtypes = []
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+            self._user32 = user32
+            self._kernel32 = kernel32
             return True
-        if sys.platform != "win32":
-            return False
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        user32.IsWindow.argtypes = [wintypes.HWND]
-        user32.IsWindow.restype = wintypes.BOOL
-        user32.IsWindowVisible.argtypes = [wintypes.HWND]
-        user32.IsWindowVisible.restype = wintypes.BOOL
-        user32.IsIconic.argtypes = [wintypes.HWND]
-        user32.IsIconic.restype = wintypes.BOOL
-        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.ShowWindow.restype = wintypes.BOOL
-        user32.GetForegroundWindow.argtypes = []
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-        user32.SetForegroundWindow.restype = wintypes.BOOL
-        user32.BringWindowToTop.argtypes = [wintypes.HWND]
-        user32.BringWindowToTop.restype = wintypes.BOOL
-        user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
-        user32.SwitchToThisWindow.restype = None
-        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-        user32.AttachThreadInput.restype = wintypes.BOOL
-
-        kernel32.GetCurrentThreadId.argtypes = []
-        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-
-        self._user32 = user32
-        self._kernel32 = kernel32
-        return True
 
     def is_available(self) -> bool:
         return self._ensure_apis()
 
     def find_target_hwnd(self) -> Optional[int]:
-        if not self._ensure_apis():
-            return None
-        if self._cached_hwnd and self._user32.IsWindow(self._cached_hwnd) and self._user32.IsWindowVisible(self._cached_hwnd):
-            return self._cached_hwnd
-        if self._window_finder is not None:
-            hwnd = self._window_finder()
-        else:
-            from .platform_win import find_target_window
+        with self._lock:
+            if not self._ensure_apis():
+                return None
+            if self._cached_hwnd and self._user32.IsWindow(self._cached_hwnd) and self._user32.IsWindowVisible(self._cached_hwnd):
+                return self._cached_hwnd
+            if self._window_finder is not None:
+                hwnd = self._window_finder()
+            else:
+                from .platform_win import find_target_window
 
-            hwnd = find_target_window(self.target_names)
-        self._cached_hwnd = int(hwnd) if hwnd else None
-        return self._cached_hwnd
+                hwnd = find_target_window(self.target_names)
+            self._cached_hwnd = int(hwnd) if hwnd else None
+            return self._cached_hwnd
 
     def _force_foreground(self, hwnd: int) -> bool:
         if not hwnd or not self._user32.IsWindow(hwnd):
@@ -594,11 +640,14 @@ class Win32WindowFocuser:
         if not self.is_available():
             yield
             return
-        with self._lock:
-            self._depth += 1
-            entered_outer = self._depth == 1
-            try:
-                if entered_outer:
+        # Hold self._lock ONLY around focus enter/exit transitions (never across yield)
+        # so urgent AWS/EB key presses are never blocked behind a 5s power-hold thread.
+        entered = False
+        try:
+            with self._lock:
+                self._depth += 1
+                entered = True
+                if self._depth == 1:
                     self._switched = False
                     self._saved_prev_hwnd = None
                     target_hwnd = self.find_target_hwnd()
@@ -610,18 +659,20 @@ class Win32WindowFocuser:
                                 self._switched = True
                                 if self.settle_sec > 0:
                                     time.sleep(self.settle_sec)
-                yield
-            finally:
-                self._depth = max(0, self._depth - 1)
-                if self._depth == 0:
-                    prev_hwnd = self._saved_prev_hwnd
-                    switched = self._switched
-                    self._saved_prev_hwnd = None
-                    self._switched = False
-                    if switched and self.restore_focus and prev_hwnd and self._user32.IsWindow(prev_hwnd):
-                        if self.restore_delay_sec > 0:
-                            time.sleep(self.restore_delay_sec)
-                        self._force_foreground(prev_hwnd)
+            yield
+        finally:
+            if entered:
+                with self._lock:
+                    self._depth = max(0, self._depth - 1)
+                    if self._depth == 0:
+                        prev_hwnd = self._saved_prev_hwnd
+                        switched = self._switched
+                        self._saved_prev_hwnd = None
+                        self._switched = False
+                        if switched and self.restore_focus and prev_hwnd and self._user32.IsWindow(prev_hwnd):
+                            if self.restore_delay_sec > 0:
+                                time.sleep(self.restore_delay_sec)
+                            self._force_foreground(prev_hwnd)
 
 
 class KeySender:
@@ -643,9 +694,11 @@ class KeySender:
     def press_key(self, key: str, hold: float = 0.06) -> None:
         with self.target_window():
             self.key_down(key)
-            if hold > 0:
-                time.sleep(hold)
-            self.key_up(key)
+            try:
+                if hold > 0:
+                    time.sleep(hold)
+            finally:
+                self.key_up(key)
 
     def hold_key_until(
         self,
@@ -660,8 +713,8 @@ class KeySender:
         max_h = max(0.05, float(max_hold))
         min_h = max(0.0, min(float(min_hold), max_h))
         step = max(0.01, float(poll_interval))
-        t0 = time.monotonic()
         with self.target_window():
+            t0 = time.monotonic()
             self.key_down(key)
             try:
                 while True:
@@ -735,11 +788,20 @@ class Win32SendInputKeySender(KeySender):
         if user32 is None:
             if sys.platform != "win32":
                 raise RuntimeError("Win32SendInputKeySender is only available on Windows")
-            user32 = ctypes.windll.user32
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
+            user32.SendInput.restype = wintypes.UINT
+            user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+            user32.MapVirtualKeyW.restype = wintypes.UINT
         self._user32 = user32
         self._scancode_cache: dict[str, tuple[int, bool]] = {}
+        self._held_keys: set[str] = set()
+        self._closed = False
         self._lock = threading.Lock()
         self._setup_ctypes()
+        atexit.register(self.close)
         try:
             from .platform_win import enable_high_res_timer
 
@@ -768,7 +830,7 @@ class Win32SendInputKeySender(KeySender):
         if focuser is not None:
             self._focuser: Optional[Win32WindowFocuser] = focuser
         elif self.auto_focus:
-            self._focuser = Win32WindowFocuser(restore_focus=restore_focus)
+            self._focuser = get_shared_win32_focuser(restore_focus=restore_focus)
         else:
             self._focuser = None
 
@@ -826,7 +888,7 @@ class Win32SendInputKeySender(KeySender):
         self._INPUT_UNION = _INPUT_UNION
         self._INPUT = _INPUT
 
-    def _resolve_key(self, key: str) -> tuple[int, bool]:
+    def _resolve_key_locked(self, key: str) -> tuple[int, bool]:
         k = key.strip().lower()
         cached = self._scancode_cache.get(k)
         if cached is not None:
@@ -846,8 +908,8 @@ class Win32SendInputKeySender(KeySender):
         self._scancode_cache[k] = res
         return res
 
-    def _send_scancode(self, key: str, is_up: bool) -> None:
-        sc, is_ext = self._resolve_key(key)
+    def _send_scancode_locked(self, k: str, is_up: bool) -> None:
+        sc, is_ext = self._resolve_key_locked(k)
         flags = self.KEYEVENTF_SCANCODE
         if is_ext:
             flags |= self.KEYEVENTF_EXTENDEDKEY
@@ -855,14 +917,37 @@ class Win32SendInputKeySender(KeySender):
             flags |= self.KEYEVENTF_KEYUP
         ki = self._KEYBDINPUT(wVk=0, wScan=sc, dwFlags=flags, time=0, dwExtraInfo=0)
         inp = self._INPUT(type=self.INPUT_KEYBOARD, ii=self._INPUT_UNION(ki=ki))
+        self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        if is_up:
+            self._held_keys.discard(k)
+        else:
+            self._held_keys.add(k)
+
+    def _send_scancode(self, key: str, is_up: bool) -> None:
+        k = key.strip().lower()
         with self._lock:
-            self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+            if self._closed:
+                return
+            self._send_scancode_locked(k, is_up=is_up)
 
     def key_down(self, key: str) -> None:
         self._send_scancode(key, is_up=False)
 
     def key_up(self, key: str) -> None:
         self._send_scancode(key, is_up=True)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for k in list(self._held_keys):
+                try:
+                    self._send_scancode_locked(k, is_up=True)
+                except Exception:
+                    pass
+            self._held_keys.clear()
 
 
 class Win32PostMessageKeySender(KeySender):
@@ -910,9 +995,12 @@ class Win32PostMessageKeySender(KeySender):
         self.spoof_activate = bool(spoof_activate)
         self._cached_hwnd: Optional[int] = None
         self._vk_sc_cache: dict[str, tuple[int, int, bool]] = {}
+        self._held_keys: set[str] = set()
+        self._closed = False
         self._lock = threading.Lock()
+        atexit.register(self.close)
 
-    def _resolve_hwnd(self) -> Optional[int]:
+    def _resolve_hwnd_locked(self) -> Optional[int]:
         if self._cached_hwnd and self._user32.IsWindow(self._cached_hwnd) and self._user32.IsWindowVisible(self._cached_hwnd):
             return self._cached_hwnd
         if self._window_finder is not None:
@@ -924,7 +1012,7 @@ class Win32PostMessageKeySender(KeySender):
         self._cached_hwnd = int(hwnd) if hwnd else None
         return self._cached_hwnd
 
-    def _resolve_vk_sc(self, key: str) -> tuple[int, int, bool]:
+    def _resolve_vk_sc_locked(self, key: str) -> tuple[int, int, bool]:
         k = key.strip().lower()
         cached = self._vk_sc_cache.get(k)
         if cached is not None:
@@ -952,23 +1040,48 @@ class Win32PostMessageKeySender(KeySender):
             lparam |= (1 << 30) | (1 << 31)
         return lparam
 
-    def _post_key(self, key: str, is_up: bool) -> None:
-        vk, sc, is_ext = self._resolve_vk_sc(key)
-        hwnd = self._resolve_hwnd()
+    def _post_key_locked(self, k: str, is_up: bool) -> None:
+        vk, sc, is_ext = self._resolve_vk_sc_locked(k)
+        hwnd = self._resolve_hwnd_locked()
         if not hwnd:
+            if is_up:
+                self._held_keys.discard(k)
             return
         lparam = self.build_key_lparam(sc, is_up=is_up, is_extended=is_ext)
         msg = self.WM_KEYUP if is_up else self.WM_KEYDOWN
+        if not is_up and self.spoof_activate:
+            self._user32.PostMessageW(hwnd, self.WM_ACTIVATE, self.WA_ACTIVE, 0)
+        self._user32.PostMessageW(hwnd, msg, vk, lparam)
+        if is_up:
+            self._held_keys.discard(k)
+        else:
+            self._held_keys.add(k)
+
+    def _post_key(self, key: str, is_up: bool) -> None:
+        k = key.strip().lower()
         with self._lock:
-            if not is_up and self.spoof_activate:
-                self._user32.PostMessageW(hwnd, self.WM_ACTIVATE, self.WA_ACTIVE, 0)
-            self._user32.PostMessageW(hwnd, msg, vk, lparam)
+            if self._closed:
+                return
+            self._post_key_locked(k, is_up=is_up)
 
     def key_down(self, key: str) -> None:
         self._post_key(key, is_up=False)
 
     def key_up(self, key: str) -> None:
         self._post_key(key, is_up=True)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for k in list(self._held_keys):
+                try:
+                    self._post_key_locked(k, is_up=True)
+                except Exception:
+                    pass
+            self._held_keys.clear()
 
 
 class _GUID(ctypes.Structure):
@@ -1157,6 +1270,7 @@ class ViGEmX360KeySender(KeySender):
         self._user_index: Optional[int] = None
         self._report = _XUSB_REPORT()
         self._fallback_sender = fallback_sender
+        self._owns_fallback = False
         self._kernel32 = None
         self._closed = False
 
@@ -1181,7 +1295,7 @@ class ViGEmX360KeySender(KeySender):
         if focuser is not None:
             self._focuser: Optional[Win32WindowFocuser] = focuser
         elif self.auto_focus:
-            self._focuser = Win32WindowFocuser(restore_focus=restore_focus)
+            self._focuser = get_shared_win32_focuser(restore_focus=restore_focus)
         else:
             self._focuser = None
 
@@ -1354,47 +1468,49 @@ class ViGEmX360KeySender(KeySender):
         self._kernel32 = kernel32
         self._handle = int(handle)
 
-        ver = _VIGEM_CHECK_VERSION(Size=ctypes.sizeof(_VIGEM_CHECK_VERSION), Version=self._VIGEM_COMMON_VERSION)
-        if not self._ioctl(self._IOCTL_VIGEM_CHECK_VERSION, ver):
-            self.close()
-            raise RuntimeError("ViGEmBus driver version check failed")
+        try:
+            ver = _VIGEM_CHECK_VERSION(Size=ctypes.sizeof(_VIGEM_CHECK_VERSION), Version=self._VIGEM_COMMON_VERSION)
+            if not self._ioctl(self._IOCTL_VIGEM_CHECK_VERSION, ver):
+                raise RuntimeError("ViGEmBus driver version check failed")
 
-        plugged_serial = 0
-        for serial in range(1, 17):
-            plugin = _VIGEM_PLUGIN_TARGET(
-                Size=ctypes.sizeof(_VIGEM_PLUGIN_TARGET),
-                SerialNo=serial,
-                TargetType=self._TARGET_XBOX360_WIRED,
-                VendorId=self._XBOX360_VID,
-                ProductId=self._XBOX360_PID,
+            plugged_serial = 0
+            for serial in range(1, 17):
+                plugin = _VIGEM_PLUGIN_TARGET(
+                    Size=ctypes.sizeof(_VIGEM_PLUGIN_TARGET),
+                    SerialNo=serial,
+                    TargetType=self._TARGET_XBOX360_WIRED,
+                    VendorId=self._XBOX360_VID,
+                    ProductId=self._XBOX360_PID,
+                )
+                if self._ioctl(self._IOCTL_VIGEM_PLUGIN_TARGET, plugin):
+                    plugged_serial = serial
+                    break
+            if plugged_serial == 0:
+                raise RuntimeError("Failed to plug in virtual Xbox 360 controller on ViGEmBus")
+
+            self._serial_no = plugged_serial
+
+            # Wait until Windows finishes PnP enumeration for the new XInput device
+            wait_req = _VIGEM_WAIT_DEVICE_READY(
+                Size=ctypes.sizeof(_VIGEM_WAIT_DEVICE_READY),
+                SerialNo=self._serial_no,
             )
-            if self._ioctl(self._IOCTL_VIGEM_PLUGIN_TARGET, plugin):
-                plugged_serial = serial
-                break
-        if plugged_serial == 0:
+            self._ioctl(self._IOCTL_VIGEM_WAIT_DEVICE_READY, wait_req)
+
+            uid_req = _XUSB_GET_USER_INDEX(
+                Size=ctypes.sizeof(_XUSB_GET_USER_INDEX),
+                SerialNo=self._serial_no,
+                UserIndex=0,
+            )
+            if self._ioctl(self._IOCTL_XUSB_GET_USER_INDEX, uid_req, uid_req):
+                self._user_index = int(uid_req.UserIndex)
+
+            if init_settle_sec > 0:
+                time.sleep(init_settle_sec)
+            self._submit_report_locked()
+        except Exception:
             self.close()
-            raise RuntimeError("Failed to plug in virtual Xbox 360 controller on ViGEmBus")
-
-        self._serial_no = plugged_serial
-
-        # Wait until Windows finishes PnP enumeration for the new XInput device
-        wait_req = _VIGEM_WAIT_DEVICE_READY(
-            Size=ctypes.sizeof(_VIGEM_WAIT_DEVICE_READY),
-            SerialNo=self._serial_no,
-        )
-        self._ioctl(self._IOCTL_VIGEM_WAIT_DEVICE_READY, wait_req)
-
-        uid_req = _XUSB_GET_USER_INDEX(
-            Size=ctypes.sizeof(_XUSB_GET_USER_INDEX),
-            SerialNo=self._serial_no,
-            UserIndex=0,
-        )
-        if self._ioctl(self._IOCTL_XUSB_GET_USER_INDEX, uid_req, uid_req):
-            self._user_index = int(uid_req.UserIndex)
-
-        if init_settle_sec > 0:
-            time.sleep(init_settle_sec)
-        self._submit_report_locked()
+            raise
 
     def _submit_report_locked(self) -> bool:
         if not self._handle or not self._serial_no:
@@ -1407,17 +1523,20 @@ class ViGEmX360KeySender(KeySender):
         return self._ioctl(self._IOCTL_XUSB_SUBMIT_REPORT, req)
 
     def _get_fallback(self) -> Optional[KeySender]:
-        if self._fallback_sender is not None:
+        with self._lock:
+            if self._fallback_sender is not None:
+                return self._fallback_sender
+            if sys.platform == "win32":
+                try:
+                    self._fallback_sender = Win32SendInputKeySender(
+                        auto_focus=self.auto_focus,
+                        focuser=self._focuser,
+                    )
+                    self._owns_fallback = True
+                except Exception:
+                    self._fallback_sender = NullKeySender()
+                    self._owns_fallback = True
             return self._fallback_sender
-        if sys.platform == "win32":
-            try:
-                self._fallback_sender = Win32SendInputKeySender(
-                    auto_focus=self.auto_focus,
-                    focuser=self._focuser,
-                )
-            except Exception:
-                self._fallback_sender = NullKeySender()
-        return self._fallback_sender
 
     def _set_key_state(self, key: str, pressed: bool) -> bool:
         """Update virtual Xbox 360 state for ``key``. Returns True if handled by gamepad."""
@@ -1454,9 +1573,11 @@ class ViGEmX360KeySender(KeySender):
         if k in self._BUTTON_KEYMAP or k in self._TRIGGER_KEYMAP:
             with self.target_window():
                 self.key_down(k)
-                if hold > 0:
-                    time.sleep(max(hold, 0.05))
-                self.key_up(k)
+                try:
+                    if hold > 0:
+                        time.sleep(max(hold, 0.05))
+                finally:
+                    self.key_up(k)
             return
         fb = self._get_fallback()
         if fb is not None:
@@ -1492,6 +1613,8 @@ class ViGEmX360KeySender(KeySender):
         return 0.0
 
     def close(self) -> None:
+        atexit.unregister(self.close)
+        fb_to_close = None
         with self._lock:
             if self._closed:
                 return
@@ -1518,6 +1641,14 @@ class ViGEmX360KeySender(KeySender):
             self._handle = None
             self._serial_no = 0
             self._user_index = None
+            if self._owns_fallback and self._fallback_sender is not None:
+                fb_to_close = self._fallback_sender
+                self._fallback_sender = None
+        if fb_to_close is not None:
+            try:
+                fb_to_close.close()
+            except Exception:
+                pass
 
 
 class DirectInputKeySender(KeySender):
@@ -1536,6 +1667,10 @@ class DirectInputKeySender(KeySender):
         pydirectinput.PAUSE = 0.0
         pydirectinput.FAILSAFE = False
         self._pdi = pydirectinput
+        self._lock = threading.Lock()
+        self._held_keys: set[str] = set()
+        self._closed = False
+        atexit.register(self.close)
         if auto_focus is None:
             auto_focus = os.environ.get("BRAUTODRIVE_AUTO_FOCUS", "1").strip().lower() not in (
                 "0",
@@ -1551,7 +1686,11 @@ class DirectInputKeySender(KeySender):
                 "off",
             )
         self.auto_focus = bool(auto_focus)
-        self._focuser = focuser if focuser is not None else (Win32WindowFocuser(restore_focus=restore_focus) if self.auto_focus else None)
+        self._focuser = (
+            focuser
+            if focuser is not None
+            else (get_shared_win32_focuser(restore_focus=restore_focus) if self.auto_focus else None)
+        )
 
     @contextmanager
     def target_window(self) -> Iterator[None]:
@@ -1562,10 +1701,31 @@ class DirectInputKeySender(KeySender):
             yield
 
     def key_down(self, key: str) -> None:
-        self._pdi.keyDown(key)
+        with self._lock:
+            if self._closed:
+                return
+            self._pdi.keyDown(key)
+            self._held_keys.add(key)
 
     def key_up(self, key: str) -> None:
-        self._pdi.keyUp(key)
+        with self._lock:
+            if self._closed:
+                return
+            self._pdi.keyUp(key)
+            self._held_keys.discard(key)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for k in list(self._held_keys):
+                try:
+                    self._pdi.keyUp(k)
+                except Exception:
+                    pass
+            self._held_keys.clear()
 
 
 class EvdevKeySender(KeySender):
@@ -1590,28 +1750,48 @@ class EvdevKeySender(KeySender):
         from evdev import UInput, ecodes
 
         self._ecodes = ecodes
-        self._keymap = {
-            "w": ecodes.KEY_W,
-            "s": ecodes.KEY_S,
-            "a": ecodes.KEY_A,
-            "d": ecodes.KEY_D,
-            "t": ecodes.KEY_T,
-            "q": ecodes.KEY_Q,
-            "e": ecodes.KEY_E,
-            "o": ecodes.KEY_O,
-            "p": ecodes.KEY_P,
-            "9": ecodes.KEY_9,
+        self._keymap: dict[str, int] = {
             "space": ecodes.KEY_SPACE,
             "esc": ecodes.KEY_ESC,
             "escape": ecodes.KEY_ESC,
             "slash": ecodes.KEY_SLASH,
             "/": ecodes.KEY_SLASH,
             "enter": ecodes.KEY_ENTER,
+            "return": ecodes.KEY_ENTER,
+            "tab": ecodes.KEY_TAB,
+            "backspace": ecodes.KEY_BACKSPACE,
+            "shift": ecodes.KEY_LEFTSHIFT,
+            "ctrl": ecodes.KEY_LEFTCTRL,
+            "control": ecodes.KEY_LEFTCTRL,
+            "alt": ecodes.KEY_LEFTALT,
+            "up": ecodes.KEY_UP,
+            "down": ecodes.KEY_DOWN,
+            "left": ecodes.KEY_LEFT,
+            "right": ecodes.KEY_RIGHT,
+            "-": ecodes.KEY_MINUS,
+            "=": ecodes.KEY_EQUAL,
+            "[": ecodes.KEY_LEFTBRACE,
+            "]": ecodes.KEY_RIGHTBRACE,
+            ";": ecodes.KEY_SEMICOLON,
+            "'": ecodes.KEY_APOSTROPHE,
+            ",": ecodes.KEY_COMMA,
+            ".": ecodes.KEY_DOT,
+            "`": ecodes.KEY_GRAVE,
         }
+        for ch in "abcdefghijklmnopqrstuvwxyz0123456789":
+            code = getattr(ecodes, f"KEY_{ch.upper()}", None)
+            if code is not None:
+                self._keymap[ch] = code
+        for fn in range(1, 25):
+            code = getattr(ecodes, f"KEY_F{fn}", None)
+            if code is not None:
+                self._keymap[f"f{fn}"] = code
         self._lock = threading.Lock()
+        self._held_codes: set[int] = set()
         # Use default UInput capabilities (full keyboard keys) so udev sets
         # ID_INPUT_KEYBOARD=1 and libinput/kwin_wayland accepts events from it.
         self._ui = UInput(name="BRautodrive Virtual Keyboard")
+        atexit.register(self.close)
         if init_settle_sec > 0:
             time.sleep(init_settle_sec)
 
@@ -1630,7 +1810,7 @@ class EvdevKeySender(KeySender):
                 "off",
             )
         self.auto_focus = bool(auto_focus)
-        self._focuser = focuser if focuser is not None else KWinWindowFocuser(restore_focus=restore_focus)
+        self._focuser = focuser if focuser is not None else get_shared_kwin_focuser(restore_focus=restore_focus)
 
     @contextmanager
     def target_window(self) -> Iterator[None]:
@@ -1641,7 +1821,7 @@ class EvdevKeySender(KeySender):
             yield
 
     def _code(self, key: str) -> int:
-        k = key.lower()
+        k = key.strip().lower()
         if k not in self._keymap:
             raise ValueError(f"Unsupported key for EvdevKeySender: {key!r}")
         return self._keymap[k]
@@ -1653,6 +1833,7 @@ class EvdevKeySender(KeySender):
                 return
             self._ui.write(self._ecodes.EV_KEY, code, 1)
             self._ui.syn()
+            self._held_codes.add(code)
 
     def key_up(self, key: str) -> None:
         code = self._code(key)
@@ -1661,10 +1842,19 @@ class EvdevKeySender(KeySender):
                 return
             self._ui.write(self._ecodes.EV_KEY, code, 0)
             self._ui.syn()
+            self._held_codes.discard(code)
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._lock:
             if self._ui is not None:
+                for code in list(self._held_codes):
+                    try:
+                        self._ui.write(self._ecodes.EV_KEY, code, 0)
+                        self._ui.syn()
+                    except Exception:
+                        pass
+                self._held_codes.clear()
                 try:
                     self._ui.close()
                 except Exception:
@@ -1677,33 +1867,105 @@ class XdotoolKeySender(KeySender):
 
     name = "xdotool"
 
+    _KEYSYM_MAP: dict[str, str] = {
+        "enter": "Return",
+        "return": "Return",
+        "esc": "Escape",
+        "escape": "Escape",
+        "space": "space",
+        "tab": "Tab",
+        "backspace": "BackSpace",
+        "shift": "Shift_L",
+        "ctrl": "Control_L",
+        "control": "Control_L",
+        "alt": "Alt_L",
+        "up": "Up",
+        "down": "Down",
+        "left": "Left",
+        "right": "Right",
+        "/": "slash",
+        "slash": "slash",
+        "-": "minus",
+        "=": "equal",
+        "[": "bracketleft",
+        "]": "bracketright",
+        ";": "semicolon",
+        "'": "apostrophe",
+        ",": "comma",
+        ".": "period",
+        "`": "grave",
+    }
+
     def __init__(self, display: Optional[str] = None, window_id: Optional[str] = None) -> None:
         self.display = display or os.environ.get("BRAUTODRIVE_X11_DISPLAY")
         self.window_id = window_id or os.environ.get("BRAUTODRIVE_X11_WINDOW")
         self._lock = threading.RLock()
+        self._held_keys: set[str] = set()
+        self._closed = False
+        atexit.register(self.close)
 
     @contextmanager
     def target_window(self) -> Iterator[None]:
         with self._lock:
             yield
 
+    @classmethod
+    def _to_keysym(cls, key: str) -> str:
+        k = key.strip().lower()
+        if k in cls._KEYSYM_MAP:
+            return cls._KEYSYM_MAP[k]
+        if k.startswith("f") and k[1:].isdigit() and 1 <= int(k[1:]) <= 24:
+            return f"F{k[1:]}"
+        return k
+
     def _run(self, action: str, key: str) -> None:
         cmd = ["xdotool", action]
         if self.window_id:
             cmd += ["--window", str(self.window_id)]
-        cmd.append(key.lower())
+        cmd += ["--", self._to_keysym(key)]
         env = os.environ.copy()
         if self.display:
             env["DISPLAY"] = self.display
-        subprocess.run(cmd, env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(
+                cmd,
+                env=env,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def key_down(self, key: str) -> None:
+        k = key.strip().lower()
         with self._lock:
-            self._run("keydown", key)
+            if self._closed:
+                return
+            self._run("keydown", k)
+            self._held_keys.add(k)
 
     def key_up(self, key: str) -> None:
+        k = key.strip().lower()
         with self._lock:
-            self._run("keyup", key)
+            if self._closed:
+                return
+            self._run("keyup", k)
+            self._held_keys.discard(k)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for k in list(self._held_keys):
+                try:
+                    self._run("keyup", k)
+                except Exception:
+                    pass
+            self._held_keys.clear()
 
 
 class NullKeySender(KeySender):
@@ -1743,17 +2005,22 @@ def create_key_sender(backend: Optional[str] = None) -> KeySender:
         try:
             return Win32SendInputKeySender()
         except Exception:
-            return DirectInputKeySender()
+            try:
+                return DirectInputKeySender()
+            except Exception:
+                return NullKeySender()
 
-    # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool, then null
+    # Linux auto: prefer evdev (/dev/uinput), fall back to xdotool if installed & display set, then null
     try:
         return EvdevKeySender()
     except Exception:
         pass
-    try:
-        return XdotoolKeySender()
-    except Exception:
-        return NullKeySender()
+    if shutil.which("xdotool") and (os.environ.get("BRAUTODRIVE_X11_DISPLAY") or os.environ.get("DISPLAY")):
+        try:
+            return XdotoolKeySender()
+        except Exception:
+            pass
+    return NullKeySender()
 
 
 def get_key_sender() -> KeySender:

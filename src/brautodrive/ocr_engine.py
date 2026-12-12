@@ -5,14 +5,17 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import logging
 import os
-import queue
+import shlex
 import sys
 import threading
 import time
 from typing import Any, Callable, Optional
 
 from PIL import Image, ImageChops
+
+_log = logging.getLogger(__name__)
 
 try:
     import pytesseract
@@ -52,15 +55,26 @@ def _find_libtesseract() -> tuple[Optional[str], Optional[str]]:
         found = ctypes.util.find_library("libtesseract-5") or ctypes.util.find_library("tesseract")
         return found, None
 
-    # Linux / macOS
+    # Avoid OpenMP multi-thread synchronization overhead on tiny HUD crops.
+    # Must be set before dlopen/ctypes.CDLL loads libtesseract (which links libgomp).
+    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+    # Linux / macOS: probe candidates with ctypes.CDLL so unloadable versions
+    # (e.g. libtesseract.so.5 absent on older distros) fall through to .so.4 / .so.
+    seen: set[str] = set()
     for cand in (
         ctypes.util.find_library("tesseract"),
         "libtesseract.so.5",
         "libtesseract.so.4",
         "libtesseract.so",
     ):
-        if cand:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            ctypes.CDLL(cand)
             return cand, None
+        except OSError:
+            continue
     return None, None
 
 
@@ -75,52 +89,91 @@ class _CtypesTesseract:
             dll_dir = os.path.dirname(lib_path)
             if hasattr(os, "add_dll_directory"):
                 self._dll_dir = os.add_dll_directory(dll_dir)
-        lib = ctypes.CDLL(lib_path)
-        self._lib = lib
-        self._lock = threading.Lock()
-        self._api = None
-        self._last_psm: Optional[int] = None
-        self._last_whitelist: Optional[str] = None
+        try:
+            lib = ctypes.CDLL(lib_path)
+            self._lib = lib
+            self._lock = threading.Lock()
+            self._api = None
+            self._last_psm: Optional[int] = None
+            self._last_whitelist: Optional[str] = None
 
-        lib.TessBaseAPICreate.restype = ctypes.c_void_p
-        lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
-        lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-        lib.TessBaseAPIInit3.restype = ctypes.c_int
-        lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
-        lib.TessBaseAPISetVariable.restype = ctypes.c_bool
-        lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.TessBaseAPISetImage.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
-        lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        lib.TessBaseAPIGetUTF8Text.argtypes = [ctypes.c_void_p]
-        lib.TessBaseAPIGetUTF8Text.restype = ctypes.c_void_p
-        self._has_mean_conf = hasattr(lib, "TessBaseAPIMeanTextConf")
-        if self._has_mean_conf:
-            lib.TessBaseAPIMeanTextConf.argtypes = [ctypes.c_void_p]
-            lib.TessBaseAPIMeanTextConf.restype = ctypes.c_int
-        lib.TessBaseAPIClear.argtypes = [ctypes.c_void_p]
-        lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPICreate.argtypes = []
+            lib.TessBaseAPICreate.restype = ctypes.c_void_p
+            lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIDelete.restype = None
+            lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPIInit3.restype = ctypes.c_int
+            has_init4 = hasattr(lib, "TessBaseAPIInit4")
+            if has_init4:
+                lib.TessBaseAPIInit4.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_char_p),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_char_p),
+                    ctypes.POINTER(ctypes.c_char_p),
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                ]
+                lib.TessBaseAPIInit4.restype = ctypes.c_int
+            lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPISetVariable.restype = ctypes.c_int
+            lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetPageSegMode.restype = None
+            lib.TessBaseAPISetImage.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            lib.TessBaseAPISetImage.restype = None
+            lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetSourceResolution.restype = None
+            lib.TessBaseAPIGetUTF8Text.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIGetUTF8Text.restype = ctypes.c_void_p
+            self._has_mean_conf = hasattr(lib, "TessBaseAPIMeanTextConf")
+            if self._has_mean_conf:
+                lib.TessBaseAPIMeanTextConf.argtypes = [ctypes.c_void_p]
+                lib.TessBaseAPIMeanTextConf.restype = ctypes.c_int
+            lib.TessBaseAPIClear.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIClear.restype = None
+            lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessDeleteText.restype = None
 
-        api = lib.TessBaseAPICreate()
-        if not api:
-            raise RuntimeError("TessBaseAPICreate returned NULL")
-        td_bytes = tessdata_dir.encode("utf-8") if tessdata_dir else None
-        rc = lib.TessBaseAPIInit3(api, td_bytes, lang.encode("utf-8"))
-        if rc != 0:
-            lib.TessBaseAPIDelete(api)
-            raise RuntimeError(f"TessBaseAPIInit3 failed (rc={rc})")
+            api = lib.TessBaseAPICreate()
+            if not api:
+                raise RuntimeError("TessBaseAPICreate returned NULL")
+            td_bytes = tessdata_dir.encode("utf-8") if tessdata_dir else None
+            lang_bytes = lang.encode("utf-8")
+            rc = -1
+            if has_init4:
+                # Pass init-only DAWG disabling flags at init time so Tesseract skips
+                # loading English dictionaries (faster & avoids mangling HUD numbers/units).
+                vars_vec = (ctypes.c_char_p * 2)(b"load_system_dawg", b"load_freq_dawg")
+                vars_vals = (ctypes.c_char_p * 2)(b"0", b"0")
+                rc = lib.TessBaseAPIInit4(
+                    api, td_bytes, lang_bytes, 3, None, 0, vars_vec, vars_vals, 2, 0
+                )
+            if rc != 0:
+                rc = lib.TessBaseAPIInit3(api, td_bytes, lang_bytes)
+            if rc != 0:
+                lib.TessBaseAPIDelete(api)
+                raise RuntimeError(f"TessBaseAPIInit failed (rc={rc})")
 
-        # Disable English dictionary beam search (faster & avoids mangling HUD numbers/units)
-        lib.TessBaseAPISetVariable(api, b"load_system_dawg", b"0")
-        lib.TessBaseAPISetVariable(api, b"load_freq_dawg", b"0")
-        lib.TessBaseAPISetVariable(api, b"debug_file", b"NUL" if sys.platform == "win32" else b"/dev/null")
-        self._api = api
+            lib.TessBaseAPISetVariable(api, b"debug_file", b"NUL" if sys.platform == "win32" else b"/dev/null")
+            self._api = api
+        except Exception:
+            if self._dll_dir is not None:
+                try:
+                    self._dll_dir.close()
+                except Exception:
+                    pass
+                self._dll_dir = None
+            raise
 
     def recognize_with_conf(self, img: Image.Image, psm: int = 7, whitelist: str = "") -> tuple[str, int]:
         g = img if img.mode == "L" else img.convert("L")
@@ -142,8 +195,8 @@ class _CtypesTesseract:
             lib.TessBaseAPISetImage(self._api, buf, w, h, 1, w)
             lib.TessBaseAPISetSourceResolution(self._api, 300)
             ptr = lib.TessBaseAPIGetUTF8Text(self._api)
-            conf = int(lib.TessBaseAPIMeanTextConf(self._api)) if (ptr and self._has_mean_conf) else -1
             try:
+                conf = int(lib.TessBaseAPIMeanTextConf(self._api)) if (ptr and self._has_mean_conf) else -1
                 txt = ctypes.string_at(ptr).decode("utf-8", errors="replace") if ptr else ""
             finally:
                 if ptr:
@@ -185,36 +238,59 @@ class _CtypesTesseractPool:
         self._tessdata_dir = tessdata_dir
         self._lang = lang
         self._max_workers = max(1, int(max_workers))
-        self._pool: queue.LifoQueue[_CtypesTesseract] = queue.LifoQueue()
+        self._cond = threading.Condition()
+        self._idle: list[_CtypesTesseract] = []
         self._all: list[_CtypesTesseract] = []
-        self._create_lock = threading.Lock()
+        self._creating: int = 0
         self._closed = False
         # Eagerly create 1 worker so init failures surface immediately
         first = _CtypesTesseract(lib_path, tessdata_dir=tessdata_dir, lang=lang)
         self._all.append(first)
-        self._pool.put(first)
+        self._idle.append(first)
 
     def _acquire(self) -> Optional[_CtypesTesseract]:
-        if self._closed:
-            return None
-        try:
-            return self._pool.get_nowait()
-        except queue.Empty:
-            pass
-        with self._create_lock:
-            if self._closed:
-                return None
-            if len(self._all) < self._max_workers:
-                worker = _CtypesTesseract(self._lib_path, tessdata_dir=self._tessdata_dir, lang=self._lang)
-                self._all.append(worker)
-                return worker
-        return self._pool.get()
+        while True:
+            should_create = False
+            with self._cond:
+                if self._closed:
+                    return None
+                if self._idle:
+                    return self._idle.pop()
+                if (len(self._all) + self._creating) < self._max_workers:
+                    self._creating += 1
+                    should_create = True
+                else:
+                    self._cond.wait()
+                    continue
+            if should_create:
+                try:
+                    worker = _CtypesTesseract(
+                        self._lib_path, tessdata_dir=self._tessdata_dir, lang=self._lang
+                    )
+                except Exception:
+                    with self._cond:
+                        self._creating -= 1
+                        self._cond.notify_all()
+                    raise
+                with self._cond:
+                    self._creating -= 1
+                    if self._closed:
+                        self._cond.notify_all()
+                        worker.close()
+                        return None
+                    self._all.append(worker)
+                    return worker
 
     def _release(self, worker: _CtypesTesseract) -> None:
-        if self._closed:
+        close_now = False
+        with self._cond:
+            if self._closed:
+                close_now = True
+            else:
+                self._idle.append(worker)
+                self._cond.notify()
+        if close_now:
             worker.close()
-        else:
-            self._pool.put(worker)
 
     def recognize_with_conf(self, img: Image.Image, psm: int = 7, whitelist: str = "") -> tuple[str, int]:
         worker = self._acquire()
@@ -230,16 +306,13 @@ class _CtypesTesseractPool:
         return txt
 
     def close(self) -> None:
-        with self._create_lock:
+        with self._cond:
             self._closed = True
-            workers = list(self._all)
+            idle_workers = list(self._idle)
+            self._idle.clear()
             self._all.clear()
-        while True:
-            try:
-                self._pool.get_nowait()
-            except queue.Empty:
-                break
-        for w in workers:
+            self._cond.notify_all()
+        for w in idle_workers:
             w.close()
 
 
@@ -258,7 +331,6 @@ def get_ocr_engine() -> Optional[_CtypesTesseractPool]:
     with _ENGINE_LOCK:
         if _ENGINE_INIT_TRIED:
             return _ENGINE
-        _ENGINE_INIT_TRIED = True
         try:
             lib_path, td_dir = _find_libtesseract()
             if lib_path:
@@ -269,8 +341,13 @@ def get_ocr_engine() -> Optional[_CtypesTesseractPool]:
                 _ENGINE = _CtypesTesseractPool(
                     lib_path, tessdata_dir=td_dir, lang="eng", max_workers=n_workers
                 )
-        except Exception:
+            else:
+                _log.warning("libtesseract not found; falling back to pytesseract subprocesses")
+        except Exception as exc:
+            _log.warning("Failed to initialize libtesseract pool (%s); falling back to pytesseract", exc)
             _ENGINE = None
+        finally:
+            _ENGINE_INIT_TRIED = True
         return _ENGINE
 
 
@@ -296,7 +373,9 @@ def ocr_recognize_with_conf(img: Image.Image, psm: int = 7, whitelist: str = "")
         return eng.recognize(img, psm=psm, whitelist=whitelist), -1
     if pytesseract is None:
         raise RuntimeError("Neither libtesseract nor pytesseract is available")
-    cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
+    cfg = f"--psm {int(psm)}" + (
+        f" -c {shlex.quote(f'tessedit_char_whitelist={whitelist}')}" if whitelist else ""
+    )
     return pytesseract.image_to_string(img, config=cfg).strip(), -1
 
 
@@ -314,12 +393,14 @@ def _images_similar(
     mad_thresh: float = 1.5,
     px_diff_thresh: int = 18,
     max_changed_ratio: float = 0.005,
+    max_changed_px: int = 16,
 ) -> bool:
     """Fast check whether two grayscale crops are visually identical (for OCR caching).
 
     Uses an exact-bytes fast path first (~5 us), then falls back to Pillow C-level
     difference histogram so tiny compression/AA jitter doesn't bust the cache while
-    even a single digit change (>0.5% pixels shifting by >=18) always invalidates it.
+    even a single digit change (>0.5% pixels or >max_changed_px shifting by >=18)
+    always invalidates it even on large 4K crops.
     """
     if prev_l.size != cur_l.size:
         return False
@@ -331,7 +412,7 @@ def _images_similar(
     if total <= 0:
         return True
     changed = sum(hist[px_diff_thresh:])
-    if (changed / total) > max_changed_ratio:
+    if changed > max_changed_px or (changed / total) > max_changed_ratio:
         return False
     weighted = sum(i * c for i, c in enumerate(hist))
     return (weighted / total) <= mad_thresh
@@ -346,11 +427,13 @@ class RegionOCRCache:
         mad_thresh: float = 1.5,
         px_diff_thresh: int = 18,
         max_changed_ratio: float = 0.005,
+        max_changed_px: int = 16,
     ):
         self.max_age_s = float(max_age_s)
         self.mad_thresh = float(mad_thresh)
         self.px_diff_thresh = int(px_diff_thresh)
         self.max_changed_ratio = float(max_changed_ratio)
+        self.max_changed_px = int(max_changed_px)
         # key -> (prev_l, prev_bytes, timestamp, cached_result)
         self._lock = threading.Lock()
         self._entries: dict[Any, tuple[Image.Image, bytes, float, Any]] = {}
@@ -388,6 +471,7 @@ class RegionOCRCache:
                     mad_thresh=self.mad_thresh,
                     px_diff_thresh=self.px_diff_thresh,
                     max_changed_ratio=self.max_changed_ratio,
+                    max_changed_px=self.max_changed_px,
                 ):
                     self.hits += 1
                     return prev_res

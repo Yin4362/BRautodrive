@@ -62,23 +62,29 @@ def extract_hud_digit_map(img: Image.Image) -> tuple[Optional[np.ndarray], str]:
     sat_red = r - 0.5 * (g + b)
     sat_yel = np.minimum(r, g) - b
 
+    bg_v = float(np.percentile(v, 25))
+    white_ink_cnt = int(((v >= bg_v + 55.0) & (np.abs(sat_red) < 25.0) & (np.abs(sat_yel) < 25.0)).sum())
+
     if float(np.percentile(sat_red, 95)) > 40.0:
-        bg_r = float(np.percentile(r, 25))
-        sig = np.where(sat_red >= 18.0, np.clip(r - bg_r, 0.0, None), 0.0)
-        hi = float(sig.max())
-        if hi < 35.0:
-            return None, "red"
-        return np.clip((sig - 0.35 * hi) / max(1.0, 0.65 * hi), 0.0, 1.0), "red"
+        red_ink_cnt = int(((sat_red >= 35.0) & (r >= 130.0)).sum())
+        if white_ink_cnt < max(12, int(red_ink_cnt * 1.5)):
+            bg_r = float(np.percentile(r, 25))
+            sig = np.where(sat_red >= 18.0, np.clip(r - bg_r, 0.0, None), 0.0)
+            hi = float(sig.max())
+            if hi < 35.0:
+                return None, "red"
+            return np.clip((sig - 0.35 * hi) / max(1.0, 0.65 * hi), 0.0, 1.0), "red"
 
     if float(np.percentile(sat_yel, 95)) > 40.0:
-        bg_v = float(np.percentile(v, 25))
-        sig = np.where(sat_yel >= 18.0, np.clip(v - bg_v, 0.0, None), 0.0)
-        hi = float(sig.max())
-        if hi < 35.0:
-            return None, "yellow"
-        return np.clip((sig - 0.30 * hi) / max(1.0, 0.70 * hi), 0.0, 1.0), "yellow"
+        yel_ink_cnt = int(((sat_yel >= 35.0) & (v >= 130.0)).sum())
+        if white_ink_cnt < max(12, int(yel_ink_cnt * 1.5)):
+            sig = np.where(sat_yel >= 18.0, np.clip(v - bg_v, 0.0, None), 0.0)
+            hi = float(sig.max())
+            if hi < 35.0:
+                return None, "yellow"
+            return np.clip((sig - 0.30 * hi) / max(1.0, 0.70 * hi), 0.0, 1.0), "yellow"
 
-    bg = float(np.percentile(v, 25))
+    bg = bg_v
     hi = float(v.max())
     if hi - bg < 30.0:
         return None, "white"
@@ -182,6 +188,8 @@ def segment_hud_digits(norm: Optional[np.ndarray]) -> list[tuple[int, int, np.nd
 
     # Split wide merged digit blobs (e.g. tight kerning in '41' or '125')
     refined: list[tuple[int, int]] = []
+    search_r = max(3, int(round(gh * 0.25)))
+    min_part_w = max(2, int(round(gh * 0.15)))
     for sx0, sx1 in spans:
         sw = sx1 - sx0
         if sw > gh * 1.05 and sw >= 10:
@@ -190,8 +198,8 @@ def segment_hud_digits(norm: Optional[np.ndarray]) -> list[tuple[int, int, np.nd
             cuts = [sx0]
             for k in range(1, n_parts):
                 est = int(round(sw * k / n_parts))
-                lo = max(cuts[-1] - sx0 + 2, est - 3)
-                hi = min(sw - 2, est + 3)
+                lo = max(cuts[-1] - sx0 + min_part_w, est - search_r)
+                hi = min(sw - min_part_w, est + search_r)
                 if lo <= hi:
                     best = lo + int(np.argmin(col_sum[lo : hi + 1]))
                     cuts.append(sx0 + best)

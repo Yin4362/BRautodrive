@@ -1252,20 +1252,13 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
 
-        # Thread B must not send before Thread A finishes focusing and restoring
-        self.assertEqual(
-            events,
-            [
-                "focus_start",
-                "focus_done",
-                "send:A",
-                "restore:prev-win:desk-1",
-                "focus_start",
-                "focus_done",
-                "send:B",
-                "restore:prev-win:desk-1",
-            ],
-        )
+        # Both threads must send strictly after focus_done and before restore, sharing
+        # the active focus session without blocking urgent concurrent inputs (e.g. AWS/EB).
+        self.assertEqual(events[:2], ["focus_start", "focus_done"])
+        self.assertEqual(events[-1], "restore:prev-win:desk-1")
+        self.assertEqual(set(events[2:-1]), {"send:A", "send:B"})
+        self.assertEqual(events.count("focus_start"), 1)
+        self.assertEqual(events.count("restore:prev-win:desk-1"), 1)
 
         # If journalctl misses the nonce, settle_sec must still be awaited
         focuser2 = KWinWindowFocuser(restore_focus=True, settle_sec=0.06, restore_delay_sec=0.01)

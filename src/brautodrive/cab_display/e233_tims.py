@@ -33,6 +33,13 @@ FG_MUTED = "#9ca3af"
 FG_LIGHT = "#e5e7eb"
 
 
+def _finite(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
 def _polar(cx: float, cy: float, r: float, deg: float) -> tuple[float, float]:
     rad = math.radians(deg - 90.0)
     return cx + r * math.cos(rad), cy + r * math.sin(rad)
@@ -65,6 +72,16 @@ class E233TIMSPanel(tk.Frame):
 
         self._build_layout()
         self.update_telemetry(self._last_tel)
+
+    def destroy(self) -> None:
+        aid = self._pulse_after_id
+        self._pulse_after_id = None
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+        super().destroy()
 
     def _build_layout(self) -> None:
         self.columnconfigure(0, weight=1, uniform="e233_mon")
@@ -338,6 +355,8 @@ class E233TIMSPanel(tk.Frame):
         self._dial_photo = ImageTk.PhotoImage(img)
 
     def _draw_mini_dials(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.mini_canvas
         c.delete("all")
         w = max(120, c.winfo_width() if c.winfo_width() > 20 else 148)
@@ -346,9 +365,11 @@ class E233TIMSPanel(tk.Frame):
         cy = h - 8.0
         r = min(half * 0.38, h * 0.65)
 
+        a_hat = _finite(tel.a_hat_mps2) or 0.0
+        h_pos = _finite(tel.handle_pos) or 0.0
         for idx, (val_deg, label) in enumerate((
-            (max(-75.0, min(75.0, (tel.a_hat_mps2 / 1.2) * 75.0)), "m/s²"),
-            (max(-75.0, min(75.0, tel.handle_pos * 75.0)), tel.handle_label[:4]),
+            (max(-75.0, min(75.0, (a_hat / 1.2) * 75.0)), "m/s²"),
+            (max(-75.0, min(75.0, h_pos * 75.0)), tel.handle_label[:4]),
         )):
             cx = half * (0.5 + idx)
             c.create_arc(cx - r, cy - r, cx + r, cy + r, start=0, extent=180, style=tk.ARC, outline="#9ca3af", width=2)
@@ -358,6 +379,8 @@ class E233TIMSPanel(tk.Frame):
             c.create_text(cx, cy - r * 0.42, text=label, fill="#d1d5db", font=(MONO_FONT, 7, "bold"))
 
     def _draw_bc_mr_bars(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.bc_canvas
         c.delete("all")
         w = max(120, c.winfo_width() if c.winfo_width() > 20 else 148)
@@ -365,15 +388,27 @@ class E233TIMSPanel(tk.Frame):
         y_top, y_bot = 18, h - 8
         bar_h = max(40, y_bot - y_top)
 
+        half_w = w / 2.0
+        bar_w = max(14, min(22, int(w * 0.14)))
+        bc_x0 = 6
+        bc_x1 = bc_x0 + bar_w
+        mr_x0 = max(int(half_w) + 2, bc_x1 + 28)
+        mr_x1 = min(w - 28, mr_x0 + bar_w)
+        if mr_x1 <= mr_x0 + 8:
+            bar_w = max(10, int((w - 60) / 2))
+            bc_x0 = 4
+            bc_x1 = bc_x0 + bar_w
+            mr_x0 = int(half_w) + 2
+            mr_x1 = mr_x0 + bar_w
+
         # BC bar (left)
-        bc_x0, bc_x1 = 10, 34
         c.create_text((bc_x0 + bc_x1) / 2.0, 8, text="BC kPa", fill="#d1d5db", font=(MONO_FONT, 7, "bold"))
         c.create_rectangle(bc_x0, y_top, bc_x1, y_bot, fill="#1c2024", outline="#4b525c")
         # 200 kPa dashed line
         y_200 = y_bot - 0.25 * bar_h
         c.create_line(bc_x0, y_200, bc_x1, y_200, fill="#f59e0b", dash=(2, 2))
 
-        is_eb = "EB" in tel.handle_label.upper()
+        is_eb = "EB" in (tel.handle_label or "").upper()
         sup = etcs_supervision_state(tel)
         bc_kpa = e233_bc_kpa(tel.handle_pos, is_eb=is_eb, red_intervention=(sup == "intervention"))
         bc_ratio = min(1.0, bc_kpa / 800.0)
@@ -387,7 +422,6 @@ class E233TIMSPanel(tk.Frame):
             c.create_text(bc_x1 + 3, yy, text=str(kpa), anchor="w", fill=FG_MUTED, font=(MONO_FONT, 7))
 
         # MR bar (right)
-        mr_x0, mr_x1 = w - 58, w - 38
         c.create_text((mr_x0 + mr_x1) / 2.0, 8, text="MR kPa", fill="#d1d5db", font=(MONO_FONT, 7, "bold"))
         c.create_rectangle(mr_x0, y_top, mr_x1, y_bot, fill="#1c2024", outline="#4b525c")
         mr_fill_y = y_bot - 0.55 * bar_h
@@ -408,6 +442,8 @@ class E233TIMSPanel(tk.Frame):
         )
 
     def _draw_speedometer(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.spd_canvas
         c.delete("all")
         w = max(180, c.winfo_width() if c.winfo_width() > 20 else 210)
@@ -427,13 +463,16 @@ class E233TIMSPanel(tk.Frame):
             tx, ty = _polar(cx, cy, size * 0.275, deg)
             c.create_text(tx, ty, text=str(v), fill=FG_LIGHT, font=(MONO_FONT, 8, "bold"))
 
-        eff_lim = tel.civil_limit_mph if tel.civil_limit_mph is not None else tel.effective_limit_mph
+        eff_lim = tel.effective_limit_mph
+        v_env = _finite(tel.v_env_mph)
+        v_ref = _finite(tel.v_ref_mph)
+        now_spd = _finite(tel.now_speed_mph)
         x0, y0, x1, y1 = cx - r_arc, cy - r_arc, cx + r_arc, cy + r_arc
         if eff_lim is not None:
             s, e = _tk_arc_angles(-135.0, _e233_mph_to_deg(eff_lim))
             c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline="#4ade80", width=4)
-            if tel.v_env_mph is not None and tel.v_env_mph < eff_lim:
-                s2, e2 = _tk_arc_angles(_e233_mph_to_deg(tel.v_env_mph), _e233_mph_to_deg(eff_lim))
+            if v_env is not None and v_env < eff_lim:
+                s2, e2 = _tk_arc_angles(_e233_mph_to_deg(v_env), _e233_mph_to_deg(eff_lim))
                 c.create_arc(
                     x0, y0, x1, y1,
                     start=s2, extent=e2,
@@ -442,14 +481,14 @@ class E233TIMSPanel(tk.Frame):
                     width=4,
                 )
 
-        if tel.v_ref_mph is not None:
-            rdeg = _e233_mph_to_deg(tel.v_ref_mph)
+        if v_ref is not None:
+            rdeg = _e233_mph_to_deg(v_ref)
             tip = _polar(cx, cy, r_arc - 7, rdeg)
             b1 = _polar(cx, cy, r_arc + 3, rdeg - 4.0)
             b2 = _polar(cx, cy, r_arc + 3, rdeg + 4.0)
             c.create_polygon(*tip, *b1, *b2, fill="#38bdf8", outline="")
 
-        spd = tel.now_speed_mph if tel.now_speed_mph is not None else 0.0
+        spd = now_spd if now_spd is not None else 0.0
         sdeg = _e233_mph_to_deg(spd)
         tip = _polar(cx, cy, size * 0.37, sdeg)
         bl = _polar(cx, cy, 3.0, sdeg - 90.0)
@@ -460,22 +499,25 @@ class E233TIMSPanel(tk.Frame):
         # Bottom-right italic digital speed tucked in open dial gap
         sup = etcs_supervision_state(tel)
         dig_clr = "#ef4444" if sup == "intervention" else ("#fde047" if sup in ("warning", "overspeed") else "#ffffff")
-        spd_txt = str(int(round(tel.now_speed_mph))) if tel.now_speed_mph is not None else "--"
+        spd_txt = str(int(round(now_spd))) if now_spd is not None else "--"
         c.create_text(cx + size * 0.18, cy + size * 0.31, text=spd_txt, anchor="e", fill=dig_clr, font=(MONO_FONT, 19, "bold italic"))
         c.create_text(cx + size * 0.20, cy + size * 0.32, text="mph", anchor="w", fill="#d1d5db", font=(MONO_FONT, 8))
 
-        ref_txt = str(int(round(tel.v_ref_mph))) if tel.v_ref_mph is not None else "--"
+        ref_txt = str(int(round(v_ref))) if v_ref is not None else "--"
         lim_txt = str(eff_lim) if eff_lim is not None else "--"
         c.create_text(8, h - 8, text=f"LIM {lim_txt} · REF {ref_txt}", anchor="sw", fill="#fde047", font=(MONO_FONT, 8, "bold"))
 
     def _draw_progress_bar(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.prog_canvas
         c.delete("all")
         w = max(140, c.winfo_width() if c.winfo_width() > 20 else 260)
         h = 22
         cy = h / 2.0
         c.create_line(8, cy, w - 8, cy, fill=BG_SCREEN, width=4)
-        ratio = 1.0 - log_distance_ratio(tel.target_dist_m, 1000.0) if tel.target_dist_m is not None else 0.0
+        tgt_dist = _finite(tel.target_dist_m)
+        ratio = 1.0 - log_distance_ratio(tgt_dist, 1000.0) if tgt_dist is not None else 0.0
         px = 8 + max(0.0, min(1.0, ratio)) * (w - 16)
         c.create_line(8, cy, px, cy, fill="#86efac", width=5)
         c.create_oval(px - 5, cy - 5, px + 5, cy + 5, fill="#86efac", outline="#14532d", width=2)
@@ -498,6 +540,8 @@ class E233TIMSPanel(tk.Frame):
         self._pulse_after_id = self.after(500, _tick)
 
     def _apply_pulse_styles(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         if tel.ready_to_depart and tel.goa_mode == GoAMode.GOA2:
             bg = "#4ade80" if self._pulse_phase else "#16a34a"
             for btn in (self.ato_start_l, self.ato_start_r):
@@ -524,6 +568,8 @@ class E233TIMSPanel(tk.Frame):
     def update_telemetry(self, tel: CabTelemetry) -> None:
         """Render the latest telemetry snapshot onto the E233 Glass Cockpit + TIMS."""
         self._last_tel = tel
+        if not self.winfo_exists():
+            return
         self._draw_mini_dials(tel)
         self._draw_bc_mr_bars(tel)
         self._draw_speedometer(tel)
@@ -545,17 +591,26 @@ class E233TIMSPanel(tk.Frame):
             fg="#052e16" if is_cruise else FG_MUTED,
         )
 
-        is_braking = tel.handle_pos < -0.02
+        h_pos = _finite(tel.handle_pos) or 0.0
+        a_hat = _finite(tel.a_hat_mps2) or 0.0
+        now_spd = _finite(tel.now_speed_mph)
+        tgt_dist = _finite(tel.target_dist_m)
+        arr_mi = _finite(tel.arr_mi)
+        v_env = _finite(tel.v_env_mph)
+
+        is_braking = h_pos < -0.02
         self.vlamps["ato"].config(bg="#86efac" if tel.auto_drive else BG_LAMP_OFF, fg="#052e16" if tel.auto_drive else "#6b7280")
-        self.vlamps["pat"].config(bg="#fde047" if tel.v_env_mph is not None else BG_LAMP_OFF, fg="#1c1917" if tel.v_env_mph is not None else "#6b7280")
+        self.vlamps["pat"].config(bg="#fde047" if v_env is not None else BG_LAMP_OFF, fg="#1c1917" if v_env is not None else "#6b7280")
         self.vlamps["b_act"].config(bg="#fb923c" if is_braking else BG_LAMP_OFF, fg="#1c1917" if is_braking else "#6b7280")
         self.vlamps["b_rel"].config(bg="#86efac" if not is_braking else BG_LAMP_OFF, fg="#052e16" if not is_braking else "#6b7280")
         self.vlamps["plat"].config(bg="#38bdf8" if tel.at_plat else BG_LAMP_OFF, fg="#082f49" if tel.at_plat else "#6b7280")
         self.vlamps["mark"].config(bg="#fde047" if tel.stop_mark else BG_LAMP_OFF, fg="#1c1917" if tel.stop_mark else "#6b7280")
 
+        is_eb = "EB" in (tel.handle_label or "").upper()
+        eb_lit = is_eb or tel.regime == "eb"
         self.pill_eb.config(
-            bg="#dc2626" if (tel.aws_trig or tel.signal_aspect == "RED") else "#3a3f46",
-            fg="#ffffff" if (tel.aws_trig or tel.signal_aspect == "RED") else FG_MUTED,
+            bg="#dc2626" if eb_lit else "#3a3f46",
+            fg="#ffffff" if eb_lit else FG_MUTED,
         )
         self.pill_hold.config(
             bg="#eab308" if tel.regime in ("hold", "creep") else "#3a3f46",
@@ -563,16 +618,16 @@ class E233TIMSPanel(tk.Frame):
         )
         self.pill_notch.config(
             text=tel.handle_label[:4] if tel.handle_label else "--",
-            bg="#b45309" if is_braking else ("#0369a1" if tel.handle_pos > 0.02 else "#1c2024"),
-            fg="#ffffff" if abs(tel.handle_pos) > 0.02 else FG_LIGHT,
+            bg="#b45309" if is_braking else ("#0369a1" if h_pos > 0.02 else "#1c2024"),
+            fg="#ffffff" if abs(h_pos) > 0.02 else FG_LIGHT,
         )
-        self.acc_lbl.config(text=f"{tel.a_hat_mps2:+.2f} m/s²")
+        self.acc_lbl.config(text=f"{a_hat:+.2f} m/s²")
 
         # Monitor 2 TIMS
         self.tims_clock_lbl.config(text=tel.current_hms)
-        spd_txt = f"{int(round(tel.now_speed_mph))} mph" if tel.now_speed_mph is not None else "-- mph"
+        spd_txt = f"{int(round(now_spd))} mph" if now_spd is not None else "-- mph"
         self.tims_spd_lbl.config(text=spd_txt)
-        self.tims_dist_lbl.config(text=f"{int(round(tel.target_dist_m))} m" if tel.target_dist_m is not None else "-- m")
+        self.tims_dist_lbl.config(text=f"{int(round(tgt_dist))} m" if tgt_dist is not None else "-- m")
         self.tims_goa_lbl.config(text=f"ATO {tel.goa_mode.value}")
         self.tims_train_lbl.config(text=f"列車 {tel.train_name[:14]}")
         sig_clr = "#ef4444" if tel.signal_aspect == "RED" else ("#fde047" if tel.signal_aspect in ("Y", "YY") else "#4ade80")
@@ -581,8 +636,8 @@ class E233TIMSPanel(tk.Frame):
 
         if tel.at_plat:
             self.tims_next_lbl.config(text="AT PLATFORM")
-        elif tel.arr_mi is not None:
-            self.tims_next_lbl.config(text=f"NEXT STOP · {tel.arr_mi:.2f} mi")
+        elif arr_mi is not None:
+            self.tims_next_lbl.config(text=f"NEXT STOP · {arr_mi:.2f} mi")
         else:
             self.tims_next_lbl.config(text="NEXT STOP · --")
 
@@ -594,9 +649,9 @@ class E233TIMSPanel(tk.Frame):
                 text="閉" if tel.doors_closed else "開",
                 bg="#eab308" if tel.doors_closed else "#38bdf8",
             )
-        spd_pos = (tel.now_speed_mph or 0.0) > 0.5
+        spd_pos = (now_spd or 0.0) > 0.5
         for uc in self.unit_cars:
-            if tel.handle_pos > 0.02:
+            if h_pos > 0.02:
                 uc.config(bg="#22c55e")
             elif is_braking and spd_pos:
                 uc.config(bg="#06b6d4")

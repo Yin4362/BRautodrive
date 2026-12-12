@@ -38,6 +38,13 @@ MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 MAX_MPH = 125.0
 
 
+def _finite(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
 def _polar(cx: float, cy: float, r: float, deg: float) -> tuple[float, float]:
     rad = math.radians(deg - 90.0)
     return cx + r * math.cos(rad), cy + r * math.sin(rad)
@@ -94,6 +101,16 @@ class ETCSDMIPanel(tk.Frame):
 
         self._build_layout()
         self.update_telemetry(self._last_tel)
+
+    def destroy(self) -> None:
+        aid = self._pulse_after_id
+        self._pulse_after_id = None
+        if aid is not None:
+            try:
+                self.after_cancel(aid)
+            except tk.TclError:
+                pass
+        super().destroy()
 
     def _cell(self, parent: tk.Misc, **kw) -> tk.Frame:
         return tk.Frame(
@@ -361,6 +378,8 @@ class ETCSDMIPanel(tk.Frame):
         self._dial_photo = ImageTk.PhotoImage(img)
 
     def _draw_csg(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.csg_canvas
         c.delete("all")
         w = max(200, c.winfo_width() if c.winfo_width() > 20 else self._dial_size)
@@ -384,8 +403,11 @@ class ETCSDMIPanel(tk.Frame):
         sup = etcs_supervision_state(tel)
         hub_bg, hub_fg, a1_bg = etcs_supervision_colors(sup)
 
-        eff_lim = tel.civil_limit_mph if tel.civil_limit_mph is not None else tel.effective_limit_mph
+        eff_lim = tel.effective_limit_mph
         tgt_spd = tel.target_speed_mph
+        v_env = _finite(tel.v_env_mph)
+        v_ref = _finite(tel.v_ref_mph)
+        now_spd = _finite(tel.now_speed_mph)
         x0, y0, x1, y1 = cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring
 
         if eff_lim is not None:
@@ -400,8 +422,8 @@ class ETCSDMIPanel(tk.Frame):
                 c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=ring_clr, width=9)
 
             # Braking envelope warning arc
-            if tel.v_env_mph is not None and tel.v_env_mph < eff_lim:
-                env_deg = _mph_to_deg(tel.v_env_mph)
+            if v_env is not None and v_env < eff_lim:
+                env_deg = _mph_to_deg(v_env)
                 s, e = _tk_arc_angles(env_deg, perm_deg)
                 env_clr = ETCS_RED if sup == "intervention" else ETCS_ORANGE
                 c.create_arc(x0, y0, x1, y1, start=s, extent=e, style=tk.ARC, outline=env_clr, width=9)
@@ -416,15 +438,15 @@ class ETCSDMIPanel(tk.Frame):
             c.create_line(px1, py1, px2, py2, fill=hook_clr, width=5)
 
         # Cyan ATO v_ref triangle
-        if tel.v_ref_mph is not None:
-            rdeg = _mph_to_deg(tel.v_ref_mph)
+        if v_ref is not None:
+            rdeg = _mph_to_deg(v_ref)
             tip = _polar(cx, cy, r_ring - 10, rdeg)
             b1 = _polar(cx, cy, r_ring + 3, rdeg - 3.8)
             b2 = _polar(cx, cy, r_ring + 3, rdeg + 3.8)
             c.create_polygon(*tip, *b1, *b2, fill="#38bdf8", outline="")
 
         # Speed needle + filled supervision-colored center hub
-        spd_val = tel.now_speed_mph if tel.now_speed_mph is not None else 0.0
+        spd_val = now_spd if now_spd is not None else 0.0
         sdeg = _mph_to_deg(spd_val)
         n_tip = _polar(cx, cy, size * 0.36, sdeg)
         n_l = _polar(cx, cy, 4.5, sdeg - 90.0)
@@ -433,7 +455,7 @@ class ETCSDMIPanel(tk.Frame):
 
         r_hub = size * 0.105
         c.create_oval(cx - r_hub, cy - r_hub, cx + r_hub, cy + r_hub, fill=hub_bg, outline="")
-        spd_txt = str(int(round(tel.now_speed_mph))) if tel.now_speed_mph is not None else "--"
+        spd_txt = str(int(round(now_spd))) if now_spd is not None else "--"
         c.create_text(cx, cy, text=spd_txt, fill=hub_fg, font=(MONO_FONT, 16, "bold"))
 
         # Bottom B6 (Limit), B7 (Mode), and ATO GoA tag
@@ -449,6 +471,8 @@ class ETCSDMIPanel(tk.Frame):
         self.a1_lbl.config(bg=a1_bg, fg=ETCS_WHITE if a1_bg == ETCS_RED else (ETCS_BLACK if a1_bg != ETCS_DARK_BLUE else ETCS_DARK_BLUE))
 
     def _draw_distance_bar(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.a3_canvas
         c.delete("all")
         w = max(40, c.winfo_width() if c.winfo_width() > 10 else 44)
@@ -463,18 +487,21 @@ class ETCSDMIPanel(tk.Frame):
             c.create_text(bx0 - 3, yy, text=str(lbl_m), anchor="e", fill=ETCS_MEDIUM_GREY, font=(MONO_FONT, 7))
             c.create_line(bx0, yy, bx1, yy, fill=ETCS_DARK_GREY)
 
-        ratio = log_distance_ratio(tel.target_dist_m, 1000.0)
+        tgt_dist = _finite(tel.target_dist_m)
+        ratio = log_distance_ratio(tgt_dist, 1000.0)
         if ratio > 0.0:
             fill_y = y_bot - ratio * (y_bot - y_top)
             sup = etcs_supervision_state(tel)
-            clr = ETCS_RED if sup == "intervention" else (ETCS_YELLOW if tel.v_env_mph is not None else ETCS_GREY)
+            clr = ETCS_RED if sup == "intervention" else (ETCS_YELLOW if _finite(tel.v_env_mph) is not None else ETCS_GREY)
             c.create_rectangle(bx0 + 1, fill_y, bx1 - 1, y_bot - 1, fill=clr, outline="")
 
-        self.a2_lbl.config(text=f"{int(round(tel.target_dist_m))}" if tel.target_dist_m is not None else "--")
+        self.a2_lbl.config(text=f"{int(round(tgt_dist))}" if tgt_dist is not None else "--")
         tgt = tel.target_speed_mph
         self.a4_lbl.config(text=str(tgt) if tgt is not None else "--")
 
     def _draw_planning_area(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         c = self.plan_canvas
         c.delete("all")
         w = max(160, c.winfo_width() if c.winfo_width() > 20 else 210)
@@ -497,18 +524,21 @@ class ETCSDMIPanel(tk.Frame):
 
         # PASP speed profile block
         pasp_w = max(20, w - x_trk_end - 8)
-        lim = tel.civil_limit_mph or tel.effective_limit_mph or 0
+        lim = tel.effective_limit_mph or 0
         tgt = tel.target_speed_mph if tel.target_speed_mph is not None else lim
         lim_w = max(12.0, (min(MAX_MPH, lim) / MAX_MPH) * pasp_w) if lim > 0 else 0.0
 
-        dist_r = log_distance_ratio(tel.target_dist_m, 2000.0)
+        tgt_dist = _finite(tel.target_dist_m)
+        dist_r = log_distance_ratio(tgt_dist, 2000.0)
         y_mark = y_bot - dist_r * (y_bot - y_top)
 
         if lim_w > 0:
-            if tgt < lim and tel.target_dist_m is not None:
-                c.create_rectangle(x_trk_end + 2, y_mark, x_trk_end + 2 + lim_w, y_bot, fill=ETCS_PASP_LIGHT, outline=ETCS_GREY)
-                tgt_w = max(6.0, (min(MAX_MPH, tgt) / MAX_MPH) * pasp_w)
-                c.create_rectangle(x_trk_end + 2, y_top, x_trk_end + 2 + tgt_w, y_mark, fill=ETCS_PASP_DARK, outline=ETCS_YELLOW)
+            if tgt < lim and tgt_dist is not None:
+                if (y_bot - y_mark) > 1.0:
+                    c.create_rectangle(x_trk_end + 2, y_mark, x_trk_end + 2 + lim_w, y_bot, fill=ETCS_PASP_LIGHT, outline=ETCS_GREY)
+                if (y_mark - y_top) > 1.0:
+                    tgt_w = max(6.0, (min(MAX_MPH, tgt) / MAX_MPH) * pasp_w)
+                    c.create_rectangle(x_trk_end + 2, y_top, x_trk_end + 2 + tgt_w, y_mark, fill=ETCS_PASP_DARK, outline=ETCS_YELLOW)
                 c.create_text(x_trk_end + 8, y_top + 10, text=str(tgt), anchor="w", fill=ETCS_YELLOW, font=(MONO_FONT, 8, "bold"))
             else:
                 c.create_rectangle(x_trk_end + 2, y_top, x_trk_end + 2 + lim_w, y_bot, fill=ETCS_PASP_LIGHT, outline=ETCS_GREY)
@@ -550,6 +580,8 @@ class ETCSDMIPanel(tk.Frame):
         self._pulse_after_id = self.after(500, _tick)
 
     def _apply_pulse_styles(self, tel: CabTelemetry) -> None:
+        if not self.winfo_exists():
+            return
         if tel.ready_to_depart and tel.goa_mode == GoAMode.GOA2:
             bg = "#22c55e" if self._pulse_phase else "#15803d"
             for btn in (self.ato_start_l, self.ato_start_r):
@@ -573,6 +605,8 @@ class ETCSDMIPanel(tk.Frame):
     def update_telemetry(self, tel: CabTelemetry) -> None:
         """Render the latest telemetry snapshot onto the ETCS DMI widgets."""
         self._last_tel = tel
+        if not self.winfo_exists():
+            return
         self._draw_csg(tel)
         self._draw_distance_bar(tel)
         self._draw_planning_area(tel)
@@ -589,10 +623,11 @@ class ETCSDMIPanel(tk.Frame):
         )
 
         # Area D next stop
+        arr_mi = _finite(tel.arr_mi)
         if tel.at_plat:
             self.d_next_lbl.config(text="AT PLATFORM")
-        elif tel.arr_mi is not None:
-            self.d_next_lbl.config(text=f"NEXT {tel.arr_mi:.2f} mi")
+        elif arr_mi is not None:
+            self.d_next_lbl.config(text=f"NEXT {arr_mi:.2f} mi")
         else:
             self.d_next_lbl.config(text="NEXT --")
 
@@ -604,8 +639,9 @@ class ETCSDMIPanel(tk.Frame):
             lbl.config(text=_compact_dmi_log(line))
 
         # Area G timetable & accel
+        a_hat = _finite(tel.a_hat_mps2)
         self.g_time_lbl.config(text=f"{tel.depart_hm}  {tel.current_hms}")
-        self.g_accel_lbl.config(text=f"a: {tel.a_hat_mps2:+.2f} m/s²")
+        self.g_accel_lbl.config(text=f"a: {a_hat if a_hat is not None else 0.0:+.2f} m/s²")
         self.g_hdl_lbl.config(
             text=tel.handle_label,
             fg=ETCS_RED if tel.handle_label == "EB" else ETCS_WHITE,

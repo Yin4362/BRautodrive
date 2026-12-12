@@ -30,17 +30,18 @@
   "read_interval": 0.25,
   "speed_limit_read_interval": 0.08,
   "display_mode": "classic",
-  "window_alpha": 0.89,
-  "goa_mode": "GoA3",
+  "window_alpha": 1.0,
+  "goa_mode": "GoA4",
   "ato_start_hotkey": "LAlt+RAlt",
   "goa4": {
     "policy": "coins_per_min",
     "service_types": [
+      "Intercity",
       "Shuttle"
     ],
     "allowed_destinations": [
-      "Fayre",
-      "Brynmouth"
+      "Pencarn",
+      "Cuffley"
     ],
     "excluded_destinations": [],
     "spread_mode": false,

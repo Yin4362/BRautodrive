@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import os
+import queue
 import sys
 import threading
 import tkinter as tk
@@ -19,14 +20,15 @@ from .ocr import (
     classify_remind_ui,
     count_dots,
     has_color,
+    has_shunt_signal,
     has_stop_mark,
     ocr_dist_variants,
     ocr_img,
     ocr_speed_digits,
     parse_arrsta_dist,
     parse_signal_distance,
-    read_throttle_bar,
-    read_two_handle_brake_bar,
+    read_throttle_bar_state,
+    read_two_handle_brake_state,
     read_two_handle_power_bar,
 )
 from .platform_win import configure_tesseract, setup_windows_environment
@@ -163,6 +165,10 @@ def normalize_box(
     """Normalize arbitrary (x1, y1, x2, y2) into a clamped {left, top, width, height} dict."""
     lx, rx = int(round(min(x1, x2))), int(round(max(x1, x2)))
     ty, by = int(round(min(y1, y2))), int(round(max(y1, y2)))
+    if img_w is not None and (rx <= 0 or lx >= img_w):
+        return None
+    if img_h is not None and (by <= 0 or ty >= img_h):
+        return None
     lx = max(0, lx)
     ty = max(0, ty)
     if img_w is not None:
@@ -344,20 +350,29 @@ def evaluate_region_preview(key: str, crop_img: Image.Image, profile: RegionProf
     try:
         if mode == "signal":
             dots = count_dots(crop_img, min_area=profile.min_dot_area)
-            stop_mark = has_stop_mark(crop_img, dots=dots)
-            return f"Dots Y:{dots[0]} R:{dots[1]} L:{dots[2]} G:{dots[3]} | StopMark: {stop_mark}"
+            shunt_sig = has_shunt_signal(crop_img, dots=dots, min_area=profile.min_dot_area)
+            stop_mark = False if shunt_sig else has_stop_mark(
+                crop_img,
+                dots=dots,
+                min_area=profile.min_dot_area,
+                shunt_sig=shunt_sig,
+            )
+            shunt_txt = " | Shunt: True" if shunt_sig else ""
+            return f"Dots Y:{dots[0]} R:{dots[1]} L:{dots[2]} G:{dots[3]} | StopMark: {stop_mark}{shunt_txt}"
 
         if mode == "throttle":
-            pos = read_throttle_bar(crop_img)
+            pos, in_eb = read_throttle_bar_state(crop_img)
             if pos is None:
                 return "Throttle: 未偵測到紅色油門條"
-            return f"Throttle: {pos:+.2f} ({pos * 100:+.0f}%)"
+            eb_tag = " [EB]" if in_eb else ""
+            return f"Throttle: {pos:+.2f} ({pos * 100:+.0f}%){eb_tag}"
 
         if mode == "two_handle_brake":
-            pos = read_two_handle_brake_bar(crop_img)
+            pos, in_eb = read_two_handle_brake_state(crop_img)
             if pos is None:
                 return "Brake: 未偵測到紅色煞車條"
-            return f"Brake: {pos * 100:.0f}% ({pos:.2f})"
+            eb_tag = " [EB]" if in_eb else ""
+            return f"Brake: {pos * 100:.0f}% ({pos:.2f}){eb_tag}"
 
         if mode == "two_handle_power":
             pos = read_two_handle_power_bar(crop_img)
@@ -486,15 +501,24 @@ class RegionEditorWindow:
         self._syncing_spinboxes: bool = False
         self._loading_profile: bool = False
         self._needs_fit: bool = True
-        self._undo_stack: list[dict[str, dict[str, int]]] = []
-        self._redo_stack: list[dict[str, dict[str, int]]] = []
+        self._undo_stack: list[dict[str, object]] = []
+        self._redo_stack: list[dict[str, object]] = []
         self._ocr_seq: int = 0
         self._ocr_after_id: Optional[str] = None
+        self._fit_after_id: Optional[str] = None
+        self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._ui_poll_after_id: Optional[str] = None
+        self._ocr_lock = threading.Lock()
+        self._capturer_lock = threading.Lock()
+        self._ocr_pending: Optional[tuple[int, str, Image.Image, RegionProfile]] = None
+        self._ocr_worker_running: bool = False
+        self._grab_in_progress: bool = False
         self._closed: bool = False
 
         self._build_ui()
         self._load_profile_into_ui(self.working_profile)
         self._bind_events()
+        self._poll_ui_queue()
 
         if self.image is None and self.frame_provider is not None:
             snap = self.frame_provider()
@@ -502,9 +526,39 @@ class RegionEditorWindow:
                 self.set_image(snap)
         elif self.image is not None:
             self._needs_fit = True
-            self.win.after(50, self._fit_if_needed)
+            self._fit_after_id = self.win.after(50, self._fit_if_needed)
 
         self.win.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _enqueue_ui(self, fn: Callable[[], None]) -> None:
+        if not self._closed:
+            self._ui_queue.put(fn)
+
+    def _poll_ui_queue(self) -> None:
+        self._ui_poll_after_id = None
+        if self._closed:
+            return
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for _ in range(32):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self._closed:
+                return
+            try:
+                fn()
+            except tk.TclError:
+                return
+        if not self._closed:
+            try:
+                self._ui_poll_after_id = self.win.after(20, self._poll_ui_queue)
+            except tk.TclError:
+                pass
 
     # ------------------------------------------------------------------
     # UI construction
@@ -898,8 +952,34 @@ class RegionEditorWindow:
         suffix = " *" if self.dirty else ""
         self.win.title(f"BRautodrive — 畫面區域編輯器 (Region Editor){suffix}")
 
+    def _make_undo_snapshot(
+        self,
+        regions: Optional[dict[str, dict[str, int]]] = None,
+    ) -> dict[str, object]:
+        return {
+            "regions": copy.deepcopy(self.working_profile.regions if regions is None else regions),
+            "reference_size": tuple(self.working_profile.reference_size),
+            "two_handle_hud_shift_x": int(getattr(self.working_profile, "two_handle_hud_shift_x", 0)),
+        }
+
+    def _apply_undo_snapshot(self, snap: dict[str, object]) -> None:
+        self.working_profile.regions = copy.deepcopy(snap["regions"])  # type: ignore[arg-type]
+        ref_size = snap.get("reference_size")
+        if isinstance(ref_size, tuple) and len(ref_size) == 2:
+            self.working_profile.reference_size = (int(ref_size[0]), int(ref_size[1]))
+        shift_x = int(snap.get("two_handle_hud_shift_x", 0))  # type: ignore[arg-type]
+        self.working_profile.two_handle_hud_shift_x = shift_x
+        self._loading_profile = True
+        try:
+            self.ref_w_var.set(str(self.working_profile.reference_size[0]))
+            self.ref_h_var.set(str(self.working_profile.reference_size[1]))
+            self.two_handle_shift_var.set(str(shift_x))
+        finally:
+            self._loading_profile = False
+        self._update_scale_button()
+
     def _push_undo_state(self, snapshot: Optional[dict[str, dict[str, int]]] = None) -> None:
-        snap = copy.deepcopy(self.working_profile.regions if snapshot is None else snapshot)
+        snap = self._make_undo_snapshot(snapshot)
         if self._undo_stack and self._undo_stack[-1] == snap:
             return
         self._undo_stack.append(snap)
@@ -910,8 +990,8 @@ class RegionEditorWindow:
     def _undo(self, _event=None) -> None:
         if self._is_text_widget_focused() or not self._undo_stack:
             return
-        self._redo_stack.append(copy.deepcopy(self.working_profile.regions))
-        self.working_profile.regions = self._undo_stack.pop()
+        self._redo_stack.append(self._make_undo_snapshot())
+        self._apply_undo_snapshot(self._undo_stack.pop())
         self._set_dirty(True)
         self._refresh_region_list()
         self._sync_spinboxes_from_selected()
@@ -922,14 +1002,21 @@ class RegionEditorWindow:
     def _redo(self, _event=None) -> None:
         if self._is_text_widget_focused() or not self._redo_stack:
             return
-        self._undo_stack.append(copy.deepcopy(self.working_profile.regions))
-        self.working_profile.regions = self._redo_stack.pop()
+        self._undo_stack.append(self._make_undo_snapshot())
+        self._apply_undo_snapshot(self._redo_stack.pop())
         self._set_dirty(True)
         self._refresh_region_list()
         self._sync_spinboxes_from_selected()
         self._redraw()
         self._update_crop_preview()
         self.status_var.set("已重做區域變更 (Redo)")
+
+    def _on_ctrl_z(self, event) -> None:
+        # Respect actual Shift modifier rather than uppercase keysym (Caps Lock)
+        if bool(getattr(event, "state", 0) & 0x0001):
+            self._redo(event)
+        else:
+            self._undo(event)
 
     def _bind_events(self) -> None:
         self.canvas.bind("<Configure>", self._on_canvas_configure)
@@ -952,8 +1039,8 @@ class RegionEditorWindow:
         self.win.bind("<Escape>", self._on_escape)
         self.win.bind("<Control-s>", lambda _e: self._save_profile())
         self.win.bind("<Control-S>", lambda _e: self._save_profile())
-        self.win.bind("<Control-z>", self._undo)
-        self.win.bind("<Control-Z>", self._redo)
+        self.win.bind("<Control-z>", self._on_ctrl_z)
+        self.win.bind("<Control-Z>", self._on_ctrl_z)
         self.win.bind("<Control-Shift-Z>", self._redo)
         self.win.bind("<Control-y>", self._redo)
         self.win.bind("<Control-Y>", self._redo)
@@ -1068,9 +1155,13 @@ class RegionEditorWindow:
         self.status_var.set(f"已複製為：{name}（尚未儲存）")
 
     def _delete_profile(self) -> None:
-        name = self.working_profile.name
-        if name not in self.profiles:
-            messagebox.showinfo("尚未儲存", f"設定檔「{name}」尚未儲存，無需刪除。", parent=self.win)
+        name = self.current_profile_name
+        if not name or name not in self.profiles:
+            messagebox.showinfo(
+                "尚未儲存",
+                f"設定檔「{self.working_profile.name}」尚未儲存，無需刪除。",
+                parent=self.win,
+            )
             return
         if len(self.profiles) <= 1:
             messagebox.showwarning("無法刪除", "至少必須保留一個區域設定檔。", parent=self.win)
@@ -1220,25 +1311,61 @@ class RegionEditorWindow:
             self.set_image(img)
             return
 
-        # Standalone mode: lazily open a capturer
-        try:
-            if self._own_capturer is None:
-                self.status_var.set("正在開啟畫面擷取裝置（若為 Wayland 請選擇遊戲視窗）...")
-                self.win.update_idletasks()
-                self._own_capturer = create_capturer()
-                self._own_capturer.open()
-            img = self._own_capturer.grab_frame()
-        except Exception as exc:
-            if self._own_capturer is not None:
-                self._own_capturer.close()
-                self._own_capturer = None
-            messagebox.showerror("抓取失敗", f"畫面擷取失敗：{exc}", parent=self.win)
+        # Standalone mode: lazily open a capturer off the Tk main thread so Wayland
+        # portal dialogs do not freeze the UI.
+        if self._grab_in_progress:
             return
+        self._grab_in_progress = True
+        self.status_var.set("正在開啟畫面擷取裝置（若為 Wayland 請選擇遊戲視窗）...")
 
-        if img is None:
-            messagebox.showinfo("尚無畫面", "目前無法擷取到畫面，請再試一次或改用「載入圖片」。", parent=self.win)
-            return
-        self.set_image(img)
+        def _grab_worker() -> None:
+            with self._capturer_lock:
+                cap = self._own_capturer
+            created_new = False
+            try:
+                if cap is None:
+                    cap = create_capturer()
+                    created_new = True
+                    cap.open()
+                grabbed = cap.grab_frame()
+                err = None
+            except Exception as exc:
+                if cap is not None:
+                    try:
+                        cap.close()
+                    except Exception:
+                        pass
+                    cap = None
+                grabbed = None
+                err = exc
+
+            with self._capturer_lock:
+                if self._closed:
+                    if cap is not None:
+                        try:
+                            cap.close()
+                        except Exception:
+                            pass
+                    return
+                self._own_capturer = cap
+
+            def _finish() -> None:
+                self._grab_in_progress = False
+                if self._closed:
+                    return
+                if err is not None:
+                    self.status_var.set("畫面擷取失敗")
+                    messagebox.showerror("抓取失敗", f"畫面擷取失敗：{err}", parent=self.win)
+                    return
+                if grabbed is None:
+                    self.status_var.set("目前無法擷取到畫面")
+                    messagebox.showinfo("尚無畫面", "目前無法擷取到畫面，請再試一次或改用「載入圖片」。", parent=self.win)
+                    return
+                self.set_image(grabbed)
+
+            self._enqueue_ui(_finish)
+
+        threading.Thread(target=_grab_worker, daemon=True).start()
 
     def _load_image_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -1388,6 +1515,14 @@ class RegionEditorWindow:
     # ------------------------------------------------------------------
 
     def _fit_if_needed(self, force: bool = False) -> None:
+        self._fit_after_id = None
+        if self._closed:
+            return
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
         cw = self.canvas.winfo_width()
         ch = self.canvas.winfo_height()
         if cw > 20 and ch > 20:
@@ -1601,7 +1736,7 @@ class RegionEditorWindow:
 
         if self._drag_mode == "draw":
             sx, sy = self._drag_start_img
-            box = normalize_box(sx, sy, ix, iy, img_w=img_w, img_h=img_h, min_size=2)
+            box = normalize_box(sx, sy, ix, iy, img_w=img_w, img_h=img_h, min_size=3)
             if box is not None:
                 self.working_profile.regions[self._drag_key] = box
                 self._drag_changed = True
@@ -1777,6 +1912,8 @@ class RegionEditorWindow:
 
     def _run_ocr_preview(self) -> None:
         self._ocr_after_id = None
+        if self._closed:
+            return
         crop = self._get_selected_crop()
         if crop is None:
             self.ocr_result_var.set("OCR: (無可測試區域)")
@@ -1787,17 +1924,34 @@ class RegionEditorWindow:
         prof_snap = copy.deepcopy(self.working_profile)
         self.ocr_result_var.set("辨識中...")
 
+        with self._ocr_lock:
+            self._ocr_pending = (seq, key, crop, prof_snap)
+            if self._ocr_worker_running:
+                return
+            self._ocr_worker_running = True
+
         def worker():
-            res = evaluate_region_preview(key, crop, prof_snap)
+            while not self._closed:
+                with self._ocr_lock:
+                    task = self._ocr_pending
+                    self._ocr_pending = None
+                    if task is None:
+                        self._ocr_worker_running = False
+                        return
+                t_seq, t_key, t_crop, t_prof = task
+                res = evaluate_region_preview(t_key, t_crop, t_prof)
 
-            def apply():
-                if not self._closed and seq == self._ocr_seq:
-                    self.ocr_result_var.set(res)
+                def apply(result_seq=t_seq, result_text=res):
+                    if not self._closed and result_seq == self._ocr_seq:
+                        try:
+                            if self.win.winfo_exists():
+                                self.ocr_result_var.set(result_text)
+                        except tk.TclError:
+                            pass
 
-            try:
-                self.win.after(0, apply)
-            except tk.TclError:
-                pass
+                self._enqueue_ui(apply)
+            with self._ocr_lock:
+                self._ocr_worker_running = False
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1808,19 +1962,23 @@ class RegionEditorWindow:
     def _on_close(self) -> None:
         if not self._confirm_discard_if_dirty():
             return
-        self._closed = True
-        if self._ocr_after_id is not None:
+        with self._capturer_lock:
+            self._closed = True
+            cap = self._own_capturer
+            self._own_capturer = None
+        for attr in ("_ui_poll_after_id", "_ocr_after_id", "_fit_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.win.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        if cap is not None:
             try:
-                self.win.after_cancel(self._ocr_after_id)
-            except tk.TclError:
-                pass
-            self._ocr_after_id = None
-        if self._own_capturer is not None:
-            try:
-                self._own_capturer.close()
+                cap.close()
             except Exception:
                 pass
-            self._own_capturer = None
         self.win.destroy()
 
 

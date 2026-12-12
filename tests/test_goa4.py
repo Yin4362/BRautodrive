@@ -702,16 +702,15 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual(len(pointer.events), 3)
         self.assertEqual((pointer.events[2]["x"], pointer.events[2]["y"]), (150.0, 280.0))
 
-        # 4) CONFIRM_START -> click Start Route, record visit, enter wait_hud_ready
+        # 4) CONFIRM_START -> click Start Route, enter wait_hud_ready (visit deferred until HUD ready)
         act4 = ctrl.step(frame, hud_visible=False, now=5.0, active=True)
         self.assertEqual(act4.state, "wait_hud_ready")
         self.assertTrue(act4.pause_ato)
         self.assertEqual(len(pointer.events), 4)
         self.assertEqual((pointer.events[3]["x"], pointer.events[3]["y"]), (1100.0, 990.0))
-        self.assertEqual(ctrl.visit_counts.get("Cuffley"), 1)
-        self.assertEqual(ctrl.visit_order, ["Cuffley"])
+        self.assertEqual(ctrl.visit_counts, {})
 
-        # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks (with screen=NONE) to resume ATO
+        # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks (with screen=NONE) to resume ATO & record visit
         act5 = ctrl.step(frame, hud_visible=True, now=6.0, active=True)
         self.assertEqual(act5.state, "wait_hud_ready")
         self.assertFalse(act5.resume_ato)
@@ -720,6 +719,8 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertEqual(act6.state, "idle")
         self.assertTrue(act6.resume_ato)
         self.assertFalse(act6.pause_ato)
+        self.assertEqual(ctrl.visit_counts.get("Cuffley"), 1)
+        self.assertEqual(ctrl.visit_order, ["Cuffley"])
 
     def test_inactive_mode_pauses_ato_without_clicking(self):
         frame = self._dummy_frame()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import threading
 import time
 from typing import Optional
 
@@ -26,6 +27,7 @@ class StatusSnapshot:
     auto_drive: bool = False
     auto_limit: bool = True
     throttle_mode: str = "arcade"
+    eb_active: bool = False
     has_red: bool = False
     red_hold: bool = False
     shunt_sig: bool = False
@@ -60,6 +62,9 @@ def compute_status_badges(snap: StatusSnapshot) -> tuple[StatusBadge, ...]:
 
     if not snap.auto_limit:
         badges.append(StatusBadge("limit_off", "自動限速:關", "#475569", "#e2e8f0"))
+
+    if snap.eb_active:
+        badges.append(StatusBadge("eb", "緊急煞車 (EB)", "#991b1b", "#ffffff"))
 
     if snap.red_hold:
         badges.append(StatusBadge("red_hold", "紅燈停車等待", "#991b1b", "#fee2e2"))
@@ -121,6 +126,8 @@ def infer_log_level(message: str) -> str:
     """Infer severity tag ('error', 'warn', 'action', 'info') from status text."""
     if any(tok in message for tok in ("失敗", "錯誤")):
         return "error"
+    if any(tok in message for tok in ("自動關閉", "關閉柴油", "關閉電池")):
+        return "action"
     if any(tok in message for tok in ("紅燈", "AWS", "未偵測到", "暫停", "關閉")):
         return "warn"
     if any(
@@ -161,12 +168,17 @@ class StatusLogBuffer:
     def __init__(self, max_entries: int = 100, dedup_window_s: float = 5.0) -> None:
         self.max_entries = max(1, int(max_entries))
         self.dedup_window_s = max(0.0, float(dedup_window_s))
+        self._lock = threading.RLock()
         self._entries: deque[LogEntry] = deque(maxlen=self.max_entries)
         self._last_time: float = -1e9
 
     @property
     def entries(self) -> tuple[LogEntry, ...]:
-        return tuple(self._entries)
+        with self._lock:
+            return tuple(
+                LogEntry(e.timestamp, e.message, e.level, e.count)
+                for e in self._entries
+            )
 
     def append(
         self,
@@ -189,21 +201,23 @@ class StatusLogBuffer:
         t_now = time.monotonic() if now is None else float(now)
         lvl = level or infer_log_level(clean)
 
-        if (
-            self._entries
-            and self._entries[-1].message == clean
-            and self._entries[-1].level == lvl
-            and (t_now - self._last_time) <= self.dedup_window_s
-        ):
-            self._entries[-1].count += 1
-            self._entries[-1].timestamp = ts
-            self._last_time = t_now
-            return True, True
+        with self._lock:
+            if (
+                self._entries
+                and self._entries[-1].message == clean
+                and self._entries[-1].level == lvl
+                and (t_now - self._last_time) <= self.dedup_window_s
+            ):
+                self._entries[-1].count += 1
+                self._entries[-1].timestamp = ts
+                self._last_time = t_now
+                return True, True
 
-        self._entries.append(LogEntry(timestamp=ts, message=clean, level=lvl, count=1))
-        self._last_time = t_now
-        return True, False
+            self._entries.append(LogEntry(timestamp=ts, message=clean, level=lvl, count=1))
+            self._last_time = t_now
+            return True, False
 
     def clear(self) -> None:
-        self._entries.clear()
-        self._last_time = -1e9
+        with self._lock:
+            self._entries.clear()
+            self._last_time = -1e9

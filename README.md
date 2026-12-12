@@ -206,11 +206,14 @@ BRautodrive/
 ├── profiles/
 │   ├── trains.json                          # Train control profiles & learned brake/traction curves
 │   ├── regions.json                         # Screen-resolution HUD capture region profiles
-│   └── settings.json                        # Persisted ATO physics, timing, display, GoA4 & IO settings
+│   ├── electrification.json                 # Station OHLE / boundary / non-electrified map for bi/tri-mode trains
+│   └── settings.json                        # Local runtime ATO physics, timing, display, GoA4 & IO settings (gitignored)
+├── scripts/
+│   └── sober-x11.sh                         # Optional nested Xwayland/gamescope launcher for Sober on Linux
 ├── docs/
 │   └── research/
 │       └── ato-implementation-and-physics.md # Physics & control architecture reference
-├── tests/                                   # Unit tests (ATO, GoA4, OCR, cab displays, settings, capture/input)
+├── tests/                                   # Unit tests (ATO, GoA4, OCR, HUD pipeline, power mode, cab displays, settings, capture/input)
 └── src/
     └── brautodrive/
         ├── __init__.py                      # Package version
@@ -220,13 +223,16 @@ BRautodrive/
         ├── capture.py                       # Capture backends (Win32 PrintWindow, DXGI, mss, PipeWire Wayland)
         ├── config.py                        # Default regions, thresholds & timing constants
         ├── controls.py                      # Key simulation workers & Arcade speed helpers
+        ├── digit_templates.py               # Fast template-matching digit recognizer for HUD speed/limit crops
         ├── goa4.py                          # GoA4 route filter/policy engine & continuation state machine
         ├── goa4_vision.py                   # GoA4 screen detector, route card segmenter & Consist Stats OCR
+        ├── hud_pipeline.py                  # Headless HUD jump/teleport filters, occlusion guard & per-route loop state
         ├── input_backend.py                 # Input backends (Win32 SendInput, ViGEm X360, PostMessage, DirectInput, evdev+KWin, xdotool)
         ├── ocr.py                           # HUD preprocessing, signal/shunt/gauge/power-bar/prompt parsers
         ├── ocr_engine.py                    # In-process libtesseract worker pool (ctypes) & pixel-diff OCR cache
         ├── platform_win.py                  # Win32 DPI, Roblox window discovery/geometry & Tesseract discovery
         ├── pointer_backend.py               # Pointer backends for GoA4 (Win32 SendInput + focuser, evdev, xdotool)
+        ├── power_mode.py                    # Bi-mode / tri-mode proactive & reactive power changeover controller
         ├── profiles.py                      # JSON train & region profile persistence
         ├── region_editor.py                 # Interactive HUD Region Profile Editor GUI
         ├── settings.py                      # Settings schema, validation & JSON persistence

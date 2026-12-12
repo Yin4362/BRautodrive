@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import time
 from typing import Callable, Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 # Canonical key name -> (Win32 VK code, Linux evdev keycode, Tk keysyms)
 _KEY_TABLE: dict[str, tuple[int, int, tuple[str, ...]]] = {
@@ -44,13 +47,33 @@ def normalize_key_token(token: str) -> str:
     return _ALIASES.get(t, t)
 
 
+def is_valid_hotkey_token(token: str) -> bool:
+    """Return True if a normalized hotkey token maps to a supported key."""
+    if token in _KEY_TABLE:
+        return True
+    if len(token) == 1 and ("a" <= token <= "z" or "0" <= token <= "9"):
+        return True
+    if token.startswith("f") and token[1:].isdigit():
+        fn = int(token[1:])
+        return 1 <= fn <= 12
+    return False
+
+
 def parse_hotkey_chord(chord: str) -> tuple[str, ...]:
-    """Parse a '+'-separated chord string into unique normalized key tokens."""
+    """Parse a '+'-separated chord string into unique valid normalized key tokens."""
     seen: list[str] = []
+    invalid: list[str] = []
     for part in str(chord).split("+"):
         tok = normalize_key_token(part)
-        if tok and tok not in seen:
+        if not tok:
+            continue
+        if not is_valid_hotkey_token(tok):
+            invalid.append(tok)
+            continue
+        if tok not in seen:
             seen.append(tok)
+    if invalid:
+        logger.warning("Ignoring unmappable hotkey token(s): %s", ", ".join(invalid))
     return tuple(seen) if seen else ("lalt", "ralt")
 
 
@@ -158,10 +181,13 @@ class GlobalHotkeyListener:
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._last_fire_t: float = -1e9
+        self._fire_debounce_s: float = 0.15
 
     @property
     def chord_label(self) -> str:
-        return "+".join(t.upper() for t in self._tokens)
+        with self._lock:
+            return "+".join(t.upper() for t in self._tokens)
 
     def set_chord(self, chord: str) -> None:
         tokens = parse_hotkey_chord(chord)
@@ -171,18 +197,24 @@ class GlobalHotkeyListener:
             self._tk_detector.set_chord(tokens)
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_ev.clear()
-        if sys.platform == "win32":
-            self._thread = threading.Thread(target=self._run_win32, daemon=True)
-            self._thread.start()
-        elif sys.platform == "linux":
-            self._thread = threading.Thread(target=self._run_linux_evdev, daemon=True)
-            self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_ev.clear()
+            if sys.platform == "win32":
+                self._thread = threading.Thread(target=self._run_win32, daemon=True)
+                self._thread.start()
+            elif sys.platform == "linux":
+                self._thread = threading.Thread(target=self._run_linux_evdev, daemon=True)
+                self._thread.start()
 
     def stop(self) -> None:
-        self._stop_ev.set()
+        with self._lock:
+            self._stop_ev.set()
+            t = self._thread
+            self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.5)
 
     def bind_tk_widget(self, widget) -> None:
         """Attach local Tkinter key bindings as an always-available fallback."""
@@ -198,22 +230,34 @@ class GlobalHotkeyListener:
             with self._lock:
                 self._tk_detector.on_key_event(tok, False)
 
+        def _on_focus_out(_ev):
+            with self._lock:
+                self._tk_detector.update_pressed_set(set())
+
         try:
             widget.bind("<KeyPress>", _on_press, add="+")
             widget.bind("<KeyRelease>", _on_release, add="+")
+            widget.bind("<FocusOut>", _on_focus_out, add="+")
         except Exception:
             pass
 
     def _fire(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._last_fire_t) < self._fire_debounce_s:
+                return
+            self._last_fire_t = now
         try:
             self._on_trigger()
         except Exception:
-            pass
+            logger.debug("Hotkey trigger callback raised", exc_info=True)
 
     def _run_win32(self) -> None:
         try:
             import ctypes
-            user32 = ctypes.windll.user32
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            user32.GetAsyncKeyState.restype = ctypes.c_short
         except Exception:
             return
 
@@ -229,7 +273,7 @@ class GlobalHotkeyListener:
                 fired = self._detector.update_pressed_set(pressed)
             if fired:
                 self._fire()
-            time.sleep(self._poll_interval_s)
+            self._stop_ev.wait(self._poll_interval_s)
 
     def _run_linux_evdev(self) -> None:
         try:
@@ -243,6 +287,10 @@ class GlobalHotkeyListener:
             for path in evdev.list_devices():
                 try:
                     dev = evdev.InputDevice(path)
+                    dev_name = str(getattr(dev, "name", "") or "")
+                    if "brautodrive" in dev_name.lower():
+                        dev.close()
+                        continue
                     caps = dev.capabilities()
                     if evdev.ecodes.EV_KEY in caps:
                         keys = set(caps[evdev.ecodes.EV_KEY])
@@ -262,8 +310,30 @@ class GlobalHotkeyListener:
             return
 
         try:
-            while not self._stop_ev.is_set():
-                r, _, _ = select.select(devices, [], [], 0.15)
+            while not self._stop_ev.is_set() and devices:
+                try:
+                    r, _, _ = select.select(devices, [], [], 0.15)
+                except (OSError, ValueError):
+                    # Prune any disconnected/closed descriptors
+                    alive = []
+                    for dev in devices:
+                        try:
+                            if dev.fd >= 0:
+                                select.select([dev], [], [], 0.0)
+                                alive.append(dev)
+                                continue
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            dev.close()
+                        except Exception:
+                            pass
+                    devices = alive
+                    if not devices:
+                        break
+                    continue
+
+                dead_devs = []
                 for dev in r:
                     try:
                         for ev in dev.read():
@@ -283,7 +353,18 @@ class GlobalHotkeyListener:
                                 if fired:
                                     self._fire()
                     except OSError:
-                        continue
+                        dead_devs.append(dev)
+
+                if dead_devs:
+                    for dev in dead_devs:
+                        try:
+                            devices.remove(dev)
+                        except ValueError:
+                            pass
+                        try:
+                            dev.close()
+                        except Exception:
+                            pass
         finally:
             for dev in devices:
                 try:

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import logging
 import math
 import os
+import sys
 from typing import Optional
 
 from .ato import ATOParams
@@ -15,7 +17,9 @@ from .config import (
     READ_INTERVAL,
     SPEED_LIMIT_READ_INTERVAL,
 )
-from .profiles import _profiles_dir
+from .profiles import _atomic_write_json, _parse_bool_field, _profiles_dir
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -69,22 +73,26 @@ MAX_OCR_WORKERS = 4
 
 
 def _parse_clamped_float(raw: object, default: float, min_val: float, max_val: float) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return max(min_val, min(max_val, default))
     try:
         val = float(raw)  # type: ignore[arg-type]
         if not math.isfinite(val):
             val = default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         val = default
     return max(min_val, min(max_val, val))
 
 
 def _parse_clamped_int(raw: object, default: int, min_val: int, max_val: int) -> int:
-    if isinstance(raw, bool):
-        return default
+    if isinstance(raw, bool) or raw is None:
+        return max(min_val, min(max_val, default))
     try:
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return max(min_val, min(max_val, default))
         val = int(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
+    except (TypeError, ValueError, OverflowError):
+        return max(min_val, min(max_val, default))
     return max(min_val, min(max_val, val))
 
 
@@ -92,8 +100,10 @@ def _parse_optional_nonneg_int(raw: object) -> Optional[int]:
     if raw is None or raw == "" or isinstance(raw, bool):
         return None
     try:
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
         return max(0, int(raw))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -113,7 +123,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     # Physics & Braking
     SettingSpec("physics", "a_service", "常用煞車減速度 (a_service)", "m/s²", 0.20, 1.50, "ATO 進站/停紅燈的標準減速度"),
     SettingSpec("physics", "a_max_brake", "最大常用煞車 (a_max_brake)", "m/s²", 0.40, 2.00, "滿煞車手柄 (-1.0) 的預設減速度"),
-    SettingSpec("physics", "a_max_tract", "最大牽引加速度 (a_max_tract)", "m/s²", 0.20, 2.00, "滿油門手柄 (+1.0) 的預設加速度"),
+    SettingSpec("physics", "a_max_tract", "最大牽引加速度 (a_max_tract)", "m/s²", 0.20, 2.50, "滿油門手柄 (+1.0) 的預設加速度"),
     SettingSpec("physics", "j_max", "收尾加加速度限制 (j_max)", "m/s³", 0.05, 1.00, "停車前平順收尾 (flare-out) 的 jerk 上限"),
     SettingSpec("physics", "t_delay", "反應延遲補償 (t_delay)", "s", 0.10, 3.00, "OCR + 迴圈 + 煞車建立時間補償"),
     SettingSpec("physics", "a_signal_approach", "黃燈減速度 (a_signal_approach)", "m/s²", 0.20, 1.50, "遠距單黃/雙黃訊號的舒適減速度"),
@@ -176,7 +186,8 @@ class GoA4Settings:
         if not isinstance(data, dict):
             return defaults
 
-        policy = str(data.get("policy", defaults.policy)).strip()
+        raw_policy = data.get("policy")
+        policy = str(raw_policy).strip() if raw_policy is not None else defaults.policy
         if policy not in VALID_GOA4_POLICIES:
             policy = defaults.policy
 
@@ -190,20 +201,31 @@ class GoA4Settings:
                 if canonical is not None and canonical not in service_types:
                     service_types.append(canonical)
 
-        filter_fallback = str(data.get("filter_fallback", defaults.filter_fallback)).strip().lower()
+        raw_ff = data.get("filter_fallback")
+        filter_fallback = str(raw_ff).strip().lower() if raw_ff is not None else defaults.filter_fallback
         if filter_fallback not in VALID_FILTER_FALLBACKS:
             filter_fallback = defaults.filter_fallback
+
+        min_dur = _parse_optional_nonneg_int(data.get("min_duration_mins"))
+        max_dur = _parse_optional_nonneg_int(data.get("max_duration_mins"))
+        if min_dur is not None and max_dur is not None and min_dur > max_dur:
+            max_dur = min_dur
+
+        min_st = _parse_optional_nonneg_int(data.get("min_stops"))
+        max_st = _parse_optional_nonneg_int(data.get("max_stops"))
+        if min_st is not None and max_st is not None and min_st > max_st:
+            max_st = min_st
 
         return cls(
             policy=policy,
             service_types=service_types,
             allowed_destinations=_parse_str_list(data.get("allowed_destinations")),
             excluded_destinations=_parse_str_list(data.get("excluded_destinations")),
-            spread_mode=bool(data.get("spread_mode", defaults.spread_mode)),
-            min_duration_mins=_parse_optional_nonneg_int(data.get("min_duration_mins")),
-            max_duration_mins=_parse_optional_nonneg_int(data.get("max_duration_mins")),
-            min_stops=_parse_optional_nonneg_int(data.get("min_stops")),
-            max_stops=_parse_optional_nonneg_int(data.get("max_stops")),
+            spread_mode=_parse_bool_field(data.get("spread_mode"), defaults.spread_mode),
+            min_duration_mins=min_dur,
+            max_duration_mins=max_dur,
+            min_stops=min_st,
+            max_stops=max_st,
             filter_fallback=filter_fallback,
             max_scrolls=_parse_clamped_int(data.get("max_scrolls"), defaults.max_scrolls, 0, 10),
             poll_interval_sec=_parse_clamped_float(data.get("poll_interval_sec"), defaults.poll_interval_sec, 0.1, 10.0),
@@ -280,20 +302,39 @@ class AppSettings:
     target_window: str = ""
     auto_focus: bool = True
     restore_focus: bool = True
-    focus_settle_ms: int = 50
-    restore_delay_ms: int = 35
+    focus_settle_ms: int = 50 if sys.platform == "win32" else 220
+    restore_delay_ms: int = 35 if sys.platform == "win32" else 100
     ocr_backend: str = "auto"
     ocr_workers: int = 2
 
     @classmethod
     def from_dict(cls, data: dict) -> "AppSettings":
         defaults = cls()
+        if not isinstance(data, dict):
+            return defaults
         kwargs: dict[str, object] = {}
         for key, spec in SPECS_BY_KEY.items():
             if key in data:
                 kwargs[key] = _parse_clamped_float(data[key], getattr(defaults, key), spec.min_val, spec.max_val)
 
-        dm = str(data.get("display_mode", defaults.display_mode)).strip().lower()
+        # Cross-field physics invariants
+        a_max_brake = float(kwargs.get("a_max_brake", defaults.a_max_brake))
+        a_service = float(kwargs.get("a_service", defaults.a_service))
+        if a_service > a_max_brake:
+            kwargs["a_service"] = a_max_brake
+
+        plat_in_start = float(kwargs.get("plat_in_start_mph", defaults.plat_in_start_mph))
+        plat_creep_min = float(kwargs.get("plat_creep_min_mph", defaults.plat_creep_min_mph))
+        if plat_creep_min > plat_in_start:
+            kwargs["plat_creep_min_mph"] = plat_in_start
+
+        overspeed_margin = float(kwargs.get("overspeed_brake_margin_mph", defaults.overspeed_brake_margin_mph))
+        cruise_grace = float(kwargs.get("cruise_grace_mph", defaults.cruise_grace_mph))
+        if cruise_grace > overspeed_margin:
+            kwargs["cruise_grace_mph"] = overspeed_margin
+
+        raw_dm = data.get("display_mode")
+        dm = str(raw_dm).strip().lower() if raw_dm is not None else defaults.display_mode
         kwargs["display_mode"] = dm if dm in VALID_DISPLAY_MODES else defaults.display_mode
 
         kwargs["window_alpha"] = _parse_clamped_float(
@@ -303,28 +344,33 @@ class AppSettings:
             MAX_WINDOW_ALPHA,
         )
 
-        gm = str(data.get("goa_mode", defaults.goa_mode)).strip()
+        raw_gm = data.get("goa_mode")
+        gm = str(raw_gm).strip() if raw_gm is not None else defaults.goa_mode
         kwargs["goa_mode"] = gm if gm in VALID_GOA_MODES else defaults.goa_mode
 
-        hk = str(data.get("ato_start_hotkey", defaults.ato_start_hotkey)).strip()
+        raw_hk = data.get("ato_start_hotkey")
+        hk = str(raw_hk).strip() if raw_hk is not None else ""
         kwargs["ato_start_hotkey"] = hk if hk else defaults.ato_start_hotkey
 
         kwargs["goa4"] = GoA4Settings.from_dict(data.get("goa4"))
 
-        cb = str(data.get("capture_backend", defaults.capture_backend)).strip().lower()
+        raw_cb = data.get("capture_backend")
+        cb = str(raw_cb).strip().lower() if raw_cb is not None else defaults.capture_backend
         kwargs["capture_backend"] = cb if cb in VALID_CAPTURE_BACKENDS else defaults.capture_backend
 
-        ib = str(data.get("input_backend", defaults.input_backend)).strip().lower()
+        raw_ib = data.get("input_backend")
+        ib = str(raw_ib).strip().lower() if raw_ib is not None else defaults.input_backend
         kwargs["input_backend"] = ib if ib in VALID_INPUT_BACKENDS else defaults.input_backend
 
-        pb = str(data.get("pointer_backend", defaults.pointer_backend)).strip().lower()
+        raw_pb = data.get("pointer_backend")
+        pb = str(raw_pb).strip().lower() if raw_pb is not None else defaults.pointer_backend
         kwargs["pointer_backend"] = pb if pb in VALID_POINTER_BACKENDS else defaults.pointer_backend
 
         tw = data.get("target_window", defaults.target_window)
         kwargs["target_window"] = "" if tw is None else str(tw).strip()
 
-        kwargs["auto_focus"] = bool(data.get("auto_focus", defaults.auto_focus))
-        kwargs["restore_focus"] = bool(data.get("restore_focus", defaults.restore_focus))
+        kwargs["auto_focus"] = _parse_bool_field(data.get("auto_focus"), defaults.auto_focus)
+        kwargs["restore_focus"] = _parse_bool_field(data.get("restore_focus"), defaults.restore_focus)
         kwargs["focus_settle_ms"] = _parse_clamped_int(
             data.get("focus_settle_ms"),
             defaults.focus_settle_ms,
@@ -338,7 +384,8 @@ class AppSettings:
             MAX_RESTORE_DELAY_MS,
         )
 
-        ob = str(data.get("ocr_backend", defaults.ocr_backend)).strip().lower()
+        raw_ob = data.get("ocr_backend")
+        ob = str(raw_ob).strip().lower() if raw_ob is not None else defaults.ocr_backend
         kwargs["ocr_backend"] = ob if ob in VALID_OCR_BACKENDS else defaults.ocr_backend
         kwargs["ocr_workers"] = _parse_clamped_int(
             data.get("ocr_workers"),
@@ -349,25 +396,36 @@ class AppSettings:
 
         return cls(**kwargs)
 
-    def apply_runtime_env(self) -> None:
-        """Synchronize Capture, Input, Focus, and OCR settings into process env vars."""
+    def apply_runtime_env(self, *, preserve_existing: bool = False) -> None:
+        """Synchronize Capture, Input, Focus, and OCR settings into process env vars.
+
+        When ``preserve_existing=True`` (used at startup), existing shell environment
+        overrides are preserved instead of being overwritten or cleared by ``"auto"``.
+        """
         def _set_or_clear(name: str, value: str, clear_when: tuple[str, ...] = ("", "auto")) -> None:
             v = value.strip()
             if v.lower() in clear_when:
-                os.environ.pop(name, None)
-            else:
+                if not preserve_existing:
+                    os.environ.pop(name, None)
+            elif not (preserve_existing and name in os.environ):
                 os.environ[name] = v
+
+        def _set_val(name: str, value: str) -> None:
+            if preserve_existing:
+                os.environ.setdefault(name, value)
+            else:
+                os.environ[name] = value
 
         _set_or_clear("BRAUTODRIVE_CAPTURE", self.capture_backend)
         _set_or_clear("BRAUTODRIVE_INPUT", self.input_backend)
         _set_or_clear("BRAUTODRIVE_POINTER", self.pointer_backend)
         _set_or_clear("BRAUTODRIVE_TARGET_WINDOW", self.target_window, clear_when=("",))
-        os.environ["BRAUTODRIVE_AUTO_FOCUS"] = "1" if self.auto_focus else "0"
-        os.environ["BRAUTODRIVE_RESTORE_FOCUS"] = "1" if self.restore_focus else "0"
-        os.environ["BRAUTODRIVE_FOCUS_SETTLE_MS"] = str(int(self.focus_settle_ms))
-        os.environ["BRAUTODRIVE_RESTORE_DELAY_MS"] = str(int(self.restore_delay_ms))
+        _set_val("BRAUTODRIVE_AUTO_FOCUS", "1" if self.auto_focus else "0")
+        _set_val("BRAUTODRIVE_RESTORE_FOCUS", "1" if self.restore_focus else "0")
+        _set_val("BRAUTODRIVE_FOCUS_SETTLE_MS", str(int(self.focus_settle_ms)))
+        _set_val("BRAUTODRIVE_RESTORE_DELAY_MS", str(int(self.restore_delay_ms)))
         _set_or_clear("BRAUTODRIVE_OCR_BACKEND", self.ocr_backend)
-        os.environ["BRAUTODRIVE_OCR_WORKERS"] = str(int(self.ocr_workers))
+        _set_val("BRAUTODRIVE_OCR_WORKERS", str(int(self.ocr_workers)))
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {}
@@ -420,8 +478,10 @@ def validate_setting_value(key: str, raw: str) -> tuple[Optional[float], Optiona
         return None, f"未知參數：{key}"
     try:
         val = float(str(raw).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"{spec.label} 必須是數字"
+    if not math.isfinite(val):
+        return None, f"{spec.label} 必須是有限數字"
     if not (spec.min_val <= val <= spec.max_val):
         return None, f"{spec.label} 必須介於 {spec.min_val:g} 與 {spec.max_val:g} 之間"
     return val, None
@@ -439,18 +499,14 @@ def load_app_settings(path: Optional[str] = None) -> AppSettings:
             data = json.load(f)
         if isinstance(data, dict):
             return AppSettings.from_dict(data)
-    except (OSError, ValueError, TypeError):
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, TypeError) as exc:
+        _log.warning("Failed to load settings from %s (%s); using defaults", p, exc)
     return AppSettings()
 
 
 def save_app_settings(settings: AppSettings, path: Optional[str] = None) -> str:
     """Persist settings to ``profiles/settings.json`` and return the written path."""
     p = path or settings_json_path()
-    parent = os.path.dirname(p)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(settings.to_dict(), f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    return p
+    return _atomic_write_json(p, settings.to_dict())

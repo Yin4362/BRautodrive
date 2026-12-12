@@ -1,0 +1,27 @@
+{
+  "_comment": "British Railway station electrification map for bi-mode/tri-mode switching. Values: 'ohle' (25kV AC overhead), 'boundary' (OHLE hub bordering unelectrified track), 'third_rail' (750V DC), 'none' (unelectrified). Users may add/edit stations freely.",
+  "stations": {
+    "cuffley": "ohle",
+    "cuffley siding": "ohle",
+    "ashby-in-kirkside": "ohle",
+    "wallsend": "ohle",
+    "norrington": "ohle",
+    "stirling street": "ohle",
+    "hulme heath": "ohle",
+    "astley": "ohle",
+    "forestdale": "ohle",
+    "freston junction": "ohle",
+    "palmers way": "ohle",
+    "leaton": "boundary",
+    "meryon": "none",
+    "broomfield": "none",
+    "whetstone": "none",
+    "abbey road": "none",
+    "longbow beach": "none",
+    "victoria docks": "none",
+    "pencarn": "none",
+    "brynmouth": "none",
+    "ashdean": "none",
+    "belmond green": "none"
+  }
+}

@@ -2,18 +2,27 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" && ! -L "${XDG_RUNTIME_DIR}" && -O "${XDG_RUNTIME_DIR}" ]]; then
+    RUNTIME_DIR="${XDG_RUNTIME_DIR}/brautodrive"
+else
+    RUNTIME_DIR="/tmp/brautodrive-$(id -u)"
+fi
 DISPLAY_FILE="${RUNTIME_DIR}/sober-x11.display"
 
 X11_DISP="${BRAUTODRIVE_X11_DISPLAY:-}"
-if [[ -z "${X11_DISP}" && -f "${DISPLAY_FILE}" ]]; then
-    X11_DISP="$(<"${DISPLAY_FILE}")"
+if [[ -z "${X11_DISP}" && -f "${DISPLAY_FILE}" && ! -L "${DISPLAY_FILE}" && -O "${DISPLAY_FILE}" ]]; then
+    IFS= read -r X11_DISP < "${DISPLAY_FILE}" || true
 fi
 
 if [[ -z "${X11_DISP}" ]]; then
     echo "Error: No nested Sober X11 display found (${DISPLAY_FILE} missing)." >&2
     echo "Start Sober first via: ${REPO_DIR}/scripts/sober-x11.sh" >&2
     echo "Or set BRAUTODRIVE_X11_DISPLAY=:N explicitly." >&2
+    exit 1
+fi
+
+if [[ ! "${X11_DISP}" =~ ^:[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Error: Invalid X11 display format '${X11_DISP}'." >&2
     exit 1
 fi
 

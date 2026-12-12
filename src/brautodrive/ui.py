@@ -1,12 +1,16 @@
 """Tkinter overlay UI and autopilot monitoring loop for BRautodrive."""
 
 from dataclasses import replace
+import logging
+import queue
 import re
 import sys
 import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
+
+logger = logging.getLogger(__name__)
 
 from .ato import CautionSignalTracker, resolve_stop_mark_control, speed_reduction_envelope_mph
 from .cab_display import (
@@ -60,7 +64,14 @@ from .controls import (
     test_door_aws,
 )
 from .goa4 import GoA4Controller
-from .input_backend import close_key_sender, get_key_sender
+from .hud_pipeline import (
+    HudLoopState,
+    default_live_flags,
+    filter_speed_reading,
+    is_hud_occluded,
+    update_distance_state,
+)
+from .input_backend import close_key_sender, get_key_sender, reset_shared_focusers
 from .ocr import (
     classify_remind_ui,
     count_dots,
@@ -78,13 +89,17 @@ from .ocr import (
     parse_hm_with_half,
     parse_sec,
     parse_signal_distance,
+    parse_timetable_stations,
     read_power_prompt_progress,
     read_throttle_bar,
+    read_throttle_bar_state,
     read_two_handle_brake_bar,
+    read_two_handle_brake_state,
     read_two_handle_power_bar,
 )
 from .ocr_engine import RegionOCRCache, reset_ocr_engine
 from .pointer_backend import close_pointer_sender, get_pointer_sender
+from .power_mode import PowerModeController, infer_power_capabilities
 from .profiles import (
     GOA4_REGION_KEYS,
     TrainProfile,
@@ -190,6 +205,15 @@ class BRMonitorApp:
         self._power_hold_done = threading.Event()
         self._power_hold_miss_cnt = 0
         self._power_hold_last_ocr_t = 0.0
+        self._gauge_in_eb = False
+        self._eb_hold_done = threading.Event()
+        self._eb_released_trig = False
+        self._speeding_warning = False
+        self._speeding_warning_until = 0.0
+        self._speeding_logged = False
+        self._cur_station_name = None
+        self._then_station_name = None
+        self._last_no_power_flag = False
         self.spd_change_dir = self.zero_streak = self.cand_cnt = self.same_spd_cnt = self.arr_streak = self.spd_change_streak = 0
         self.last_act_t = self.last_sig_save_t = self.last_spd_change_t = self.key_busy_since = 0.0
         self.read_times = {}
@@ -204,7 +228,7 @@ class BRMonitorApp:
             self.train_profiles[0],
         )
         self.app_settings = load_app_settings()
-        self.app_settings.apply_runtime_env()
+        self.app_settings.apply_runtime_env(preserve_existing=True)
         self.display_mode = self.app_settings.display_mode
         self.window_alpha = self.app_settings.window_alpha
         self.goa_ctrl = GoADepartureController(self.app_settings.goa_mode)
@@ -214,7 +238,18 @@ class BRMonitorApp:
             self.train_profile,
             ato_params=self.app_settings.to_ato_params(),
         )
+        self.power_ctrl = PowerModeController(
+            infer_power_capabilities(self.train_profile.name, self.train_profile.power_modes)
+        )
         self.last_adv_t = 0.0
+        self._adv_worker_inflight = False
+        self._adv_step_gen = 0
+        self._pointer_lock = threading.Lock()
+        self._hud_loop_state = HudLoopState()
+        self._ui_queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._ui_poll_after_id: str | None = None
+        self._live_gauge_seen = False
+        self._worker_threads: set[threading.Thread] = set()
         self._latest_frame = None
         self._capturer = None
         self._reopen_capturer = False
@@ -232,16 +267,7 @@ class BRMonitorApp:
         self._status_log = StatusLogBuffer(max_entries=100, dedup_window_s=5.0)
         self._rendered_badges: tuple[StatusBadge, ...] = ()
         self._badge_wrap_w = WIN_W - 64
-        self._live_flags = {
-            "has_red": False,
-            "red_hold": False,
-            "shunt_sig": False,
-            "stop_mark": False,
-            "at_plat": False,
-            "arr_act": False,
-            "arr_mi": None,
-            "sig_cap": None,
-        }
+        self._live_flags = default_live_flags()
         self._cab_actions = CabActions(
             toggle_auto_drive=self._toggle_drive,
             toggle_monitoring=self._toggle_mon,
@@ -257,6 +283,7 @@ class BRMonitorApp:
         )
 
         self._build_ui()
+        self._poll_ui_queue()
         self._apply_window_alpha(self.window_alpha)
         self._hotkey_listener = GlobalHotkeyListener(
             self.app_settings.ato_start_hotkey,
@@ -267,10 +294,72 @@ class BRMonitorApp:
         root.bind("<F11>", lambda _: self._set_fs(not self.fullscreen))
         root.bind("<Escape>", lambda _: self._set_fs(False))
         # Pre-warm virtual keyboard backend so udev/KWin binds it before first input
-        threading.Thread(target=get_key_sender, daemon=True).start()
+        self._spawn_worker(get_key_sender)
         self._loop_thread = threading.Thread(target=self._loop, daemon=True)
         self._loop_thread.start()
         root.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _enqueue_ui(self, fn) -> None:
+        """Queue a callback to run on the Tk main thread without off-thread root.after()."""
+        if not self.stop_ev.is_set():
+            self._ui_queue.put(fn)
+
+    def _poll_ui_queue(self) -> None:
+        self._ui_poll_after_id = None
+        if self.stop_ev.is_set():
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for _ in range(64):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if self.stop_ev.is_set():
+                return
+            try:
+                fn()
+            except tk.TclError:
+                return
+            except Exception:
+                logger.debug("Queued UI callback failed", exc_info=True)
+        if not self.stop_ev.is_set():
+            try:
+                self._ui_poll_after_id = self.root.after(20, self._poll_ui_queue)
+            except tk.TclError:
+                pass
+
+    def _spawn_worker(self, target, args=()) -> threading.Thread:
+        """Spawn a tracked daemon worker thread so shutdown/settings reload can drain it."""
+        def _runner():
+            try:
+                target(*args)
+            except Exception:
+                logger.debug("Background worker raised", exc_info=True)
+            finally:
+                with self.lock:
+                    self._worker_threads.discard(threading.current_thread())
+
+        t = threading.Thread(target=_runner, daemon=True)
+        with self.lock:
+            self._worker_threads.add(t)
+        t.start()
+        return t
+
+    def _join_workers(self, timeout: float = 1.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        cur = threading.current_thread()
+        with self.lock:
+            threads = [t for t in self._worker_threads if t is not cur]
+        for t in threads:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            if t.is_alive():
+                t.join(timeout=rem)
 
     def _build_ui(self):
         bg, card, fg, mut = "#141820", "#1e2430", "#f1f5f9", "#94a3b8"
@@ -559,6 +648,8 @@ class BRMonitorApp:
 
         def _flush_alpha_save():
             self._alpha_save_after_id = None
+            if self.stop_ev.is_set():
+                return
             try:
                 save_app_settings(self.app_settings)
             except OSError:
@@ -669,11 +760,7 @@ class BRMonitorApp:
         self._push_cab_telemetry(force=True)
 
     def _on_global_ato_start_hotkey(self) -> None:
-        if not self.stop_ev.is_set():
-            try:
-                self.root.after(0, self._trigger_ato_start)
-            except (tk.TclError, RuntimeError):
-                pass
+        self._enqueue_ui(self._trigger_ato_start)
 
     def _trigger_ato_start(self) -> None:
         if not self.goa_ctrl.confirm_departure():
@@ -689,6 +776,7 @@ class BRMonitorApp:
     def _build_cab_telemetry(self) -> CabTelemetry:
         dec = self.adv_ctrl.last_decision
         flags = self._live_flags
+        tp = self.train_profile
         if self.signal_bell_ready:
             door_st = "bell"
         elif self.close_doors_ready:
@@ -700,12 +788,13 @@ class BRMonitorApp:
         else:
             door_st = "closed"
 
+        use_live_hdl = self.throttle_mode == "advanced" or self._live_gauge_seen
         hdl_pos = (
             self.adv_ctrl.handle_pos
-            if self.throttle_mode == "advanced"
+            if use_live_hdl
             else (dec.handle if dec is not None else 0.0)
         )
-        hdl_lbl = self.adv_ctrl.format_handle() if self.throttle_mode == "advanced" else "--"
+        hdl_lbl = self.adv_ctrl.format_handle() if use_live_hdl else "--"
         recent = tuple(e.format() for e in self._status_log.entries[-3:])
 
         return CabTelemetry(
@@ -726,7 +815,7 @@ class BRMonitorApp:
             at_plat=bool(flags["at_plat"]),
             stop_mark=bool(flags["stop_mark"]),
             is_pass_station=self._is_pass_station,
-            doors_closed=not self.doors_open,
+            doors_closed=not (self.doors_open or self.open_doors_ready or self.close_doors_ready),
             door_state=door_st,
             aws_trig=self.aws_trig,
             aws_caution=self._aws_caution_latched,
@@ -740,9 +829,9 @@ class BRMonitorApp:
             ato_start_hotkey=self.app_settings.ato_start_hotkey,
             depart_hm=self._last_target_hm,
             current_hms=self._last_curr_hms,
-            train_name=self.train_profile.name,
-            power_notches=self.train_profile.power_notches,
-            brake_notches=self.train_profile.brake_notches,
+            train_name=tp.name,
+            power_notches=tp.power_notches,
+            brake_notches=tp.brake_notches,
             recent_logs=recent,
         )
 
@@ -758,6 +847,8 @@ class BRMonitorApp:
         tel = self._build_cab_telemetry()
 
         def _apply():
+            if self.stop_ev.is_set():
+                return
             if self._embedded_cab_panel is not None:
                 try:
                     if self._embedded_cab_panel.winfo_exists():
@@ -771,11 +862,7 @@ class BRMonitorApp:
                 except tk.TclError:
                     pass
 
-        if not self.stop_ev.is_set():
-            try:
-                self.root.after(0, _apply)
-            except (tk.TclError, RuntimeError):
-                pass
+        self._enqueue_ui(_apply)
 
     def _apply_settings(self, settings: AppSettings) -> None:
         prev = self.app_settings
@@ -791,6 +878,8 @@ class BRMonitorApp:
             try:
                 if self._popout_win.winfo_exists():
                     self._popout_win.set_goa_mode(settings.goa_mode)
+                    if settings.display_mode in ("etcs", "e233"):
+                        self._popout_win.set_mode(settings.display_mode)
             except tk.TclError:
                 pass
         if hasattr(self, "_alpha_var"):
@@ -810,12 +899,25 @@ class BRMonitorApp:
             or prev.focus_settle_ms != settings.focus_settle_ms
             or prev.restore_delay_ms != settings.restore_delay_ms
         )
-        if prev.input_backend != settings.input_backend or focus_or_target_changed:
+        need_key_reset = prev.input_backend != settings.input_backend or focus_or_target_changed
+        need_ptr_reset = prev.pointer_backend != settings.pointer_backend or focus_or_target_changed
+        if need_key_reset or need_ptr_reset:
+            # Abort any active long holds and let in-flight input workers finish before
+            # tearing down key/pointer backends so no held key gets orphaned.
+            self._power_hold_done.set()
+            self._eb_hold_done.set()
+            self._join_workers(timeout=0.6)
+        if need_key_reset:
             close_key_sender()
-            threading.Thread(target=get_key_sender, daemon=True).start()
-        if prev.pointer_backend != settings.pointer_backend or focus_or_target_changed:
-            close_pointer_sender()
-            self.goa4_ctrl.set_pointer(get_pointer_sender())
+            if focus_or_target_changed:
+                reset_shared_focusers()
+            self._spawn_worker(get_key_sender)
+        if need_ptr_reset:
+            with self._pointer_lock:
+                close_pointer_sender()
+                if focus_or_target_changed and not need_key_reset:
+                    reset_shared_focusers()
+                self.goa4_ctrl.set_pointer(get_pointer_sender())
         if prev.ocr_backend != settings.ocr_backend or prev.ocr_workers != settings.ocr_workers:
             reset_ocr_engine()
         if prev.capture_backend != settings.capture_backend or prev.target_window != settings.target_window:
@@ -866,6 +968,8 @@ class BRMonitorApp:
         nb = ttk.Notebook(dlg, style="Settings.TNotebook")
         nb.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
 
+        tab_scroll_binders: list[tuple[tk.Canvas, tk.Frame]] = []
+
         def _make_scrollable_tab(title: str) -> tk.Frame:
             outer = tk.Frame(nb, bg=card)
             nb.add(outer, text=title)
@@ -883,15 +987,27 @@ class BRMonitorApp:
             def _on_canvas_cfg(e):
                 canvas.itemconfigure(win_id, width=e.width)
 
-            def _on_mousewheel(e):
-                delta = -1 if e.delta > 0 else 1
-                canvas.yview_scroll(delta, "units")
-
             inner.bind("<Configure>", _on_inner_cfg)
             canvas.bind("<Configure>", _on_canvas_cfg)
-            canvas.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mousewheel))
-            canvas.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
+            tab_scroll_binders.append((canvas, inner))
             return inner
+
+        def _bind_tab_wheel_locally() -> None:
+            for canvas, inner in tab_scroll_binders:
+                def _attach(widget: tk.Misc, cv: tk.Canvas = canvas) -> None:
+                    if not isinstance(widget, (tk.Spinbox, ttk.Spinbox, ttk.Combobox)):
+                        widget.bind(
+                            "<MouseWheel>",
+                            lambda e, c=cv: c.yview_scroll(-1 if e.delta > 0 else 1, "units"),
+                            add="+",
+                        )
+                        widget.bind("<Button-4>", lambda _e, c=cv: c.yview_scroll(-2, "units"), add="+")
+                        widget.bind("<Button-5>", lambda _e, c=cv: c.yview_scroll(2, "units"), add="+")
+                    for child in widget.winfo_children():
+                        _attach(child)
+
+                _attach(canvas)
+                _attach(inner)
 
         vars_by_key: dict[str, tk.StringVar] = {}
         for grp_id, grp_title in SETTING_GROUPS:
@@ -1155,6 +1271,8 @@ class BRMonitorApp:
         tk.Label(goa4_tab, text="HUD 載入逾時 (hud_ready_timeout_sec)", font=(UI_FONT, 9, "bold"), bg=card, fg=fg).grid(row=13, column=0, sticky="w", padx=(0, 10), pady=4)
         tk.Entry(goa4_tab, textvariable=goa4_hud_timeout_v, width=8, font=(MONO_FONT, 9), bg="#0f172a", fg="#f8fafc", insertbackground="#f8fafc", relief=tk.FLAT, justify=tk.RIGHT).grid(row=13, column=1, sticky="w", pady=4, ipady=3)
         tk.Label(goa4_tab, text="秒，範圍 [2..120]（確認開班後等待駕駛 HUD 出現上限）", font=(UI_FONT, 8), bg=card, fg=mut).grid(row=13, column=2, sticky="w", padx=(10, 0))
+
+        _bind_tab_wheel_locally()
 
         err_v = tk.StringVar(value="")
         tk.Label(dlg, textvariable=err_v, font=(UI_FONT, 9), bg=bg, fg="#f87171", anchor="w").pack(fill=tk.X, padx=16, pady=(0, 4))
@@ -1425,7 +1543,9 @@ class BRMonitorApp:
         dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
 
     def _toggle_throttle_mode(self):
-        self.throttle_mode = "advanced" if self.throttle_mode == "arcade" else "arcade"
+        with self.lock:
+            self.throttle_mode = "advanced" if self.throttle_mode == "arcade" else "arcade"
+            self._adv_step_gen += 1
         self.adv_ctrl.reset_state()
         is_adv = self.throttle_mode == "advanced"
         self.mode_btn.config(
@@ -1470,6 +1590,8 @@ class BRMonitorApp:
                     self._spd_jump_streak = 0
                 self.adv_ctrl.set_profile(t)
                 self.adv_ctrl.reset_state()
+                self.power_ctrl.set_capabilities(infer_power_capabilities(t.name, t.power_modes))
+                self.power_ctrl.reset()
                 self._log_status(
                     f"已切換列車設定：{t.name}（{t.power_notches}P/{t.brake_notches}B, "
                     f"{'單手柄' if t.control_mode == 'combined' else '雙手柄'}）"
@@ -1485,16 +1607,10 @@ class BRMonitorApp:
             self._log_status(f"已切換畫面區域設定：{name}")
 
     def _get_latest_frame(self):
+        # Serve the latest cached frame copied by the capture loop rather than
+        # invoking cap.grab_frame() from the Tk main thread (DXGI/MSS thread safety).
         with self.lock:
-            cap = self._capturer
             frame = self._latest_frame
-        if cap is not None:
-            try:
-                fresh = cap.grab_frame()
-                if fresh is not None:
-                    return fresh.copy()
-            except Exception:
-                pass
         return frame.copy() if frame is not None else None
 
     def _open_region_editor(self):
@@ -1564,7 +1680,13 @@ class BRMonitorApp:
                 return
             try:
                 tid = slugify_train_id(name)
-                existing = next((t for t in self.train_profiles if t.id == tid), None)
+                name_low = name.strip().lower()
+                existing = next(
+                    (t for t in self.train_profiles if t.id == tid or t.name.strip().lower() == name_low),
+                    None,
+                )
+                if existing is not None:
+                    tid = existing.id
                 prof = TrainProfile(
                     id=tid,
                     name=name,
@@ -1586,6 +1708,7 @@ class BRMonitorApp:
                     a_max_brake=existing.a_max_brake if existing else None,
                     brake_curve=existing.brake_curve if existing else None,
                     tract_curve=existing.tract_curve if existing else None,
+                    power_modes=existing.power_modes if existing else None,
                 )
             except ValueError:
                 messagebox.showerror("錯誤", "檔數與毫秒值必須為整數", parent=dlg)
@@ -1599,6 +1722,8 @@ class BRMonitorApp:
                 self._ocr_cache.clear()
             self.adv_ctrl.set_profile(prof)
             self.adv_ctrl.reset_state()
+            self.power_ctrl.set_capabilities(infer_power_capabilities(prof.name, prof.power_modes))
+            self.power_ctrl.reset()
             self._log_status(f"已儲存列車設定至 profiles/trains.json：{prof.name}")
             dlg.destroy()
 
@@ -1620,6 +1745,11 @@ class BRMonitorApp:
 
     def _reset_route_state(self) -> None:
         """Reset door, platform, departure, and ATO state between routes."""
+        with self.lock:
+            self._adv_step_gen += 1
+            self._last_raw_spd_ok = False
+            self._live_flags = default_live_flags()
+            self._hud_loop_state.reset()
         self.door_prompt_seen = False
         self.open_doors_ready = False
         self.open_doors_trig = False
@@ -1666,9 +1796,17 @@ class BRMonitorApp:
         self._reset_targets(clear_arr=True, clear_red=True)
         self.goa_ctrl.reset()
         self.adv_ctrl.reset_state()
+        self._gauge_in_eb = False
+        self._eb_released_trig = False
+        self._speeding_warning = False
+        self._speeding_warning_until = 0.0
+        self._speeding_logged = False
+        self._cur_station_name = None
+        self._then_station_name = None
+        self.power_ctrl.reset()
 
     def _apply_consist_stats(self, stats) -> None:
-        """Apply passively detected Consist Stats accel/brake to active ATO params."""
+        """Apply passively detected Consist Stats accel/brake/power modes to active ATO params."""
         tract_spec = SPECS_BY_KEY["a_max_tract"]
         brake_spec = SPECS_BY_KEY["a_max_brake"]
         a_tract = max(tract_spec.min_val, min(tract_spec.max_val, float(stats.acceleration_mps2)))
@@ -1679,6 +1817,11 @@ class BRMonitorApp:
                 a_max_tract=a_tract,
                 a_max_brake=a_brake,
             )
+        pmodes = getattr(stats, "power_modes", None)
+        if pmodes:
+            caps = infer_power_capabilities(self.train_profile.name, pmodes)
+            if caps:
+                self.power_ctrl.set_capabilities(caps)
         self._ui(
             alt=(
                 f"已套用 Consist Stats 至 ATO："
@@ -1709,9 +1852,10 @@ class BRMonitorApp:
                         break
                     press_key(k, SPEED_HOLD_TIME)
                     if i < cnt - 1:
-                        time.sleep(interval)
+                        if self.stop_ev.wait(interval):
+                            break
         except Exception:
-            pass
+            logger.debug("Key worker failed for key=%s", k, exc_info=True)
         finally:
             with self.lock:
                 self.key_busy = False
@@ -1726,16 +1870,17 @@ class BRMonitorApp:
             self.key_busy = self.limit_init_adj = True
             self.key_busy_since = now_m
             self.cfg_target = self.last_applied = target
-        threading.Thread(target=self._key_worker, args=(k, cnt, interval), daemon=True).start()
+        self._spawn_worker(self._key_worker, args=(k, cnt, interval))
         return rk, cnt
 
     def _test_btn(self):
         self._log_status("測試關門/AWS：執行按 T 鍵 3 次並按 Q 鍵 1 次...")
-        threading.Thread(target=test_door_aws, daemon=True).start()
+        self._spawn_worker(test_door_aws)
 
     def _set_auto_drive(self, enabled, reason=None):
-        self.auto_drive = enabled
         with self.lock:
+            self.auto_drive = enabled
+            self._adv_step_gen += 1
             self.last_applied = self.cand_lim = self.cfg_target = self.last_sig_key = self.last_arr_key = None
             self.cand_cnt = self.same_spd_cnt = 0
             self.limit_init_adj = self.red_braked = self.red_stopped_hold = False
@@ -1746,25 +1891,31 @@ class BRMonitorApp:
             if enabled:
                 for k in ("now_speed", "speed_limit", "arrsta", "signal", "distance"):
                     self.read_times.pop(k, None)
+        with self.adv_ctrl._lock:
+            self.adv_ctrl.ato.reset()
+            self.adv_ctrl.last_decision = None
 
         def apply_btn():
-            self.drv_btn.config(
-                text="自動駕駛: 開" if self.auto_drive else "自動駕駛: 關",
-                bg="#0d9488" if self.auto_drive else "#334155",
-                fg="white" if self.auto_drive else "#f1f5f9",
-            )
-            self._refresh_status_badges()
-            self._push_cab_telemetry(force=True)
-            if reason:
-                self._log_status(reason)
-            else:
-                self._log_status("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
-
-        if not self.stop_ev.is_set():
+            if self.stop_ev.is_set():
+                return
             try:
-                self.root.after(0, apply_btn)
-            except (tk.TclError, RuntimeError):
+                if not self.root.winfo_exists():
+                    return
+                self.drv_btn.config(
+                    text="自動駕駛: 開" if self.auto_drive else "自動駕駛: 關",
+                    bg="#0d9488" if self.auto_drive else "#334155",
+                    fg="white" if self.auto_drive else "#f1f5f9",
+                )
+                self._refresh_status_badges()
+                self._push_cab_telemetry(force=True)
+                if reason:
+                    self._log_status(reason)
+                else:
+                    self._log_status("自動駕駛已啟用，立即監測限速並開始加速..." if self.auto_drive else "自動駕駛已關閉")
+            except tk.TclError:
                 pass
+
+        self._enqueue_ui(apply_btn)
 
     def _toggle_drive(self):
         self._set_auto_drive(not self.auto_drive)
@@ -1784,7 +1935,8 @@ class BRMonitorApp:
         else:
             self.aws_trig = False
             self._aws_caution_latched = False
-            self._caution_tracker.reset()
+            with self.lock:
+                self._caution_tracker.reset()
             self.door_closed_trig = False
             self.open_doors_ready = False
             self.open_doors_trig = False
@@ -1807,6 +1959,7 @@ class BRMonitorApp:
             auto_drive=self.auto_drive,
             auto_limit=self.auto_limit,
             throttle_mode=self.throttle_mode,
+            eb_active=bool(self._gauge_in_eb or self.adv_ctrl.eb_active),
             has_red=bool(flags["has_red"]),
             red_hold=bool(flags["red_hold"]),
             shunt_sig=bool(flags.get("shunt_sig", False)),
@@ -1837,6 +1990,11 @@ class BRMonitorApp:
 
     def _render_status_badges(self, badges: tuple[StatusBadge, ...], force: bool = False):
         if not force and badges == self._rendered_badges:
+            return
+        try:
+            if not self.badge_bar.winfo_exists():
+                return
+        except tk.TclError:
             return
         self._rendered_badges = badges
         for child in self.badge_bar.winfo_children():
@@ -1873,19 +2031,27 @@ class BRMonitorApp:
         changed, updated_last = self._status_log.append(message, level=level)
         if not changed:
             return
-        entry = self._status_log.entries[-1]
-        at_bottom = self.status_log_text.yview()[1] >= 0.99
-        self.status_log_text.configure(state=tk.NORMAL)
-        if updated_last and self.status_log_text.get("1.0", "end-1c"):
-            self.status_log_text.delete("end-2l", "end-1l")
-        self.status_log_text.insert(tk.END, entry.format() + "\n", entry.level)
-        line_count = int(self.status_log_text.index("end-1c").split(".")[0]) - 1
-        overflow = line_count - self._status_log.max_entries
-        if overflow > 0:
-            self.status_log_text.delete("1.0", f"{overflow + 1}.0")
-        self.status_log_text.configure(state=tk.DISABLED)
-        if at_bottom:
-            self.status_log_text.see(tk.END)
+        entries = self._status_log.entries
+        if not entries:
+            return
+        entry = entries[-1]
+        try:
+            if not self.status_log_text.winfo_exists():
+                return
+            at_bottom = self.status_log_text.yview()[1] >= 0.99
+            self.status_log_text.configure(state=tk.NORMAL)
+            if updated_last and self.status_log_text.get("1.0", "end-1c"):
+                self.status_log_text.delete("end-2l", "end-1l")
+            self.status_log_text.insert(tk.END, entry.format() + "\n", entry.level)
+            line_count = int(self.status_log_text.index("end-1c").split(".")[0]) - 1
+            overflow = line_count - self._status_log.max_entries
+            if overflow > 0:
+                self.status_log_text.delete("1.0", f"{overflow + 1}.0")
+            self.status_log_text.configure(state=tk.DISABLED)
+            if at_bottom:
+                self.status_log_text.see(tk.END)
+        except tk.TclError:
+            pass
 
     def _clear_status_log(self):
         self._status_log.clear()
@@ -1910,25 +2076,28 @@ class BRMonitorApp:
         }
 
         def apply():
-            alt = kw.get("alt")
-            alt_level = kw.get("alt_level")
-            badges = kw.get("badges")
-            for k, v in kw.items():
-                if v is not None and k in mapping:
-                    mapping[k].set(v)
-            if alt is not None:
-                self._log_status(alt, level=alt_level)
-            if badges is not None:
-                self._render_status_badges(badges)
-
-        if not self.stop_ev.is_set():
+            if self.stop_ev.is_set():
+                return
             try:
-                self.root.after(0, apply)
-            except (tk.TclError, RuntimeError):
+                if not self.root.winfo_exists():
+                    return
+                alt = kw.get("alt")
+                alt_level = kw.get("alt_level")
+                badges = kw.get("badges")
+                for k, v in kw.items():
+                    if v is not None and k in mapping:
+                        mapping[k].set(v)
+                if alt is not None:
+                    self._log_status(alt, level=alt_level)
+                if badges is not None:
+                    self._render_status_badges(badges)
+            except tk.TclError:
                 pass
 
-    def _start_power_hold(self, flag: str, key: str, label: str) -> bool:
-        """Hold a power-up key (O / P / 9) until the progress bar fills or the prompt clears."""
+        self._enqueue_ui(apply)
+
+    def _start_power_hold(self, flag: str, key: str, label: str, reason: str | None = None) -> bool:
+        """Hold a power-control key (O / P / 9) until the progress bar fills or the prompt clears."""
         with self.lock:
             if self._power_hold_active is not None:
                 return False
@@ -1942,28 +2111,37 @@ class BRMonitorApp:
                 held = hold_key_until(
                     key,
                     lambda: (
-                        self._power_hold_done.is_set()
+                        self.stop_ev.is_set()
+                        or self._power_hold_done.is_set()
                         or not self.monitoring
                         or not self.goa_ctrl.auto_doors_enabled
                     ),
-                    min_hold=0.30,
+                    min_hold=0.35,
                     max_hold=5.0,
                     poll_interval=0.04,
                 )
-                self._ui(alt=f"remindUI：{label} 長按 {key.upper()} 鍵完成（{held:.1f}s）")
+                end_t = time.monotonic()
+                if not self.stop_ev.is_set():
+                    new_mode = self.power_ctrl.on_hold_completed(flag, end_t)
+                    if new_mode and new_mode != "unknown":
+                        self.adv_ctrl.set_power_mode(new_mode)
+                    self._ui(alt=f"remindUI：{label} 長按 {key.upper()} 鍵完成（{held:.1f}s）")
             finally:
                 end_t = time.monotonic()
                 with self.lock:
                     self._power_hold_active = None
-                    if flag == "start_engines":
+                    if flag in ("start_engines", "stop_engines"):
                         self._last_start_engines_t = end_t
-                    elif flag == "raise_pantograph":
+                    elif flag in ("raise_pantograph", "lower_pantograph"):
                         self._last_pantograph_t = end_t
-                    elif flag == "enable_battery":
+                    elif flag in ("enable_battery", "disable_battery"):
                         self._last_battery_t = end_t
 
-        threading.Thread(target=_worker, daemon=True).start()
-        self._ui(alt=f"remindUI 偵測到 {label}，持續按住 {key.upper()} 鍵直到進度條填滿...")
+        self._spawn_worker(_worker)
+        if reason:
+            self._ui(alt=f"動力切換：{reason}（持續按住 {key.upper()} 鍵直到進度條填滿...）")
+        else:
+            self._ui(alt=f"remindUI 偵測到 {label}，持續按住 {key.upper()} 鍵直到進度條填滿...")
         return True
 
     def _poll(self, key, now, fn, default=None, interval=None):
@@ -1988,7 +2166,10 @@ class BRMonitorApp:
         def _do():
             rp = self.region_profile
             regs = self._active_regions()
-            img = grab_rgb(sct, regs["now_speed"], frame=frame)
+            spd_box = regs.get("now_speed")
+            if spd_box is None:
+                return self.prev_spd, f"Now Speed: {self.prev_spd if self.prev_spd is not None else '--'}"
+            img = grab_rgb(sct, spd_box, frame=frame)
             kw = self._ocr_kwargs()
             inv = rp.ocr_border > 0
             val, raw = self._ocr_cache.get_or_compute(
@@ -2005,32 +2186,13 @@ class BRMonitorApp:
                 now=now,
             )
             self._last_raw_spd_ok = val is not None
-            if val is not None and self.prev_spd is not None and abs(val - self.prev_spd) > MAX_SPD_JUMP:
-                # Reject single-frame OCR jump glitches, requiring extra confirmation on
-                # likely digit-truncation drops (e.g. '41' -> '4' or '15' -> '5').
-                looks_truncated = (
-                    val < self.prev_spd
-                    and self.prev_spd >= 15
-                    and (
-                        val <= 9
-                        or abs(val * 10 - self.prev_spd) <= 10
-                        or (self.prev_spd >= 100 and (self.prev_spd % 100) == val)
-                    )
-                )
-                req_streak = 4 if looks_truncated else 2
-                if self._spd_jump_cand is not None and abs(val - self._spd_jump_cand) <= 10:
-                    self._spd_jump_streak += 1
-                else:
-                    self._spd_jump_cand = val
-                    self._spd_jump_streak = 1
-                if self._spd_jump_streak < req_streak:
-                    val = None
-                else:
-                    self._spd_jump_cand = None
-                    self._spd_jump_streak = 0
-            else:
-                self._spd_jump_cand = None
-                self._spd_jump_streak = 0
+            val, self._spd_jump_cand, self._spd_jump_streak = filter_speed_reading(
+                val,
+                self.prev_spd,
+                self._spd_jump_cand,
+                self._spd_jump_streak,
+                max_jump=MAX_SPD_JUMP,
+            )
             if val == 0:
                 self.zero_streak = self.zero_streak + 1 if has_bright(img) else 0
                 spd = 0 if (self.zero_streak >= ZERO_READS or (self.prev_spd is not None and self.prev_spd <= 5)) else self.prev_spd
@@ -2063,7 +2225,10 @@ class BRMonitorApp:
 
     def _read_arrsta(self, sct, now, frame=None, is_pass=False):
         def _do():
-            a_img = grab_rgb(sct, self._active_regions()["arrsta"], frame=frame)
+            arr_box = self._active_regions().get("arrsta")
+            if arr_box is None:
+                return False, False, "Next Stop: --", None, None, False, None
+            a_img = grab_rgb(sct, arr_box, frame=frame)
             raw = self._ocr_cache.get_or_compute(
                 ("arrsta",),
                 a_img,
@@ -2120,7 +2285,7 @@ class BRMonitorApp:
             return (True,) + res
         return False, False, False, None, None, None, False, None
 
-    def _resolve_limit(self, sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots, plat_cap, plat_tag, frame=None, stop_mark=False, shunt_sig=False):
+    def _resolve_limit(self, sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots, plat_cap, plat_tag, frame=None, stop_mark=False, shunt_sig=False, arr_act=False, at_plat=False, arr_mi=None):
         if stop_mark or shunt_sig:
             has_red = False
             has_green = False
@@ -2131,7 +2296,29 @@ class BRMonitorApp:
             eff_y = y_dots if y_dots > 0 else (l_dots if (not has_red and not has_green and 1 <= l_dots <= 2) else 0)
         has_clear_sig = (not has_red) and (shunt_sig or (y_dots >= 1) or (g_dots >= 1))
 
-        if spd == 0 and self.zero_streak >= ZERO_READS and has_red:
+        # Red starter signal beyond the upcoming platform start: roll into platform instead of holding still
+        red_beyond_plat = bool(
+            has_red
+            and arr_act
+            and not at_plat
+            and arr_mi is not None
+            and dist_mi is not None
+            and dist_mi > arr_mi
+            and (dist_mi * METERS_PER_MILE) > 28.0
+        )
+        # Only hold at standstill for a red signal when actually close (<= 65 m) or distance is unknown.
+        # If stopped 0.40 mi (644 m) before a red signal (e.g. after an EB or station departure), allow
+        # ATO to draw forward smoothly up to the signal under the red braking envelope.
+        red_close = bool(
+            has_red
+            and not red_beyond_plat
+            and (dist_mi is None or (dist_mi * METERS_PER_MILE) <= 65.0)
+        )
+
+        if red_beyond_plat:
+            self.red_stopped_hold = False
+            self._red_clear_streak = 0
+        elif spd == 0 and self.zero_streak >= ZERO_READS and red_close:
             self.red_stopped_hold = True
             self.red_braked = False
             self._red_clear_streak = 0
@@ -2161,22 +2348,24 @@ class BRMonitorApp:
             )
             sig_decel = min(p_ato.a_signal_approach, learned_svc * 0.80)
             civil_ref = self.last_yel_lim if self.last_yel_lim is not None else self.last_white_lim
-            sig_cap, force_45, sig_tag = self._caution_tracker.update(
-                now=now,
-                eff_y=eff_y,
-                has_red=has_red,
-                has_green=has_green,
-                stop_mark=stop_mark,
-                shunt_sig=shunt_sig,
-                dist_mi=dist_mi,
-                spd_mph=spd,
-                civil_ref_mph=civil_ref,
-                a_decel=sig_decel,
-                t_delay=p_ato.t_delay,
-                advanced_mode=(self.throttle_mode == "advanced"),
-            )
+            with self.lock:
+                sig_cap, force_45, sig_tag = self._caution_tracker.update(
+                    now=now,
+                    eff_y=eff_y,
+                    has_red=has_red,
+                    has_green=has_green,
+                    stop_mark=stop_mark,
+                    shunt_sig=shunt_sig,
+                    dist_mi=dist_mi,
+                    spd_mph=spd,
+                    civil_ref_mph=civil_ref,
+                    a_decel=sig_decel,
+                    t_delay=p_ato.t_delay,
+                    advanced_mode=(self.throttle_mode == "advanced"),
+                )
         else:
-            self._caution_tracker.reset()
+            with self.lock:
+                self._caution_tracker.reset()
 
         saved_disp = None
         if sig_cap is not None:
@@ -2189,7 +2378,10 @@ class BRMonitorApp:
 
         def _read_spd_lim():
             rp = self.region_profile
-            s_img = grab_rgb(sct, self._active_regions()["speed_limit"], frame=frame)
+            lim_box = self._active_regions().get("speed_limit")
+            if lim_box is None:
+                return None, False, None
+            s_img = grab_rgb(sct, lim_box, frame=frame)
             kw = self._ocr_kwargs()
             inv = rp.ocr_border > 0
             raw_n, _ = self._ocr_cache.get_or_compute(
@@ -2300,7 +2492,9 @@ class BRMonitorApp:
             "low_tag": eff_low_tag,
             "force_45": force_45,
             "has_red": has_red,
-            "red_hold": self.red_stopped_hold and has_red,
+            "red_close": red_close,
+            "red_hold": self.red_stopped_hold and has_red and not red_beyond_plat,
+            "red_beyond_plat": red_beyond_plat,
             "shunt_sig": shunt_sig,
         }
 
@@ -2318,9 +2512,15 @@ class BRMonitorApp:
         stop_mark=False,
         creep_forward=False,
     ):
-        if (now - self.last_adv_t) < self.app_settings.adv_control_interval or self.adv_ctrl.busy:
-            return
-        self.last_adv_t = now
+        with self.lock:
+            if (
+                (now - self.last_adv_t) < self.app_settings.adv_control_interval
+                or self.adv_ctrl.busy
+                or self._adv_worker_inflight
+            ):
+                return
+            self.last_adv_t = now
+            self._adv_worker_inflight = True
 
         # "in x miles" in the timetable (arr_mi) is to the START of the platform, NOT the stop mark.
         # Only the stop mark's own distance (dist_mi when stop_mark is True, or dead-reckoned on dropout)
@@ -2339,6 +2539,16 @@ class BRMonitorApp:
         )
         plat_start_dist_m = (arr_mi * METERS_PER_MILE) if (arr_act and arr_mi is not None and not at_plat) else None
         red_dist_m = (dist_mi * METERS_PER_MILE) if (lim["has_red"] and dist_mi is not None) else None
+        red_beyond_plat = bool(
+            lim.get("red_beyond_plat")
+            or (
+                red_dist_m is not None
+                and plat_start_dist_m is not None
+                and not at_plat
+                and red_dist_m > plat_start_dist_m
+                and red_dist_m > 28.0
+            )
+        )
 
         departing_goa2 = self.goa_ctrl.is_departing
         eff_at_plat = False if departing_goa2 else at_plat
@@ -2347,11 +2557,12 @@ class BRMonitorApp:
             mark_force_stop = False
             eff_no_accel = False
 
+        red_close = bool(lim.get("red_close", red_dist_m is None or red_dist_m <= 65.0))
         force_stop = False if creep_forward else bool(
-            lim["red_hold"]
+            (lim["red_hold"] and not red_beyond_plat)
             or self.goa_ctrl.is_holding_departure
             or (lim["target"] == 0)
-            or (lim["has_red"] and spd == 0)
+            or (lim["has_red"] and spd == 0 and red_close and not red_beyond_plat)
             or (lim["has_red"] and red_dist_m is None)
             or mark_force_stop
             or (eff_at_plat and (is_stopped or self.door_prompt_seen))
@@ -2360,8 +2571,11 @@ class BRMonitorApp:
         # Platform creep curve inside ATOController caps and decays target speed when at_plat=True.
         eff_target = lim["target"]
 
-        if (no_accel and not departing_goa2) or force_stop:
+        if (no_accel and not departing_goa2 and not (red_beyond_plat and (spd is None or spd < 12))) or force_stop:
             eff_no_accel = True
+
+        in_eb_now = bool(self._gauge_in_eb or self.adv_ctrl.eb_active)
+        speeding_now = bool(self._speeding_warning or now < self._speeding_warning_until)
 
         desired = self.adv_ctrl.compute_desired_position(
             target_speed=eff_target,
@@ -2378,6 +2592,8 @@ class BRMonitorApp:
             creep_forward=creep_forward,
             caution_active=(lim.get("sig_cap") is not None),
             shunt_sig=bool(lim.get("shunt_sig")),
+            in_eb=in_eb_now,
+            speeding_warning=speeding_now,
         )
         dec = self.adv_ctrl.last_decision
         regime_tag = f" [{dec.regime}]" if dec is not None else ""
@@ -2387,44 +2603,94 @@ class BRMonitorApp:
             else lim["target"]
         )
 
+        with self.lock:
+            step_gen = self._adv_step_gen
+
+        def _step_still_valid() -> bool:
+            with self.lock:
+                return (
+                    not self.stop_ev.is_set()
+                    and self._adv_step_gen == step_gen
+                    and self.auto_drive
+                    and self.auto_limit
+                    and self.throttle_mode == "advanced"
+                    and not self._hud_occluded
+                )
+
         def _worker():
-            eb_req = bool(dec is not None and dec.emergency_brake)
-            if eb_req:
-                moved = self.adv_ctrl.apply_emergency_brake(True, stop_ev=self.stop_ev)
+            try:
+                if not _step_still_valid():
+                    return
+                eb_req = bool(dec is not None and dec.emergency_brake)
+                if eb_req:
+                    # Preempt any active 5s power hold immediately so EB can take focus
+                    self._power_hold_done.set()
+                    # If already in EB (or still within the post-engage animation grace), do not re-hold 'E'
+                    if self.adv_ctrl.eb_active or self._gauge_in_eb:
+                        self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                        return
+                    self._eb_hold_done.clear()
+                    moved = self.adv_ctrl.apply_emergency_brake(
+                        True,
+                        stop_ev=self.stop_ev,
+                        hold_done_ev=self._eb_hold_done,
+                    )
+                    hdl = self.adv_ctrl.format_handle()
+                    if moved:
+                        dist_parts = []
+                        if red_dist_m is not None:
+                            dist_parts.append(f"紅燈 {red_dist_m:.0f}m")
+                        if stop_dist_m is not None:
+                            dist_parts.append(f"停車標 {stop_dist_m:.0f}m")
+                        dist_desc = " / ".join(dist_parts) if dist_parts else "接近紅燈/停車標"
+                        self._ui(
+                            hdl=f"Handle: {hdl}",
+                            alt=f"ATP 緊急制動 (EB)：現速 {spd}，{dist_desc}，自動觸發緊急煞車",
+                        )
+                    return
+                if self.adv_ctrl.eb_active or self._gauge_in_eb:
+                    # British Railway locks Emergency Brake until standstill (0 mph):
+                    # never attempt EB release or normal brake/power movement while still moving!
+                    if spd is None or spd > 0.5:
+                        self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                        return
+                    if self.adv_ctrl.eb_grace_active(True):
+                        self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
+                        return
+                    # Force EB release when the in-game gauge indicates EB even if adv_ctrl.eb_active desynced
+                    force_release = bool(self._gauge_in_eb and not self.adv_ctrl.eb_active)
+                    released = self.adv_ctrl.apply_emergency_brake(
+                        False,
+                        force=force_release,
+                        stop_ev=self.stop_ev,
+                    )
+                    if released:
+                        self._gauge_in_eb = False
+                        self._ui(
+                            hdl=f"Handle: {self.adv_ctrl.format_handle()}",
+                            alt="已停穩 (0 mph)，自動解除緊急制動 (EB)",
+                        )
+                if not _step_still_valid():
+                    return
+                moved = self.adv_ctrl.apply_target_position(desired, stop_ev=self.stop_ev)
                 hdl = self.adv_ctrl.format_handle()
                 if moved:
                     self._ui(
                         hdl=f"Handle: {hdl}",
-                        alt=f"ATP 緊急制動 (EB)：現速 {spd}，接近紅燈/停車標，自動觸發緊急煞車",
+                        alt=f"進階油門（{self.train_profile.name}）{regime_tag}：現速 {spd} -> 目標 {shown_tgt}，手柄調整至 {hdl}",
                     )
-                return
-            if self.adv_ctrl.eb_active:
-                self.adv_ctrl.apply_emergency_brake(False, stop_ev=self.stop_ev)
-            moved = self.adv_ctrl.apply_target_position(desired, stop_ev=self.stop_ev)
-            hdl = self.adv_ctrl.format_handle()
-            if moved:
-                self._ui(
-                    hdl=f"Handle: {hdl}",
-                    alt=f"進階油門（{self.train_profile.name}）{regime_tag}：現速 {spd} -> 目標 {shown_tgt}，手柄調整至 {hdl}",
-                )
-            else:
-                self._ui(hdl=f"Handle: {hdl}")
+                else:
+                    self._ui(hdl=f"Handle: {hdl}")
+            finally:
+                with self.lock:
+                    self._adv_worker_inflight = False
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._spawn_worker(_worker)
 
     def _loop(self):
-        last_dots = (0, 0, 0, 0)
-        last_stop_mark = False
-        last_shunt_sig = False
-        last_sig_ink = False
-        last_dist_mi = None
-        last_dist_t = 0.0
-        dist_drop_cand_m = None
-        dist_drop_streak = 0
-        last_sig_disp = "Signal: --"
-        last_arr_state = (False, False, "Next Stop: --", None, None, False, None)
-        last_c_hms = None
-        last_full_frame_t = 0.0
+        hst = self._hud_loop_state
+        hst.reset()
+        hst.last_full_frame_t = 0.0
 
         self._ui(det="正在啟動畫面擷取（若為 Wayland，請在彈出視窗中選取 Sober）...")
         capturer = create_capturer()
@@ -2444,11 +2710,16 @@ class BRMonitorApp:
                     if self._reopen_capturer:
                         self._reopen_capturer = False
                         reopen = True
-                if reopen:
-                    try:
-                        sct.close()
-                    except Exception:
-                        pass
+                if reopen or sct is None:
+                    if sct is not None:
+                        with self.lock:
+                            self._capturer = None
+                        try:
+                            sct.close()
+                        except Exception:
+                            logger.debug("Error closing old capturer", exc_info=True)
+                        sct = None
+                        capturer = None
                     new_cap = create_capturer()
                     try:
                         new_cap.open()
@@ -2457,8 +2728,12 @@ class BRMonitorApp:
                         with self.lock:
                             self._capturer = sct
                     except Exception as e:
+                        try:
+                            new_cap.close()
+                        except Exception:
+                            pass
                         self._ui(det=f"切換畫面擷取失敗：{e}", alt=f"切換畫面擷取失敗：{e}", alt_level="error")
-                        time.sleep(0.5)
+                        self.stop_ev.wait(1.0)
                         continue
                 if not self.monitoring:
                     time.sleep(0.15)
@@ -2472,12 +2747,12 @@ class BRMonitorApp:
                     need_full = (
                         self.goa_ctrl.mode == GoAMode.GOA4
                         or self.goa4_ctrl.state != "idle"
-                        or (now - last_full_frame_t) >= 2.0
+                        or (now - hst.last_full_frame_t) >= 2.0
                     )
                     if need_full:
                         frame = sct.grab_frame()
                         if frame is not None:
-                            last_full_frame_t = now
+                            hst.last_full_frame_t = now
                             with self.lock:
                                 self._latest_frame = frame
                     else:
@@ -2500,13 +2775,13 @@ class BRMonitorApp:
                     if tp.control_mode == "two_handle":
                         brake_box = regs.get("brake_gauge") or regs.get("throttle_gauge")
                         power_box = regs.get("power_gauge")
-                        b_pos = (
-                            read_two_handle_brake_bar(
+                        b_pos, b_in_eb = (
+                            read_two_handle_brake_state(
                                 grab_rgb(sct, brake_box, frame=frame),
                                 brake_notches=tp.brake_notches,
                             )
                             if brake_box is not None
-                            else None
+                            else (None, False)
                         )
                         p_pos = (
                             read_two_handle_power_bar(grab_rgb(sct, power_box, frame=frame))
@@ -2515,14 +2790,20 @@ class BRMonitorApp:
                         )
                         if p_pos is not None or b_pos is not None:
                             live_gauge_ok = True
-                            self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos)
+                            self._live_gauge_seen = True
+                            if not self.adv_ctrl.eb_grace_active(b_in_eb):
+                                self._gauge_in_eb = bool(b_in_eb)
+                            self.adv_ctrl.sync_from_two_handle_gauges(p_pos, b_pos, in_eb=b_in_eb)
                             if self.throttle_mode == "advanced":
                                 self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
                     elif "throttle_gauge" in regs:
-                        g_pos = read_throttle_bar(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
+                        g_pos, g_in_eb = read_throttle_bar_state(grab_rgb(sct, regs["throttle_gauge"], frame=frame))
                         if g_pos is not None:
                             live_gauge_ok = True
-                            self.adv_ctrl.sync_from_gauge(g_pos)
+                            self._live_gauge_seen = True
+                            if not self.adv_ctrl.eb_grace_active(g_in_eb):
+                                self._gauge_in_eb = bool(g_in_eb)
+                            self.adv_ctrl.sync_from_gauge(g_pos, in_eb=g_in_eb)
                             if self.throttle_mode == "advanced":
                                 self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
 
@@ -2536,39 +2817,63 @@ class BRMonitorApp:
                         else ("throttle_gauge" in regs)
                     )
                     if has_gauge_box and not live_gauge_ok:
-                        probe_spd = ocr_speed_digits(
-                            grab_rgb(sct, regs["now_speed"], frame=frame),
-                            inv=inv_txt,
-                            min_val=0,
-                            max_val=MAX_LIMIT,
-                            multiples_of_5=False,
-                            **okw,
-                        )[0]
+                        probe_spd_box = regs.get("now_speed")
+                        probe_lim_box = regs.get("speed_limit")
+                        probe_spd = (
+                            self._ocr_cache.get_or_compute(
+                                ("probe_now_speed", inv_txt, okw["scale"], okw["border"], okw["median_filter"]),
+                                grab_rgb(sct, probe_spd_box, frame=frame),
+                                lambda im: ocr_speed_digits(
+                                    im,
+                                    inv=inv_txt,
+                                    min_val=0,
+                                    max_val=MAX_LIMIT,
+                                    multiples_of_5=False,
+                                    **okw,
+                                )[0],
+                                now=now,
+                                max_age_s=2.0,
+                            )
+                            if probe_spd_box is not None
+                            else None
+                        )
                         probe_lim = (
                             None
-                            if probe_spd is not None
-                            else ocr_speed_digits(
-                                grab_rgb(sct, regs["speed_limit"], frame=frame),
-                                inv=inv_txt,
-                                min_val=MIN_LIMIT,
-                                max_val=MAX_LIMIT,
-                                multiples_of_5=True,
-                                **okw,
-                            )[0]
+                            if (probe_spd is not None or probe_lim_box is None)
+                            else self._ocr_cache.get_or_compute(
+                                ("probe_speed_limit", inv_txt, okw["scale"], okw["border"], okw["median_filter"]),
+                                grab_rgb(sct, probe_lim_box, frame=frame),
+                                lambda im: ocr_speed_digits(
+                                    im,
+                                    inv=inv_txt,
+                                    min_val=MIN_LIMIT,
+                                    max_val=MAX_LIMIT,
+                                    multiples_of_5=True,
+                                    **okw,
+                                )[0],
+                                now=now,
+                                max_age_s=2.0,
+                            )
                         )
-                        if probe_spd is None and probe_lim is None:
+                        if is_hud_occluded(
+                            has_gauge_box=has_gauge_box,
+                            live_gauge_ok=live_gauge_ok,
+                            probe_spd=probe_spd,
+                            probe_lim=probe_lim,
+                        ):
                             self._last_raw_spd_ok = False
                             if not self._hud_occluded:
                                 self._hud_occluded = True
                                 self._ui(alt="駕駛 HUD 被遮擋（地圖/選單開啟中），暫停油門控制並保持安全狀態")
                             if need_full:
-                                act = self.goa4_ctrl.step(
-                                    frame,
-                                    False,
-                                    now,
-                                    active=(self.goa_ctrl.mode == GoAMode.GOA4),
-                                    regions=regs,
-                                )
+                                with self._pointer_lock:
+                                    act = self.goa4_ctrl.step(
+                                        frame,
+                                        False,
+                                        now,
+                                        active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                                        regions=regs,
+                                    )
                                 if act is not None and act.log_message:
                                     self._ui(alt=act.log_message)
                                 if act is not None and act.consist_stats is not None:
@@ -2584,10 +2889,16 @@ class BRMonitorApp:
                         self._hud_occluded = False
                         self._ui(alt="駕駛 HUD 已恢復顯示，繼續監測與控制")
 
-                    if self.remindUI:
+                    remind_box = regs.get("remindUI")
+                    if self.remindUI and remind_box is not None:
+                        if self.adv_ctrl.busy and self.adv_ctrl.eb_active and not self._eb_hold_done.is_set():
+                            eb_prog = read_power_prompt_progress(grab_rgb(sct, remind_box, frame=frame))
+                            if eb_prog is not None and eb_prog >= 0.95:
+                                self._eb_hold_done.set()
+
                         active_power_flag = self._power_hold_active
                         if active_power_flag is not None and not self._power_hold_done.is_set():
-                            r_img_live = grab_rgb(sct, regs["remindUI"], frame=frame)
+                            r_img_live = grab_rgb(sct, remind_box, frame=frame)
                             prog = read_power_prompt_progress(r_img_live)
                             if prog is not None and prog >= 0.96:
                                 self._power_hold_done.set()
@@ -2605,7 +2916,7 @@ class BRMonitorApp:
                                     self._power_hold_miss_cnt = 0
 
                         def _read_remind():
-                            r_img = grab_rgb(sct, regs["remindUI"], frame=frame)
+                            r_img = grab_rgb(sct, remind_box, frame=frame)
                             return self._ocr_cache.get_or_compute(
                                 ("remindUI", okw["scale"], okw["border"], okw["median_filter"]),
                                 r_img,
@@ -2617,6 +2928,35 @@ class BRMonitorApp:
                         remind_raw = self._poll("remindUI", now, _read_remind)
                         if remind_raw is not None:
                             rflags = classify_remind_ui(remind_raw)
+                            self.power_ctrl.on_remind_flags(rflags, now)
+                            self._last_no_power_flag = bool(rflags.get("no_power"))
+
+                            if rflags.get("speeding"):
+                                self._speeding_warning = True
+                                self._speeding_warning_until = now + 1.5
+                                if not self._speeding_logged:
+                                    self._speeding_logged = True
+                                    self._ui(alt="remindUI 偵測到超速警告 (You are speeding!)，立即強制減速至限速以下")
+                            else:
+                                self._speeding_warning = False
+                                if now >= self._speeding_warning_until:
+                                    self._speeding_logged = False
+
+                            if rflags.get("emergency_brake_released"):
+                                self._gauge_in_eb = False
+                                with self.adv_ctrl._lock:
+                                    if not self.adv_ctrl.busy:
+                                        self.adv_ctrl.eb_active = False
+                                if not self._eb_released_trig:
+                                    self._eb_released_trig = True
+                                    self._ui(alt="remindUI 偵測到 Emergency brake released，緊急制動已解除")
+                            else:
+                                self._eb_released_trig = False
+
+                            if rflags.get("signal_cleared") and self.red_stopped_hold and not self._live_flags.get("has_red"):
+                                self.red_stopped_hold = False
+                                self._red_clear_streak = 0
+                                self._ui(alt=f"remindUI 偵測到訊號轉亮（{remind_raw}），解除紅燈停定保持")
                             if rflags["door_prompt"]:
                                 self.door_prompt_seen = True
                                 if self._creep_active:
@@ -2634,7 +2974,7 @@ class BRMonitorApp:
                                     self.open_doors_trig = True
                                     self._open_doors_sent_t = now
                                     self.plat_t_done = True
-                                    threading.Thread(target=press_key, args=("t", 0.10), daemon=True).start()
+                                    self._spawn_worker(press_key, args=("t", 0.10))
                                     retry_tag = "（重試）" if is_retry else ""
                                     self._ui(alt=f"remindUI 偵測到 Open doors（{remind_raw}），已按 T 鍵開門{retry_tag}")
                             else:
@@ -2665,7 +3005,7 @@ class BRMonitorApp:
                                     self.close_doors_trig = True
                                     self._close_doors_sent_t = now
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                    threading.Thread(target=press_t3, daemon=True).start()
+                                    self._spawn_worker(press_t3, args=(self.stop_ev,))
                                     retry_tag = "（重試）" if is_retry else ""
                                     self._ui(alt=f"上客完成（Close doors），按 T 鍵關門{retry_tag}")
                             else:
@@ -2683,7 +3023,7 @@ class BRMonitorApp:
                                     self.signal_bell_trig = True
                                     self._signal_bell_sent_t = now
                                     self.plat_braked = self.plat_decel = self.plat_t_done = False
-                                    threading.Thread(target=press_key, args=("t", 0.10), daemon=True).start()
+                                    self._spawn_worker(press_key, args=("t", 0.10))
                                     retry_tag = "（重試）" if is_retry else ""
                                     self._ui(alt=f"remindUI 偵測到 Signal Bell（{remind_raw}），已按 T 鍵鳴鈴發車{retry_tag}")
                             else:
@@ -2698,7 +3038,9 @@ class BRMonitorApp:
                                     self.aws_trig = True
                                     self._aws_sent_t = now
                                     self._aws_caution_latched = True
-                                    threading.Thread(target=press_key, args=("q", 0.10), daemon=True).start()
+                                    # Abort any active 5s power hold immediately so AWS Q is not delayed
+                                    self._power_hold_done.set()
+                                    self._spawn_worker(press_key, args=("q", 0.10))
                                     retry_tag = "（重試）" if is_retry else ""
                                     self._ui(alt=f"偵測到 Cancel AWS（{remind_raw}），已按 Q 鍵{retry_tag}")
                             else:
@@ -2708,10 +3050,16 @@ class BRMonitorApp:
                             if self.goa_ctrl.auto_doors_enabled and self._power_hold_active is None:
                                 if rflags.get("start_engines") and (now - self._last_start_engines_t) >= 1.5:
                                     self._start_power_hold("start_engines", "o", "Start Engines")
+                                elif rflags.get("stop_engines") and (now - self._last_start_engines_t) >= 1.5:
+                                    self._start_power_hold("stop_engines", "o", "Stop Engines")
+                                elif rflags.get("lower_pantograph") and (now - self._last_pantograph_t) >= 1.5:
+                                    self._start_power_hold("lower_pantograph", "p", "Lower Pantograph")
                                 elif rflags.get("raise_pantograph") and (now - self._last_pantograph_t) >= 1.5:
                                     self._start_power_hold("raise_pantograph", "p", "Raise Pantograph")
                                 elif rflags.get("enable_battery") and (now - self._last_battery_t) >= 1.5:
                                     self._start_power_hold("enable_battery", "9", "Enable Battery")
+                                elif rflags.get("disable_battery") and (now - self._last_battery_t) >= 1.5:
+                                    self._start_power_hold("disable_battery", "9", "Disable Battery")
 
                             if rflags["door_closed"]:
                                 self.open_doors_ready = False
@@ -2765,7 +3113,10 @@ class BRMonitorApp:
                     fast_accel_trigger = bool(door_closed_now or just_started or zero_spd_now)
 
                     def _read_depart():
-                        d_img = grab_rgb(sct, regs["depart"], frame=frame)
+                        dep_box = regs.get("depart")
+                        if dep_box is None:
+                            return ""
+                        d_img = grab_rgb(sct, dep_box, frame=frame)
                         return self._ocr_cache.get_or_compute(
                             ("depart", inv_txt, okw["scale"], okw["border"], okw["median_filter"]),
                             d_img,
@@ -2785,27 +3136,55 @@ class BRMonitorApp:
                         sct, now, frame=frame, is_pass=is_pass_station
                     )
                     if arr_ok:
-                        last_arr_state = (a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi)
-                    arr_act, at_plat, nxt_disp, plat_cap, plat_tag, no_accel, arr_mi = last_arr_state
+                        hst.last_arr_state = (a_act, a_plat, a_nxt, a_plat_cap, a_plat_tag, a_no_acc, a_mi)
+                    arr_act, at_plat, nxt_disp, plat_cap, plat_tag, no_accel, arr_mi = hst.last_arr_state
 
                     def _read_signal_box():
-                        sig_img = grab_rgb(sct, regs["signal"], frame=frame)
+                        sig_box = regs.get("signal")
+                        if sig_box is None:
+                            return (0, 0, 0, 0), False, False, False
+                        sig_img = grab_rgb(sct, sig_box, frame=frame)
                         dots = count_dots(sig_img, min_area=rp.min_dot_area)
                         shunt = has_shunt_signal(sig_img, dots=dots, min_area=rp.min_dot_area)
-                        stop_m = False if shunt else has_stop_mark(sig_img, dots=dots)
+                        stop_m = False if shunt else has_stop_mark(
+                            sig_img,
+                            dots=dots,
+                            min_area=rp.min_dot_area,
+                            shunt_sig=shunt,
+                        )
                         return dots, stop_m, shunt, has_bright(sig_img, th=95, ratio=0.02)
 
                     sig_read = self._poll("signal", now, _read_signal_box)
                     if sig_read is not None:
-                        last_dots, last_stop_mark, last_shunt_sig, last_sig_ink = sig_read
-                    y_dots, r_dots, l_dots, g_dots = last_dots
-                    stop_mark = last_stop_mark
-                    shunt_sig = last_shunt_sig
+                        hst.last_dots, hst.last_stop_mark, hst.last_shunt_sig, hst.last_sig_ink = sig_read
+                    y_dots, r_dots, l_dots, g_dots = hst.last_dots
+                    stop_mark = hst.last_stop_mark
+                    shunt_sig = hst.last_shunt_sig
 
-                    has_red_sig = bool(not stop_mark and r_dots >= 1)
+                    has_red_sig = bool(not stop_mark and not shunt_sig and r_dots >= 1)
+                    if has_red_sig and not hst.prev_has_red_sig:
+                        # Signal aspect just transitioned to RED (e.g. just passed a single-yellow
+                        # signal at 0..15 m into a new block whose red signal is 0.4-1.0 mi ahead):
+                        # discard the stale distance from the previous signal and force a fresh read.
+                        hst.last_dist_mi = None
+                        hst.last_dist_t = 0.0
+                        hst.dist_none_streak = 0
+                        hst.dist_drop_cand_m = None
+                        hst.dist_drop_streak = 0
+                        hst.red_appeared_t = now
+                        hst.red_close_confirm = 0
+                        with self.lock:
+                            self.read_times.pop("distance", None)
+                    elif not has_red_sig:
+                        hst.red_close_confirm = 0
+                    hst.prev_has_red_sig = has_red_sig
+
                     allow_plain_m = bool(arr_act or at_plat or stop_mark or has_red_sig or self._creep_active)
                     def _read_distance():
-                        dst_img = grab_rgb(sct, regs["distance"], frame=frame)
+                        dst_box = regs.get("distance")
+                        if dst_box is None:
+                            return ""
+                        dst_img = grab_rgb(sct, dst_box, frame=frame)
                         return self._ocr_cache.get_or_compute(
                             ("distance", allow_plain_m),
                             dst_img,
@@ -2818,64 +3197,22 @@ class BRMonitorApp:
                         )
 
                     dist_read = self._poll("distance", now, _read_distance)
+                    p_mi = p_unit = p_m = None
                     if dist_read is not None:
                         p_mi, p_unit, p_m = parse_signal_distance(dist_read, allow_plain_meters=allow_plain_m)
-                        if p_mi is None and (at_plat or stop_mark or has_red_sig or self._creep_active):
-                            far_prev = (
-                                not self._creep_active
-                                and last_dist_mi is not None
-                                and last_dist_mi > 0.03
-                            )
-                            if not far_prev:
-                                # Nonsense / unparseable distance OCR when already close (<= 48m) or creeping -> 0 cm
-                                last_dist_mi = 0.0
-                                last_dist_t = now
-                                last_sig_disp = f"Signal: 0 cm [{dist_read[:14]}]" if dist_read else "Signal: 0 cm"
-                            # If last_dist_mi > 0.03 mi (> 48m), keep previous distance instead of
-                            # teleporting 100m+ to 0 cm on a transient OCR miss.
-                        elif p_mi is None:
-                            # Hold recent valid distance briefly (1.5s) across single-frame OCR slips
-                            # (e.g. 'ind.3lmi') so signal envelopes don't flap P5/5 <-> B6/6.
-                            if last_dist_mi is not None and (now - last_dist_t) <= 1.5:
-                                pass
-                            else:
-                                last_dist_mi = None
-                                dist_drop_cand_m = None
-                                dist_drop_streak = 0
-                                last_sig_disp = f"Signal: -- [{dist_read[:14]}]" if dist_read else "Signal: --"
-                        else:
-                            cur_m = p_mi * METERS_PER_MILE
-                            accept_dist = True
-                            # Reject impossible single-frame downward distance teleport (e.g. 114m -> 7m in 0.25s)
-                            # unless confirmed by 2 consecutive consistent readings.
-                            if last_dist_mi is not None and last_dist_t > 0.0:
-                                prev_m = last_dist_mi * METERS_PER_MILE
-                                dt_d = max(0.05, now - last_dist_t)
-                                spd_mps = (float(spd) if spd is not None else 60.0) * 0.44704
-                                max_drop_m = max(35.0, (spd_mps + 10.0) * dt_d + 25.0)
-                                if (prev_m - cur_m) > max_drop_m:
-                                    if dist_drop_cand_m is not None and abs(cur_m - dist_drop_cand_m) <= 15.0:
-                                        dist_drop_streak += 1
-                                    else:
-                                        dist_drop_cand_m = cur_m
-                                        dist_drop_streak = 1
-                                    if dist_drop_streak < 2:
-                                        accept_dist = False
-                                    else:
-                                        dist_drop_cand_m = None
-                                        dist_drop_streak = 0
-                                else:
-                                    dist_drop_cand_m = None
-                                    dist_drop_streak = 0
-                            if accept_dist:
-                                last_dist_mi = p_mi
-                                last_dist_t = now
-                                if p_unit == "m" and p_m is not None:
-                                    last_sig_disp = f"Signal: {p_m:g} m"
-                                elif p_unit == "mi" and p_mi is not None:
-                                    last_sig_disp = f"Signal: {p_mi:g} mi"
-                    dist_mi = last_dist_mi
-                    sig_disp = last_sig_disp
+                    dist_mi, sig_disp = update_distance_state(
+                        hst,
+                        now=now,
+                        dist_read=dist_read,
+                        p_mi=p_mi,
+                        p_unit=p_unit,
+                        p_m=p_m,
+                        spd=spd,
+                        has_red_sig=has_red_sig,
+                        at_plat=bool(at_plat),
+                        stop_mark=bool(stop_mark),
+                        creep_active=bool(self._creep_active),
+                    )
 
                     # Contextual fallback for unusual stop mark designs: when approaching/at a stopping
                     # platform with no colour-light aspect (r/g/y == 0; white l_dots allowed), treat as stop mark.
@@ -2885,7 +3222,7 @@ class BRMonitorApp:
                         and not shunt_sig
                         and not is_pass_station
                         and no_aspect_dots
-                        and last_sig_ink
+                        and hst.last_sig_ink
                         and (
                             (
                                 (at_plat or (arr_act and arr_mi is not None and arr_mi <= 0.25))
@@ -2931,6 +3268,7 @@ class BRMonitorApp:
                     lim = self._resolve_limit(
                         sct, now, spd, dist_mi, y_dots, r_dots, l_dots, g_dots,
                         plat_cap, plat_tag, frame=frame, stop_mark=stop_mark, shunt_sig=shunt_sig,
+                        arr_act=arr_act, at_plat=at_plat, arr_mi=arr_mi,
                     )
                     self._live_flags = {
                         "has_red": bool(lim["has_red"]),
@@ -2963,13 +3301,14 @@ class BRMonitorApp:
                         or (dist_mi is not None)
                     )
                     if need_full:
-                        act = self.goa4_ctrl.step(
-                            frame,
-                            hud_visible,
-                            now,
-                            active=(self.goa_ctrl.mode == GoAMode.GOA4),
-                            regions=regs,
-                        )
+                        with self._pointer_lock:
+                            act = self.goa4_ctrl.step(
+                                frame,
+                                hud_visible,
+                                now,
+                                active=(self.goa_ctrl.mode == GoAMode.GOA4),
+                                regions=regs,
+                            )
                     else:
                         act = None
                     if act is not None and act.log_message:
@@ -2984,6 +3323,59 @@ class BRMonitorApp:
                         self._set_auto_drive(True, "GoA4 已完成新路線載入，恢復自動駕駛")
 
                     goa4_blocking = bool((act is not None and act.pause_ato) or self.goa4_ctrl.state != "idle")
+                    if not goa4_blocking and self.power_ctrl.is_multimode:
+                        # Poll bottom-right timetable station names slowly (1.5 s) for bi-mode/tri-mode switching
+                        dep_r = regs.get("depart")
+                        arr_r = regs.get("arrsta")
+                        thm_r = regs.get("target_hm")
+                        if dep_r and arr_r and thm_r:
+                            st_w = int(thm_r["left"]) - int(dep_r["left"])
+                            st_h = int(arr_r["top"]) - int(dep_r["top"])
+                            if st_w >= 40 and st_h >= 24:
+                                st_box = {
+                                    "left": int(dep_r["left"]),
+                                    "top": int(dep_r["top"]),
+                                    "width": st_w,
+                                    "height": st_h,
+                                }
+
+                                def _read_stations():
+                                    s_img = grab_rgb(sct, st_box, frame=frame)
+                                    raw_st = self._ocr_cache.get_or_compute(
+                                        ("timetable_stations",),
+                                        s_img,
+                                        lambda im: ocr_img(im, psm=6, inv=True, scale=3, border=12),
+                                        now=now,
+                                        max_age_s=6.0,
+                                    )
+                                    return parse_timetable_stations(raw_st)
+
+                                st_res = self._poll("timetable_stations", now, _read_stations, interval=1.5)
+                                if st_res is not None:
+                                    c_st, t_st = st_res
+                                    if c_st:
+                                        self._cur_station_name = c_st
+                                    if t_st is not None or c_st:
+                                        self._then_station_name = t_st
+
+                        if self.goa_ctrl.auto_doors_enabled:
+                            dec_last = self.adv_ctrl.last_decision
+                            p_act = self.power_ctrl.step(
+                                now=now,
+                                current_station=self._cur_station_name,
+                                then_station=self._then_station_name,
+                                dist_mi=arr_mi if arr_mi is not None else dist_mi,
+                                at_plat=bool(at_plat),
+                                speed_mph=float(spd) if spd is not None else None,
+                                target_speed_mph=float(lim["target"]) if lim["target"] is not None else None,
+                                handle_pos=self.adv_ctrl.handle_pos,
+                                a_hat=dec_last.a_hat if dec_last is not None else 0.0,
+                                force_stop=bool(lim["red_hold"] or lim["has_red"] or self.goa_ctrl.is_holding_departure),
+                                hold_busy=(self._power_hold_active is not None),
+                                no_power_now=self._last_no_power_flag,
+                            )
+                            if p_act is not None:
+                                self._start_power_hold(p_act.flag, p_act.key, p_act.label, reason=p_act.reason)
                     if not goa4_blocking:
                         if lim["has_red"]:
                             self._last_sig_aspect = "RED"
@@ -3024,7 +3416,7 @@ class BRMonitorApp:
                     arr_started = plat_started = False
                     idle_key = None
                     idle_msg = None
-                    if zero_spd_now and lim["has_red"]:
+                    if zero_spd_now and lim["has_red"] and lim.get("red_close", True):
                         idle_key = "zero_red"
                         idle_msg = "現時速度為 0 且偵測到紅燈訊號，暫停起步"
                     elif zero_spd_now and lim["target"] is None:
@@ -3047,7 +3439,7 @@ class BRMonitorApp:
                             self.red_braked = False
                             if at_plat and not self.plat_t_done and self._auto_doors_enabled():
                                 self.plat_t_done = True
-                                threading.Thread(target=press_key, args=("t", 0.04), daemon=True).start()
+                                self._spawn_worker(press_key, args=("t", 0.04))
                                 self._ui(alt="At platform 且確認車輛已停定，已立即按 T 鍵開門")
                         elif spd > 0 and self.throttle_mode == "arcade":
                             # Arcade mode heuristic braking: only brake for station when stop mark / platform is close
@@ -3218,10 +3610,13 @@ class BRMonitorApp:
                     # Use system UK time directly; fall back to OCR only if tzdata is unavailable.
                     uk_hms = get_uk_time_hms()
                     if uk_hms is not None:
-                        c_hms = last_c_hms = uk_hms
+                        c_hms = hst.last_c_hms = uk_hms
                     else:
                         def _read_current_hms():
-                            c_img = grab_rgb(sct, regs["current_hms"], frame=frame)
+                            chms_box = regs.get("current_hms")
+                            if chms_box is None:
+                                return None
+                            c_img = grab_rgb(sct, chms_box, frame=frame)
                             for sc in (2, 3):
                                 raw_c = ocr_img(c_img, "0123456789:", inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
                                 m_cur = re.search(r"(?<!\d)(\d{2}:\d{2}:\d{2})(?!\d)", raw_c)
@@ -3231,33 +3626,39 @@ class BRMonitorApp:
 
                         cur_hms = self._poll("current_hms", now, _read_current_hms)
                         if cur_hms is not None:
-                            last_c_hms = cur_hms
-                        c_hms = last_c_hms
+                            hst.last_c_hms = cur_hms
+                        c_hms = hst.last_c_hms
 
                     if has_depart:
                         def _read_target():
-                            ex_img = grab_rgb(sct, regs["expt_depart"], frame=frame)
-                            tgt_img = grab_rgb(sct, regs["target_hm"], frame=frame)
-                            for sc in (3, 4):
-                                ex_txt = ocr_img(ex_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
-                                ex_sec = extract_expt_time(ex_txt)
-                                if ex_sec is not None:
-                                    return ex_sec, True
-                            for th in (125, 150):
-                                for sc in (2, 3):
-                                    tgt_txt = ocr_img(tgt_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
-                                    ex_sec = extract_expt_time(tgt_txt)
+                            ex_box = regs.get("expt_depart")
+                            tgt_box = regs.get("target_hm")
+                            if ex_box is None and tgt_box is None:
+                                return None, False
+                            if ex_box is not None:
+                                ex_img = grab_rgb(sct, ex_box, frame=frame)
+                                for sc in (3, 4):
+                                    ex_txt = ocr_img(ex_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter)
+                                    ex_sec = extract_expt_time(ex_txt)
                                     if ex_sec is not None:
                                         return ex_sec, True
-                                    t_s = parse_hm_with_half(tgt_txt)
+                            if tgt_box is not None:
+                                tgt_img = grab_rgb(sct, tgt_box, frame=frame)
+                                for th in (125, 150):
+                                    for sc in (2, 3):
+                                        tgt_txt = ocr_img(tgt_img, inv=inv_txt, scale=sc, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
+                                        ex_sec = extract_expt_time(tgt_txt)
+                                        if ex_sec is not None:
+                                            return ex_sec, True
+                                        t_s = parse_hm_with_half(tgt_txt)
+                                        if t_s is not None:
+                                            return t_s, False
+                                # Whitelist fallback for tricky digits like "11:11" or "11:58"
+                                for th in (145, 125):
+                                    tgt_wl = ocr_img(tgt_img, "0123456789:", inv=inv_txt, scale=3, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
+                                    t_s = parse_hm_with_half(tgt_wl)
                                     if t_s is not None:
                                         return t_s, False
-                            # Whitelist fallback for tricky digits like "11:11" or "11:58"
-                            for th in (145, 125):
-                                tgt_wl = ocr_img(tgt_img, "0123456789:", inv=inv_txt, scale=3, border=rp.ocr_border, median_filter=rp.ocr_median_filter, threshold=th)
-                                t_s = parse_hm_with_half(tgt_wl)
-                                if t_s is not None:
-                                    return t_s, False
                             return None, False
 
                         tgt_read = self._poll("target_hm", now, _read_target)
@@ -3281,7 +3682,7 @@ class BRMonitorApp:
                                 self.notified_hm = n_tgt
                                 self.plat_braked = self.plat_decel = self.plat_t_done = False
                                 self.close_doors_ready = False
-                                threading.Thread(target=press_t3, daemon=True).start()
+                                self._spawn_worker(press_t3, args=(self.stop_ev,))
                                 self._ui(target=n_tgt, curr=c_hms, det=f"時間已同步，延遲 0.5 秒後按 T 鍵 3 次（目標 {n_tgt}，來源 {'Expt.' if use_ex else 'target_hm'}），持續偵測 Current 時間", alt=f"上次按 T：{n_tgt}（於 {c_hms}，延遲 0.5 秒）")
                             else:
                                 det = f"已完成關門（目標 {n_tgt}），持續偵測 Current 時間（{c_hms}）" if closed else (f"已偵測到 Expt.，出發時間已替換為 {n_tgt}" if use_ex else f"已偵測到 Depart，目標 {n_tgt}，持續偵測 Current 時間")
@@ -3299,19 +3700,60 @@ class BRMonitorApp:
                     self._ui(det=f"讀取錯誤：{e}", alt=f"讀取錯誤：{e}", alt_level="error")
                 time.sleep(LOOP_SLEEP)
         finally:
-            capturer.close()
+            with self.lock:
+                self._capturer = None
+            if capturer is not None:
+                try:
+                    capturer.close()
+                except Exception:
+                    logger.debug("Error closing capturer on loop exit", exc_info=True)
 
     def _close(self):
         self._save_learned_brake_curve()
         self.stop_ev.set()
+        self._power_hold_done.set()
+        self._eb_hold_done.set()
+        for attr in ("_ui_poll_after_id", "_alpha_save_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
         if hasattr(self, "_hotkey_listener"):
             self._hotkey_listener.stop()
+        # Drain the monitoring loop and any active input worker threads before
+        # tearing down key/pointer senders so no held keys are orphaned.
+        if self._loop_thread is not None and self._loop_thread.is_alive():
+            self._loop_thread.join(timeout=1.5)
+        self._join_workers(timeout=1.5)
+        if self._settings_dialog is not None:
+            try:
+                self._settings_dialog.destroy()
+            except tk.TclError:
+                pass
+            self._settings_dialog = None
+        if self._region_editor is not None:
+            try:
+                self._region_editor._closed = True
+                self._region_editor.win.destroy()
+            except tk.TclError:
+                pass
+            self._region_editor = None
         if self._popout_win is not None:
             try:
                 self._popout_win.destroy()
             except tk.TclError:
                 pass
             self._popout_win = None
+        if self._embedded_cab_panel is not None:
+            try:
+                self._embedded_cab_panel.destroy()
+            except tk.TclError:
+                pass
+            self._embedded_cab_panel = None
         close_key_sender()
         close_pointer_sender()
+        reset_shared_focusers()
         self.root.destroy()

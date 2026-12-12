@@ -1,6 +1,6 @@
 {
   "default_linux": "sober_1080p_windowed",
-  "default_win32": "win_4k",
+  "default_win32": "win_1080p_f",
   "profiles": {
     "sober_1080p_windowed": {
       "description": "Linux Sober 1080p maximized windowed (1920x1046 with ~30px titlebar)",

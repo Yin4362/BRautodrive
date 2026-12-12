@@ -110,19 +110,20 @@ class CabTelemetry:
     def target_speed_mph(self) -> Optional[int]:
         if self.signal_aspect == "RED" or self.stop_mark:
             return 0
+        eff = self.effective_limit_mph
         if self.yellow_limit_mph is not None:
-            return self.yellow_limit_mph
-        return self.effective_limit_mph
+            return min(self.yellow_limit_mph, eff) if eff is not None else self.yellow_limit_mph
+        return eff
 
 
 def etcs_supervision_state(tel: CabTelemetry) -> SupervisionState:
     """Classify current ETCS supervision status per ERA_ERTMS_015560."""
     spd = tel.now_speed_mph
-    if spd is None:
+    if spd is None or not math.isfinite(spd):
         return "normal"
 
     eff_lim = tel.effective_limit_mph
-    v_env = tel.v_env_mph
+    v_env = tel.v_env_mph if (tel.v_env_mph is not None and math.isfinite(tel.v_env_mph)) else None
 
     if tel.signal_aspect == "RED" and v_env is not None and spd > v_env + 3.0:
         return "intervention"
@@ -152,7 +153,7 @@ def etcs_supervision_colors(state: SupervisionState) -> tuple[str, str, str]:
 
 def log_distance_ratio(dist_m: Optional[float], max_m: float = 1000.0) -> float:
     """Map distance in meters to ``[0.0, 1.0]`` using an ETCS-style logarithmic scale."""
-    if dist_m is None or dist_m <= 0.0 or max_m <= 1.0:
+    if dist_m is None or not math.isfinite(dist_m) or dist_m <= 0.0 or not math.isfinite(max_m) or max_m <= 1.0:
         return 0.0
     if dist_m >= max_m:
         return 1.0
@@ -168,7 +169,7 @@ def e233_bc_kpa(
     """Estimate E233 Brake Cylinder pressure (0..600 kPa) from normalized handle position."""
     if is_eb or red_intervention:
         return 560
-    if handle_pos >= -0.02:
+    if not math.isfinite(handle_pos) or handle_pos >= -0.02:
         return 0
     mag = min(1.0, max(0.0, -float(handle_pos)))
     return int(round(mag * 450.0))
@@ -176,7 +177,7 @@ def e233_bc_kpa(
 
 def e233_low_bc_standstill_warning(speed_mph: Optional[float], bc_kpa: int) -> bool:
     """Return True when stopped with BC pressure below E233's 200 kPa rollback threshold."""
-    return speed_mph is not None and speed_mph <= 0.5 and bc_kpa < 200
+    return speed_mph is not None and math.isfinite(speed_mph) and speed_mph <= 0.5 and bc_kpa < 200
 
 
 def goa_standby_hint(tel: CabTelemetry) -> str:

@@ -73,7 +73,7 @@ class PointerSender:
 ## 3. Vision & Screen Detection (`goa4_vision.py`)
 
 ### 3.1 Fast-Path HUD Gate
-- In `ui.py`, `hud_visible` is `True` whenever at least one core driving HUD read (`now_speed`, `speed_limit`, `current_hms`, or `distance`) succeeded within the last `hud_missing_grace_sec` (default `1.2s`).
+- In `ui.py`, `hud_visible` is `True` whenever at least one core driving HUD read (`now_speed`, `speed_limit`, or `distance`) is currently valid and the driving HUD is not occluded (zero-lag gauge + digit occlusion check).
 - When `hud_visible == True` and `GoA4Controller.state == IDLE`, `goa4_vision.detect_screen()` is **not** called (zero OCR overhead during normal driving).
 - When `hud_visible == False` (or `state != IDLE`), `detect_screen(frame)` runs at most once every `poll_interval_sec` (default `0.7s`).
 - Because Esc menu and Map also hide the train HUD, `detect_screen()` requires explicit visual + OCR confirmation and returns `RouteScreen.NONE` otherwise.

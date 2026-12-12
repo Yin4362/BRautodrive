@@ -22,6 +22,9 @@ dist/
 # Bundled runtime assets (optional local copy of Tesseract-OCR)
 Tesseract-OCR/
 
+# Local runtime user settings
+profiles/settings.json
+
 # IDE / Editors
 .vscode/
 .idea/

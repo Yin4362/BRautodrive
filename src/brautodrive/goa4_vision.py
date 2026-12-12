@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import logging
 import re
 from typing import Any, Optional, Sequence
 
@@ -11,6 +12,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .ocr_engine import ocr_recognize
+
+_log = logging.getLogger(__name__)
 
 VALID_SERVICE_TYPES: tuple[str, ...] = (
     "ECS",
@@ -106,15 +109,23 @@ def _crop_region_or_frac(
     x2f: float,
     y2f: float,
 ) -> tuple[Image.Image, tuple[int, int]]:
-    """Crop ``img`` using configured ``regions[key]`` when present, else fractional fallback."""
+    """Crop ``img`` using configured ``regions[key]`` when present and in-bounds, else fractional fallback."""
     if regions and key in regions:
         box = regions[key]
         w, h = img.size
-        x1 = max(0, min(w - 1, int(box["left"])))
-        y1 = max(0, min(h - 1, int(box["top"])))
-        x2 = max(x1 + 1, min(w, x1 + int(box["width"])))
-        y2 = max(y1 + 1, min(h, y1 + int(box["height"])))
-        return img.crop((x1, y1, x2, y2)), (x1, y1)
+        raw_x1 = int(box["left"])
+        raw_y1 = int(box["top"])
+        raw_x2 = raw_x1 + int(box["width"])
+        raw_y2 = raw_y1 + int(box["height"])
+        # If configured box is completely outside the frame, fall back to fractional crop
+        # instead of silently clamping to a degenerate 1px strip.
+        if raw_x2 > 0 and raw_y2 > 0 and raw_x1 < w and raw_y1 < h:
+            x1 = max(0, raw_x1)
+            y1 = max(0, raw_y1)
+            x2 = min(w, raw_x2)
+            y2 = min(h, raw_y2)
+            if x2 > x1 and y2 > y1:
+                return img.crop((x1, y1, x2, y2)), (x1, y1)
     return _crop_frac(img, x1f, y1f, x2f, y2f)
 
 
@@ -146,7 +157,8 @@ def _ocr_crop(
         gray = ImageOps.expand(gray, border=border, fill=255)
     try:
         return ocr_recognize(gray, psm=psm, whitelist=whitelist)
-    except Exception:
+    except Exception as exc:
+        _log.debug("_ocr_crop failed: %s", exc)
         return ""
 
 
@@ -445,7 +457,7 @@ def _find_badge_blobs(
     return blobs
 
 
-def _classify_blue_badge_letter(strip_img: Image.Image, box: tuple[int, int, int, int]) -> str:
+def _classify_blue_badge_letter(strip_img: Image.Image, box: tuple[int, int, int, int]) -> Optional[str]:
     """Distinguish blue ``S`` (Semifast) from blue ``R`` (Regional) via single-char OCR."""
     x1, y1, x2, y2 = box
     bw = max(1, x2 - x1)
@@ -462,7 +474,7 @@ def _classify_blue_badge_letter(strip_img: Image.Image, box: tuple[int, int, int
     )
     # Use the Red channel: both the blue badge (R<=95) and dark card bg (R<=50)
     # are dark, leaving only the white S/R glyph bright.
-    red_ch = crop.convert("RGB").getchannel("R")
+    red_ch = (crop if crop.mode == "RGB" else crop.convert("RGB")).getchannel("R")
     txt = _ocr_crop(red_ch, psm=10, whitelist="SR", invert=True, scale=4, border=12, threshold=140)
     if not txt.strip():
         txt = _ocr_crop(red_ch, psm=8, whitelist="SR", invert=True, scale=4, border=12, threshold=140)
@@ -471,7 +483,7 @@ def _classify_blue_badge_letter(strip_img: Image.Image, box: tuple[int, int, int
         return "Regional"
     if "S" in ch:
         return "Semifast"
-    return "Semifast"
+    return None
 
 
 def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
@@ -513,7 +525,9 @@ def _classify_badges(card_img: Image.Image) -> tuple[str, ...]:
         found.append((box[0], "Shuttle"))
     for box in _find_badge_blobs(blue_mask, min_dim, max_dim, min_fill=0.30):
         colored_boxes.append(box)
-        found.append((box[0], _classify_blue_badge_letter(strip, box)))
+        blue_type = _classify_blue_badge_letter(strip, box)
+        if blue_type is not None:
+            found.append((box[0], blue_type))
     for box in _find_badge_blobs(
         grey_mask,
         min_dim,
@@ -618,14 +632,29 @@ def _segment_cards(
     """Segment dark rounded route cards vertically inside the left sidebar."""
     w, h = frame.size
     y1f = max(0.08, min(0.80, header_bottom_y / max(1, h)))
-    region, (ox, oy) = _crop_region_or_frac(frame, regions, "goa4_route_cards", 0.005, y1f, 0.150, 0.88)
+    eff_regions = regions
+    if regions and "goa4_route_cards" in regions:
+        rc = regions["goa4_route_cards"]
+        rc_top = int(rc["top"])
+        if rc_top < header_bottom_y:
+            rc_bottom = rc_top + int(rc["height"])
+            new_h = rc_bottom - header_bottom_y
+            if new_h > 20:
+                eff_regions = dict(regions)
+                eff_regions["goa4_route_cards"] = {
+                    "left": int(rc["left"]),
+                    "top": int(header_bottom_y),
+                    "width": int(rc["width"]),
+                    "height": int(new_h),
+                }
+    region, (ox, oy) = _crop_region_or_frac(frame, eff_regions, "goa4_route_cards", 0.005, y1f, 0.150, 0.88)
 
     border_boxes = _segment_cards_by_borders(region, ox, oy, h)
     if border_boxes:
         return border_boxes
 
     # Fallback: contrast-blob segmentation (for borderless synthetic cards)
-    region_fb, (ox_fb, oy_fb) = _crop_region_or_frac(frame, regions, "goa4_route_cards", 0.004, y1f, 0.165, 0.88)
+    region_fb, (ox_fb, oy_fb) = _crop_region_or_frac(frame, eff_regions, "goa4_route_cards", 0.004, y1f, 0.165, 0.88)
     gray = np.asarray(ImageOps.grayscale(region_fb), dtype=np.float32)
     if gray.size == 0:
         return []
@@ -686,18 +715,19 @@ def _ocr_card_strip(
     gray = ImageOps.expand(gray, border=16, fill=255)
     try:
         return ocr_recognize(gray, psm=psm, whitelist=whitelist).strip()
-    except Exception:
+    except Exception as exc:
+        _log.debug("_ocr_card_strip failed: %s", exc)
         return ""
 
 
 def _ocr_card_coins(card_img: Image.Image, scale: int) -> str:
     """OCR the bottom-left coins field, skipping the coin icon and card border."""
-    coins_crop, _ = _crop_frac(card_img, 0.125, 0.65, 0.56, 0.91)
+    coins_crop, _ = _crop_frac(card_img, 0.125, 0.65, 0.50, 0.91)
     txt = _ocr_card_strip(coins_crop, psm=7, whitelist="0123456789- ", scale=scale)
     if re.search(r"\d{2,4}", txt):
         return txt
     # Tightly crop to bright ink columns for short single-value coins (e.g. "506", "536", "552")
-    tight_src, _ = _crop_frac(card_img, 0.14, 0.65, 0.52, 0.91)
+    tight_src, _ = _crop_frac(card_img, 0.14, 0.65, 0.50, 0.91)
     gray = np.asarray(ImageOps.grayscale(tight_src), dtype=np.float32)
     if gray.size > 0:
         bg = float(np.percentile(gray, 25))
@@ -739,7 +769,7 @@ def _parse_card_from_frame(
 
     # Split bottom strip cleanly above the bottom card border so coins and mins never bleed.
     coins_txt = _ocr_card_coins(card_img, scale)
-    mins_crop, _ = _crop_frac(card_img, 0.50, 0.65, 0.96, 0.91)
+    mins_crop, _ = _crop_frac(card_img, 0.51, 0.65, 0.96, 0.91)
     mins_txt = _ocr_card_strip(mins_crop, psm=7, whitelist="0123456789-mins ", scale=scale)
     body_text = f"{coins_txt} | {mins_txt}".strip(" |")
     if not re.search(r"\d", body_text):
@@ -789,6 +819,62 @@ def _extract_origin_station(
 # ---------------------------------------------------------------------------
 
 
+def _has_dark_sidebar_header_precheck(hdr_crop: Image.Image) -> bool:
+    """Cheap visual precheck (~0.3 ms) before running Tesseract on the left sidebar header.
+
+    British Railway's Choose Destination / Choose Stopping Pattern sidebar renders crisp
+    bright white text on a dark neutral translucent panel. Skipping OCR on bright/colorful
+    3D driving scenery avoids hundreds of milliseconds of wasted Tesseract work per tick.
+    """
+    if hdr_crop is None or hdr_crop.width < 16 or hdr_crop.height < 12:
+        return False
+    step = max(1, hdr_crop.width // 160)
+    arr = np.asarray(hdr_crop, dtype=np.int16)[::step, ::step, :]
+    if arr.size == 0:
+        return False
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    v = np.maximum(np.maximum(r, g), b)
+    sat = v - np.minimum(np.minimum(r, g), b)
+    dark_neutral_frac = float(((v <= 90) & (sat <= 32)).mean())
+    if dark_neutral_frac < 0.35:
+        return False
+    white_text_frac = float(((v >= 175) & (sat <= 40)).mean())
+    return 0.002 <= white_text_frac <= 0.40
+
+
+def _find_color_pill_downsampled(
+    crop_rgb: Image.Image,
+    mask_fn,
+    min_w: int,
+    max_w: int,
+    min_h: int,
+    max_h: int,
+    offset: tuple[int, int],
+    step: int,
+) -> Optional[tuple[int, int, int, int]]:
+    arr_u8 = np.asarray(crop_rgb)
+    arr = (arr_u8[::step, ::step, :] if step > 1 else arr_u8).astype(np.int16, copy=False)
+    box = _find_color_pill(
+        arr,
+        mask_fn(arr),
+        max(4, min_w // step),
+        max(4, (max_w + step - 1) // step),
+        max(3, min_h // step),
+        max(3, (max_h + step - 1) // step),
+        offset=(0, 0),
+    )
+    if box is None:
+        return None
+    ox, oy = offset
+    x1, y1, x2, y2 = box
+    return (
+        ox + x1 * step,
+        oy + y1 * step,
+        ox + min(crop_rgb.width, x2 * step),
+        oy + min(crop_rgb.height, y2 * step),
+    )
+
+
 def detect_screen(
     frame: Image.Image,
     regions: Optional[dict[str, dict[str, int]]] = None,
@@ -797,22 +883,26 @@ def detect_screen(
     if frame is None or frame.width < 64 or frame.height < 64:
         return ScreenDetection(screen=RouteScreen.NONE)
 
-    rgb = frame.convert("RGB")
+    rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
     w, h = rgb.size
+    ds = max(1, w // 1280)
 
     # 1. ROUTE_COMPLETED: green pill stacked above red pill in center zone
     center_crop, center_off = _crop_region_or_frac(rgb, regions, "goa4_summary", 0.10, 0.15, 0.90, 0.88)
-    center_arr = np.asarray(center_crop, dtype=np.int16)
     min_w = max(40, int(w * 0.08))
     max_w = int(w * 0.75)
     min_h = max(16, int(h * 0.022))
     max_h = int(h * 0.12)
 
-    green_pill = _find_color_pill(
-        center_arr, _green_pill_mask(center_arr), min_w, max_w, min_h, max_h, offset=center_off
+    green_pill = _find_color_pill_downsampled(
+        center_crop, _green_pill_mask, min_w, max_w, min_h, max_h, center_off, ds
     )
-    red_pill = _find_color_pill(
-        center_arr, _red_pill_mask(center_arr), min_w, max_w, min_h, max_h, offset=center_off
+    red_pill = (
+        _find_color_pill_downsampled(
+            center_crop, _red_pill_mask, min_w, max_w, min_h, max_h, center_off, ds
+        )
+        if green_pill is not None
+        else None
     )
     if green_pill is not None and red_pill is not None:
         gx1, gy1, gx2, gy2 = green_pill
@@ -847,15 +937,15 @@ def detect_screen(
 
     # 2. CONFIRM_START: green "Start Route" pill in bottom bar
     bot_crop, bot_off = _crop_region_or_frac(rgb, regions, "goa4_start_btn", 0.30, 0.88, 0.70, 1.00)
-    bot_arr = np.asarray(bot_crop, dtype=np.int16)
-    bot_green = _find_color_pill(
-        bot_arr,
-        _green_pill_mask(bot_arr),
+    bot_green = _find_color_pill_downsampled(
+        bot_crop,
+        _green_pill_mask,
         min_w=max(40, int(w * 0.06)),
         max_w=int(w * 0.30),
         min_h=max(14, int(h * 0.02)),
         max_h=int(h * 0.10),
         offset=bot_off,
+        step=ds,
     )
     if bot_green is not None:
         btn_txt = _ocr_crop(rgb.crop(bot_green), psm=7, invert=True, scale=2).lower()
@@ -867,6 +957,8 @@ def detect_screen(
 
     # 3. CHOOSE_DESTINATION / CHOOSE_PATTERN: left sidebar header OCR + card segmentation
     hdr_crop, (_, hdr_y1) = _crop_region_or_frac(rgb, regions, "goa4_sidebar_header", 0.00, 0.08, 0.20, 0.24)
+    if not _has_dark_sidebar_header_precheck(hdr_crop):
+        return ScreenDetection(screen=RouteScreen.NONE)
     hdr_txt = _ocr_crop(hdr_crop, psm=6, invert=True, scale=2)
     hdr_low = hdr_txt.lower()
 
@@ -1005,7 +1097,8 @@ def _ocr_gray_row(
     g = ImageOps.expand(g, border=16, fill=255)
     try:
         return ocr_recognize(g, psm=psm, whitelist=whitelist).strip()
-    except Exception:
+    except Exception as exc:
+        _log.debug("_ocr_gray_pass failed: %s", exc)
         return ""
 
 
@@ -1039,10 +1132,12 @@ def _select_consensus_int(
     # Majority / highest-frequency candidate first (ties broken by length then numeric value)
     mode = max(counts, key=lambda s: (counts[s], len(s), int(s)))
 
-    # Recover a thin leading "1" dropped by some passes (e.g. "125" vs "25", "126" vs "26", "132" vs "32")
+    # Recover a thin leading "1" dropped by some passes (e.g. "125" vs "25", "126" vs "26", "132" vs "32").
+    # Guard against a single hallucinated "160" overriding a 3-to-1 "60" consensus: require either
+    # an implausibly low 2-digit mode (< 45) or at least 2 votes for the prefixed candidate.
     if len(mode) == 2:
         prefixed = f"1{mode}"
-        if prefixed in counts:
+        if prefixed in counts and (int(mode) < 45 or counts[prefixed] >= 2):
             return int(prefixed)
 
     return int(mode)
@@ -1154,26 +1249,34 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
             scales = (6, 4) if small else (3, 2)
             consensus_done = False
             if len(runs) >= 2:
-                nx1 = max(0, runs[0][0] - 3)
-                nx2 = min(sub.shape[1], runs[-2][1] + 2)
-                num_sub = sub[:, nx1:nx2]
-                for sc in scales:
-                    for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
-                        t = _ocr_gray_row(
-                            num_sub,
-                            scale=sc,
-                            resamp=resamp,
-                            whitelist="0123456789",
-                        )
-                        if t.isdigit() and len(t) <= 3:
-                            candidates.append(t)
-                    cur = _select_consensus_int(candidates, min_val=1, max_val=500)
-                    if cur is not None and (
-                        (cur >= 100 and candidates.count(str(cur)) >= 2)
-                        or candidates.count(str(cur)) >= 3
-                    ):
-                        consensus_done = True
-                        break
+                # Only strip the trailing 'm' run if it is clearly separate and not a wide
+                # merged digit+'m' blob (e.g. touching '6m' in '126m' would truncate to '12').
+                run_widths = [r[1] - r[0] for r in runs]
+                med_w = float(np.median(run_widths[:-1])) if len(run_widths) > 1 else 0.0
+                last_w = run_widths[-1]
+                last_gap = runs[-1][0] - runs[-2][1]
+                trailing_is_separate_m = last_gap >= 1 and (med_w <= 0 or last_w <= med_w * 1.45)
+                if trailing_is_separate_m:
+                    nx1 = max(0, runs[0][0] - 3)
+                    nx2 = min(sub.shape[1], runs[-2][1] + 2)
+                    num_sub = sub[:, nx1:nx2]
+                    for sc in scales:
+                        for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
+                            t = _ocr_gray_row(
+                                num_sub,
+                                scale=sc,
+                                resamp=resamp,
+                                whitelist="0123456789",
+                            )
+                            if t.isdigit() and len(t) <= 3:
+                                candidates.append(t)
+                        cur = _select_consensus_int(candidates, min_val=1, max_val=500)
+                        if cur is not None and (
+                            (cur >= 100 and candidates.count(str(cur)) >= 2)
+                            or candidates.count(str(cur)) >= 3
+                        ):
+                            consensus_done = True
+                            break
             if not consensus_done:
                 for resamp in (Image.Resampling.LANCZOS, Image.Resampling.BICUBIC):
                     t = _ocr_gray_row(
@@ -1241,6 +1344,20 @@ def _parse_consist_panel_rows(panel_rgb: Image.Image) -> Optional[ConsistStats]:
     )
 
 
+def _looks_like_consist_panel(panel_rgb: Image.Image) -> bool:
+    """Fast dark-panel precheck before running Tesseract on the Consist Stats region."""
+    arr = np.asarray(panel_rgb)
+    if arr.size == 0 or arr.ndim < 3:
+        return False
+    sub = arr[::2, ::2, :] if (arr.shape[0] >= 32 and arr.shape[1] >= 32) else arr
+    v = sub.max(axis=2)
+    dark_frac = float((v <= 85).mean())
+    if dark_frac < 0.30:
+        return False
+    bright_frac = float((v >= 145).mean())
+    return 0.002 <= bright_frac <= 0.65
+
+
 def detect_consist_stats(
     frame: Image.Image,
     regions: Optional[dict[str, dict[str, int]]] = None,
@@ -1248,7 +1365,10 @@ def detect_consist_stats(
     """Passively detect and parse ``Consist Stats`` from the right-hand Consist Builder panel."""
     if frame is None or frame.width < 64 or frame.height < 64:
         return None
-    panel, _ = _crop_region_or_frac(frame.convert("RGB"), regions, "consist_stats", 0.855, 0.085, 0.992, 0.42)
+    panel_raw, _ = _crop_region_or_frac(frame, regions, "consist_stats", 0.855, 0.085, 0.992, 0.42)
+    panel = panel_raw if panel_raw.mode == "RGB" else panel_raw.convert("RGB")
+    if not _looks_like_consist_panel(panel):
+        return None
     text = _ocr_crop(panel, psm=6, invert=True, scale=2)
     low = text.lower()
     if "consist stats" not in low and not ("consist" in low and "stats" in low):

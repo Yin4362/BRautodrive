@@ -28,10 +28,17 @@ def resolve_tier(norm_lim, yel_lim=None, sig_lim=None, low_lim=None):
 class SpeedLimitDebouncer:
     """Temporal filter for speed-limit OCR to reject single-frame glitches (e.g. 110 -> 10)."""
 
-    def __init__(self, normal_reads: int = 2, large_drop_reads: int = 3, large_drop_mph: int = 40) -> None:
-        self.normal_reads = normal_reads
-        self.large_drop_reads = large_drop_reads
+    def __init__(
+        self,
+        normal_reads: int = 2,
+        large_drop_reads: int = 3,
+        large_drop_mph: int = 40,
+        initial_reads: int = 1,
+    ) -> None:
+        self.normal_reads = max(1, int(normal_reads))
+        self.large_drop_reads = max(1, int(large_drop_reads))
         self.large_drop_mph = large_drop_mph
+        self.initial_reads = max(1, int(initial_reads))
         self.confirmed = None
         self.confirmed_yel = False
         self.pending = None
@@ -47,13 +54,30 @@ class SpeedLimitDebouncer:
 
     def update(self, val, is_yel: bool):
         if val is None:
+            self.pending = None
+            self.pending_yel = False
+            self.pending_cnt = 0
             return None, False
         if self.confirmed is None:
-            self.confirmed = val
-            self.confirmed_yel = is_yel
-            self.pending = None
-            self.pending_cnt = 0
-            return val, is_yel
+            if self.initial_reads <= 1:
+                self.confirmed = val
+                self.confirmed_yel = is_yel
+                self.pending = None
+                self.pending_cnt = 0
+                return val, is_yel
+            if val == self.pending and is_yel == self.pending_yel:
+                self.pending_cnt += 1
+            else:
+                self.pending = val
+                self.pending_yel = is_yel
+                self.pending_cnt = 1
+            if self.pending_cnt >= self.initial_reads:
+                self.confirmed = val
+                self.confirmed_yel = is_yel
+                self.pending = None
+                self.pending_cnt = 0
+                return val, is_yel
+            return None, False
         if val == self.confirmed and is_yel == self.confirmed_yel:
             self.pending = None
             self.pending_cnt = 0
@@ -99,14 +123,28 @@ def hold_key_until(
     )
 
 
-def press_t3(interval=0.10, delay=DOOR_DELAY):
-    if delay > 0:
-        time.sleep(delay)
+def _sleep_interruptible(seconds: float, stop_ev=None) -> bool:
+    """Sleep for ``seconds`` unless ``stop_ev`` is set. Returns False if cancelled."""
+    if seconds <= 0:
+        return stop_ev is None or not stop_ev.is_set()
+    if stop_ev is not None:
+        return not stop_ev.wait(seconds)
+    time.sleep(seconds)
+    return True
+
+
+def press_t3(stop_ev=None, interval=0.10, delay=DOOR_DELAY):
+    if delay > 0 and not _sleep_interruptible(delay, stop_ev):
+        return
+    if stop_ev is not None and stop_ev.is_set():
+        return
     with get_key_sender().target_window():
         for i in range(3):
+            if stop_ev is not None and stop_ev.is_set():
+                return
             press_key("t")
-            if i < 2:
-                time.sleep(interval)
+            if i < 2 and not _sleep_interruptible(interval, stop_ev):
+                return
 
 
 def test_door_aws():

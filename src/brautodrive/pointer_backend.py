@@ -6,6 +6,7 @@ Provides frame-coordinate-to-desktop-coordinate mapping and pointer actions
 
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 import ctypes
 import os
@@ -16,7 +17,13 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Optional
 
-from brautodrive.input_backend import KWinWindowFocuser, Win32WindowFocuser, WindowGeometry
+from brautodrive.input_backend import (
+    KWinWindowFocuser,
+    Win32WindowFocuser,
+    WindowGeometry,
+    get_shared_kwin_focuser,
+    get_shared_win32_focuser,
+)
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -166,6 +173,7 @@ class EvdevPointerSender(PointerSender):
             "middle": ecodes.BTN_MIDDLE,
         }
         self._lock = threading.Lock()
+        self._held_buttons: set[int] = set()
         capabilities = {
             ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE],
             ecodes.EV_ABS: [
@@ -175,6 +183,7 @@ class EvdevPointerSender(PointerSender):
             ecodes.EV_REL: [ecodes.REL_WHEEL],
         }
         self._ui = UInput(capabilities, name="BRautodrive Virtual Pointer")
+        atexit.register(self.close)
         if init_settle_sec > 0:
             time.sleep(init_settle_sec)
 
@@ -193,7 +202,9 @@ class EvdevPointerSender(PointerSender):
                 "off",
             )
         self.auto_focus = bool(auto_focus)
-        self._focuser = focuser if focuser is not None else KWinWindowFocuser(restore_focus=restore_focus)
+        self._focuser = (
+            focuser if focuser is not None else get_shared_kwin_focuser(restore_focus=restore_focus)
+        )
 
     @contextmanager
     def target_window(self) -> Iterator[None]:
@@ -263,10 +274,15 @@ class EvdevPointerSender(PointerSender):
                     time.sleep(min(0.015, hold))
                 self._ui.write(self._ecodes.EV_KEY, btn_code, 1)
                 self._ui.syn()
-                if hold > 0:
-                    time.sleep(hold)
-                self._ui.write(self._ecodes.EV_KEY, btn_code, 0)
-                self._ui.syn()
+                self._held_buttons.add(btn_code)
+                try:
+                    if hold > 0:
+                        time.sleep(hold)
+                finally:
+                    if self._ui is not None:
+                        self._ui.write(self._ecodes.EV_KEY, btn_code, 0)
+                        self._ui.syn()
+                    self._held_buttons.discard(btn_code)
             return True
 
     def scroll(
@@ -301,8 +317,16 @@ class EvdevPointerSender(PointerSender):
             return True
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._lock:
             if self._ui is not None:
+                for btn_code in list(self._held_buttons):
+                    try:
+                        self._ui.write(self._ecodes.EV_KEY, btn_code, 0)
+                        self._ui.syn()
+                    except Exception:
+                        pass
+                self._held_buttons.clear()
                 try:
                     self._ui.close()
                 except Exception:
@@ -333,6 +357,9 @@ class XdotoolPointerSender(PointerSender):
         self._cached_target_size: Optional[tuple[int, int]] = None
         self._cached_target_size_ts: float = 0.0
         self._lock = threading.Lock()
+        self._held_buttons: set[str] = set()
+        self._closed = False
+        atexit.register(self.close)
 
     def _build_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -348,9 +375,10 @@ class XdotoolPointerSender(PointerSender):
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                timeout=2.0,
             )
             return res.returncode == 0
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _query_target_size_locked(self, max_age_sec: float = 2.0) -> Optional[tuple[int, int]]:
@@ -431,6 +459,8 @@ class XdotoolPointerSender(PointerSender):
 
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             return self._move_locked(frame_x, frame_y, frame_size)
 
     def click(
@@ -445,8 +475,27 @@ class XdotoolPointerSender(PointerSender):
         if btn is None:
             raise ValueError(f"Unsupported button for XdotoolPointerSender: {button!r}")
         with self._lock:
+            if self._closed:
+                return False
             if not self._move_locked(frame_x, frame_y, frame_size):
                 return False
+            if hold > 0:
+                down_cmd = ["xdotool", "mousedown"]
+                up_cmd = ["xdotool", "mouseup"]
+                if self.window_id:
+                    down_cmd += ["--window", str(self.window_id)]
+                    up_cmd += ["--window", str(self.window_id)]
+                down_cmd.append(btn)
+                up_cmd.append(btn)
+                if not self._run_cmd(down_cmd):
+                    return False
+                self._held_buttons.add(btn)
+                try:
+                    time.sleep(hold)
+                finally:
+                    up_ok = self._run_cmd(up_cmd)
+                    self._held_buttons.discard(btn)
+                return up_ok
             cmd = ["xdotool", "click"]
             if self.window_id:
                 cmd += ["--window", str(self.window_id)]
@@ -463,6 +512,8 @@ class XdotoolPointerSender(PointerSender):
     ) -> bool:
         steps = int(delta)
         with self._lock:
+            if self._closed:
+                return False
             if not self._move_locked(frame_x, frame_y, frame_size):
                 return False
             if steps == 0:
@@ -474,6 +525,23 @@ class XdotoolPointerSender(PointerSender):
                 cmd += ["--window", str(self.window_id)]
             cmd += ["--repeat", str(abs(steps)), "--delay", str(delay_ms), btn]
             return self._run_cmd(cmd)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for btn in list(self._held_buttons):
+                try:
+                    up_cmd = ["xdotool", "mouseup"]
+                    if self.window_id:
+                        up_cmd += ["--window", str(self.window_id)]
+                    up_cmd.append(btn)
+                    self._run_cmd(up_cmd)
+                except Exception:
+                    pass
+            self._held_buttons.clear()
 
 
 _ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
@@ -547,6 +615,9 @@ class Win32PointerSender(PointerSender):
             user32.SendInput.restype = wintypes.UINT
         self._user32 = user32
         self._lock = threading.Lock()
+        self._held_buttons: set[str] = set()
+        self._closed = False
+        atexit.register(self.close)
 
         if auto_focus is None:
             if injected_user32 and focuser is None:
@@ -569,7 +640,7 @@ class Win32PointerSender(PointerSender):
         if focuser is not None:
             self._focuser: Optional[Win32WindowFocuser] = focuser
         elif not injected_user32 and (self.auto_focus or geometry_provider is None):
-            self._focuser = Win32WindowFocuser(restore_focus=restore_focus)
+            self._focuser = get_shared_win32_focuser(restore_focus=restore_focus)
         else:
             self._focuser = None
 
@@ -588,10 +659,17 @@ class Win32PointerSender(PointerSender):
         else:
             yield
 
-    def _resolve_abs(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> tuple[int, int, bool]:
-        geom = self._geometry_provider() if self._geometry_provider is not None else None
-        use_virtual_desk = geom is not None
-        if geom is None:
+    def _resolve_abs(
+        self, frame_x: float, frame_y: float, frame_size: tuple[int, int]
+    ) -> Optional[tuple[int, int, bool]]:
+        if self._geometry_provider is not None:
+            geom = self._geometry_provider()
+            if geom is None:
+                # Target window is missing/minimized; refuse to click primary monitor blindly.
+                return None
+            use_virtual_desk = True
+        else:
+            use_virtual_desk = False
             screen_w = float(self._user32.GetSystemMetrics(0) or frame_size[0] or 1920)
             screen_h = float(self._user32.GetSystemMetrics(1) or frame_size[1] or 1080)
             geom = WindowGeometry(
@@ -621,8 +699,7 @@ class Win32PointerSender(PointerSender):
         sent = self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
         return int(sent) >= 1
 
-    def _move_locked(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
-        ax, ay, use_virtual_desk = self._resolve_abs(frame_x, frame_y, frame_size)
+    def _move_abs_locked(self, ax: int, ay: int, use_virtual_desk: bool) -> bool:
         move_flags = self._MOUSEEVENTF_MOVE | self._MOUSEEVENTF_ABSOLUTE
         if use_virtual_desk:
             move_flags |= self._MOUSEEVENTF_VIRTUALDESK
@@ -636,9 +713,18 @@ class Win32PointerSender(PointerSender):
         time.sleep(0.015)
 
     def move(self, frame_x: float, frame_y: float, frame_size: tuple[int, int]) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
         with self.target_window():
+            resolved = self._resolve_abs(frame_x, frame_y, frame_size)
+            if resolved is None:
+                return False
+            ax, ay, use_virtual_desk = resolved
             with self._lock:
-                return self._move_locked(frame_x, frame_y, frame_size)
+                if self._closed:
+                    return False
+                return self._move_abs_locked(ax, ay, use_virtual_desk)
 
     def click(
         self,
@@ -648,22 +734,37 @@ class Win32PointerSender(PointerSender):
         button: str = "left",
         hold: float = 0.04,
     ) -> bool:
-        flags = self._BUTTON_FLAGS.get(button.lower())
+        btn_key = button.lower()
+        flags = self._BUTTON_FLAGS.get(btn_key)
         if flags is None:
             raise ValueError(f"Unsupported button for Win32PointerSender: {button!r}")
         down_flag, up_flag = flags
+        with self._lock:
+            if self._closed:
+                return False
         with self.target_window():
+            resolved = self._resolve_abs(frame_x, frame_y, frame_size)
+            if resolved is None:
+                return False
+            ax, ay, use_virtual_desk = resolved
             with self._lock:
-                if not self._move_locked(frame_x, frame_y, frame_size):
+                if self._closed:
+                    return False
+                if not self._move_abs_locked(ax, ay, use_virtual_desk):
                     return False
                 if hold > 0:
                     time.sleep(max(0.035, min(0.06, hold)))
                     self._nudge_hover_locked()
                 if not self._send_mouse_input_locked(0, 0, 0, down_flag):
                     return False
-                if hold > 0:
-                    time.sleep(max(hold, 0.06))
-                return self._send_mouse_input_locked(0, 0, 0, up_flag)
+                self._held_buttons.add(btn_key)
+                try:
+                    if hold > 0:
+                        time.sleep(max(hold, 0.06))
+                finally:
+                    up_ok = self._send_mouse_input_locked(0, 0, 0, up_flag)
+                    self._held_buttons.discard(btn_key)
+                return up_ok
 
     def scroll(
         self,
@@ -674,9 +775,18 @@ class Win32PointerSender(PointerSender):
         step_delay: float = 0.03,
     ) -> bool:
         steps = int(delta)
+        with self._lock:
+            if self._closed:
+                return False
         with self.target_window():
+            resolved = self._resolve_abs(frame_x, frame_y, frame_size)
+            if resolved is None:
+                return False
+            ax, ay, use_virtual_desk = resolved
             with self._lock:
-                if not self._move_locked(frame_x, frame_y, frame_size):
+                if self._closed:
+                    return False
+                if not self._move_abs_locked(ax, ay, use_virtual_desk):
                     return False
                 if steps == 0:
                     return True
@@ -698,6 +808,21 @@ class Win32PointerSender(PointerSender):
                     if idx < count - 1:
                         time.sleep(step_delay)
                 return ok
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for btn_key in list(self._held_buttons):
+                flags = self._BUTTON_FLAGS.get(btn_key)
+                if flags is not None:
+                    try:
+                        self._send_mouse_input_locked(0, 0, 0, flags[1])
+                    except Exception:
+                        pass
+            self._held_buttons.clear()
 
 
 class NullPointerSender(PointerSender):

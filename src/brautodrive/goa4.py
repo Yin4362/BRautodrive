@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import difflib
 import random
 import re
+import threading
 from typing import Callable, Mapping, Optional, Sequence
 
 from PIL import Image
@@ -56,7 +57,7 @@ def _normalize_station(name: str) -> str:
 
 
 def _fuzzy_match_station(name: str, targets: Sequence[str]) -> bool:
-    """Return True if ``name`` matches any station in ``targets`` (substring or fuzzy >= 0.78)."""
+    """Return True if ``name`` matches any station in ``targets`` (whole-word/long substring or fuzzy >= 0.78)."""
     n_norm = _normalize_station(name)
     if not n_norm:
         return False
@@ -66,9 +67,9 @@ def _fuzzy_match_station(name: str, targets: Sequence[str]) -> bool:
             continue
         if n_norm == t_norm:
             return True
-        if len(t_norm) >= 2 and t_norm in n_norm:
+        if len(t_norm) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(t_norm)}(?![a-z0-9])", n_norm):
             return True
-        if len(n_norm) >= 3 and n_norm in t_norm:
+        if len(n_norm) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(n_norm)}(?![a-z0-9])", t_norm):
             return True
         if difflib.SequenceMatcher(None, n_norm, t_norm).ratio() >= _FUZZY_THRESHOLD:
             return True
@@ -307,6 +308,7 @@ class GoA4Controller:
     """State machine managing end-of-route ATO pause, route continuation, and Consist Stats."""
 
     BACKOFF_SEC: float = 10.0
+    NONE_RESET_POLLS: int = 3
 
     def __init__(
         self,
@@ -316,6 +318,7 @@ class GoA4Controller:
         consist_detector: Callable[[Image.Image], Optional[ConsistStats]] = detect_consist_stats,
         rng: Optional[random.Random] = None,
     ) -> None:
+        self._lock = threading.RLock()
         self.settings: GoA4Settings = settings
         self._pointer: PointerSender = pointer
         self._detector = detector
@@ -332,6 +335,7 @@ class GoA4Controller:
         self._state_retries: int = 0
         self._backoff_until: Optional[float] = None
         self._stopped_by_filter: bool = False
+        self._none_streak: int = 0
 
         self._pending_destination: Optional[str] = None
         self._wait_hud_since: Optional[float] = None
@@ -350,12 +354,14 @@ class GoA4Controller:
 
     def update_settings(self, settings: GoA4Settings) -> None:
         """Apply updated ``GoA4Settings`` and clear any filter-stop halt."""
-        self.settings = settings
-        self._stopped_by_filter = False
+        with self._lock:
+            self.settings = settings
+            self._stopped_by_filter = False
 
     def set_pointer(self, pointer: PointerSender) -> None:
         """Swap the underlying pointer backend (e.g. after changing input/focus settings)."""
-        self._pointer = pointer
+        with self._lock:
+            self._pointer = pointer
 
     def _reset_scroll_scan(self) -> None:
         self._scan_phase = "idle"
@@ -430,7 +436,9 @@ class GoA4Controller:
         if hud_visible and self._wait_hud_screen_cleared:
             self._hud_ready_ticks += 1
             if self._hud_ready_ticks >= 2:
-                self._pending_destination = None
+                if self._pending_destination:
+                    self._record_visit(self._pending_destination)
+                    self._pending_destination = None
                 self._last_hud_visible_at = now
                 self._transition_to(STATE_IDLE)
                 return GoA4Action(
@@ -467,9 +475,16 @@ class GoA4Controller:
         now: float,
     ) -> GoA4Action:
         cx, cy = card.center
-        self._pointer.click(cx, cy, frame_size)
+        ok = bool(self._pointer.click(cx, cy, frame_size))
         self._last_click_at = now
         self._state_retries += 1
+        if not ok:
+            return GoA4Action(
+                pause_ato=True,
+                reset_route_state=True,
+                state=self.state,
+                log_message=f"GoA4: click failed on {stage} '{card.title}' (retrying)",
+            )
         if stage == "destination":
             self._pending_destination = card.title
         self._reset_scroll_scan()
@@ -488,6 +503,8 @@ class GoA4Controller:
         now: float,
     ) -> GoA4Action:
         if not det.cards:
+            self._state_retries += 1
+            self._last_click_at = now
             return GoA4Action(
                 pause_ato=True,
                 reset_route_state=True,
@@ -513,8 +530,11 @@ class GoA4Controller:
                 and self._scan_scroll_back_steps <= self._scan_scrolls_done
             ):
                 sx, sy = det.sidebar_center
-                self._pointer.scroll(sx, sy, _SCROLL_BACK_DELTA, frame_size)
-                self._scan_scroll_back_steps += 1
+                if self._pointer.scroll(sx, sy, _SCROLL_BACK_DELTA, frame_size):
+                    self._scan_scroll_back_steps += 1
+                else:
+                    self._state_retries += 1
+                    self._last_click_at = now
                 return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
             # Exhausted scroll-back without finding exact match; select from currently visible cards
             self._reset_scroll_scan()
@@ -536,8 +556,11 @@ class GoA4Controller:
             if not titles_unchanged and self._scan_scrolls_done < self.settings.max_scrolls:
                 self._scan_phase = "scanning"
                 sx, sy = det.sidebar_center  # type: ignore[misc]
-                self._pointer.scroll(sx, sy, _SCROLL_STEP_DELTA, frame_size)
-                self._scan_scrolls_done += 1
+                if self._pointer.scroll(sx, sy, _SCROLL_STEP_DELTA, frame_size):
+                    self._scan_scrolls_done += 1
+                else:
+                    self._state_retries += 1
+                    self._last_click_at = now
                 return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
 
         # Scanning complete (or scrolling disabled): select from union of seen cards
@@ -567,15 +590,36 @@ class GoA4Controller:
 
         # Winning card is off-screen above: scroll back up step-by-step
         if det.sidebar_center is not None and self._scan_scrolls_done > 0:
-            self._scan_phase = "scrolling_back"
-            self._scan_target_card = chosen
-            self._scan_target_reason = reason
-            self._scan_scroll_back_steps = 1
             sx, sy = det.sidebar_center
-            self._pointer.scroll(sx, sy, _SCROLL_BACK_DELTA, frame_size)
+            if self._pointer.scroll(sx, sy, _SCROLL_BACK_DELTA, frame_size):
+                self._scan_phase = "scrolling_back"
+                self._scan_target_card = chosen
+                self._scan_target_reason = reason
+                self._scan_scroll_back_steps = 1
+            else:
+                self._state_retries += 1
+                self._last_click_at = now
             return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
 
-        return self._click_card(chosen, stage, reason, frame_size, now)
+        # Never click stale off-screen coordinates from an earlier page; fall back to visible cards
+        vis_chosen, vis_reason = select_route_card(
+            det.cards,
+            self.settings,
+            stage=stage,
+            visit_counts=self.visit_counts,
+            visit_order=self.visit_order,
+            rng=self._rng,
+        )
+        if vis_chosen is None:
+            self._stopped_by_filter = True
+            self._reset_scroll_scan()
+            return GoA4Action(
+                pause_ato=True,
+                reset_route_state=True,
+                state=self.state,
+                log_message=f"GoA4: paused — {vis_reason}",
+            )
+        return self._click_card(vis_chosen, stage, vis_reason, frame_size, now)
 
     def step(
         self,
@@ -591,6 +635,18 @@ class GoA4Controller:
         Continuously checks what is on screen (throttled by ``poll_interval_sec``)
         and reacts directly to whatever route UI is visible without HUD or stage gating.
         """
+        with self._lock:
+            return self._step_locked(frame, hud_visible, now, active=active, regions=regions)
+
+    def _step_locked(
+        self,
+        frame: Image.Image,
+        hud_visible: bool,
+        now: float,
+        *,
+        active: bool = False,
+        regions: Optional[dict[str, dict[str, int]]] = None,
+    ) -> GoA4Action:
         if hud_visible:
             self._last_hud_visible_at = now
 
@@ -627,12 +683,21 @@ class GoA4Controller:
 
             stats, stats_msg = (None, None) if hud_visible else self._poll_consist_stats(frame, regions=regions)
             if self.state != STATE_IDLE:
-                if (
-                    hud_visible
-                    or not active
-                    or self._last_click_at is None
-                    or (now - self._last_click_at) >= self.settings.click_cooldown_sec
+                self._none_streak += 1
+                # Reset immediately when HUD reappears or GoA4 is inactive; otherwise require
+                # consecutive NONE polls so 1-frame OCR flickers never wipe retries, backoff,
+                # or _stopped_by_filter halts.
+                if hud_visible or not active:
+                    self._none_streak = 0
+                    self._transition_to(STATE_IDLE)
+                elif (
+                    self._none_streak >= self.NONE_RESET_POLLS
+                    and (
+                        self._last_click_at is None
+                        or (now - self._last_click_at) >= self.settings.click_cooldown_sec
+                    )
                 ):
+                    self._none_streak = 0
                     self._transition_to(STATE_IDLE)
             return GoA4Action(
                 pause_ato=(self.state != STATE_IDLE),
@@ -642,6 +707,8 @@ class GoA4Controller:
                 consist_stats=stats,
                 log_message=stats_msg,
             )
+
+        self._none_streak = 0
 
         # 3. Route Completed / Route Selection screen detected
         if self.state == STATE_WAIT_HUD_READY:
@@ -700,28 +767,36 @@ class GoA4Controller:
 
         if det.screen == RouteScreen.ROUTE_COMPLETED:
             if det.action_button is None:
+                self._state_retries += 1
+                self._last_click_at = now
                 return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
             ax, ay = det.action_button
-            self._pointer.click(ax, ay, frame_size)
+            ok = bool(self._pointer.click(ax, ay, frame_size))
             self._last_click_at = now
             self._state_retries += 1
             return GoA4Action(
                 pause_ato=True,
                 reset_route_state=True,
                 state=self.state,
-                log_message="GoA4: clicking Choose Next Route",
+                log_message="GoA4: clicking Choose Next Route" if ok else "GoA4: click failed on Choose Next Route",
             )
 
         if det.screen == RouteScreen.CONFIRM_START:
             if det.action_button is None:
+                self._state_retries += 1
+                self._last_click_at = now
                 return GoA4Action(pause_ato=True, reset_route_state=True, state=self.state)
             ax, ay = det.action_button
-            self._pointer.click(ax, ay, frame_size)
+            ok = bool(self._pointer.click(ax, ay, frame_size))
             self._last_click_at = now
             self._state_retries += 1
-            if self._pending_destination:
-                self._record_visit(self._pending_destination)
-                self._pending_destination = None
+            if not ok:
+                return GoA4Action(
+                    pause_ato=True,
+                    reset_route_state=True,
+                    state=self.state,
+                    log_message="GoA4: click failed on Start Route (retrying)",
+                )
             self._transition_to(STATE_WAIT_HUD_READY)
             self._wait_hud_since = now
             self._hud_ready_ticks = 0

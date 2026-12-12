@@ -156,6 +156,11 @@ def _start_x11_wm_move(tk_win: tk.Misc, x_root: int, y_root: int) -> bool:
     if lib is None:
         return False
     try:
+        # Release any active Tk pointer grab on Tk's own X11 connection before
+        # handing interactive move control to the WM (XUngrabPointer on a fresh
+        # XOpenDisplay connection cannot release Tk's grab).
+        tk_win.grab_release()
+        tk_win.update_idletasks()
         win_id = int(tk_win.winfo_id())
     except Exception:
         return False
@@ -168,7 +173,6 @@ def _start_x11_wm_move(tk_win: tk.Misc, x_root: int, y_root: int) -> bool:
         atom = lib.XInternAtom(dpy, b"_NET_WM_MOVERESIZE", 0)
         if not atom or not root_win:
             return False
-        lib.XUngrabPointer(dpy, _X11_CURRENT_TIME)
         ev = _XClientMessageEvent()
         ev.type = _X11_CLIENT_MESSAGE
         ev.send_event = 1
@@ -365,6 +369,8 @@ class CabDisplayWindow(tk.Toplevel):
                 self._wm_dragging = True
 
     def _do_drag(self, event) -> None:
+        if not self.winfo_exists():
+            return
         if self._borderless and not self._wm_dragging:
             x = event.x_root - self._drag_origin[0]
             y = event.y_root - self._drag_origin[1]
@@ -374,6 +380,8 @@ class CabDisplayWindow(tk.Toplevel):
         self._wm_dragging = False
 
     def _toggle_topmost(self) -> None:
+        if not self.winfo_exists():
+            return
         self._topmost = not self._topmost
         try:
             self.attributes("-topmost", self._topmost)
@@ -386,11 +394,15 @@ class CabDisplayWindow(tk.Toplevel):
         )
 
     def _toggle_borderless(self) -> None:
-        self._borderless = not self._borderless
+        if not self.winfo_exists():
+            return
+        prev_borderless = self._borderless
+        target = not prev_borderless
         applied_motif = False
         if sys.platform.startswith("linux"):
-            applied_motif = _set_x11_window_decorations(self, not self._borderless)
+            applied_motif = _set_x11_window_decorations(self, not target)
         if applied_motif:
+            self._borderless = target
             try:
                 self.attributes("-topmost", self._topmost)
             except tk.TclError:
@@ -399,13 +411,17 @@ class CabDisplayWindow(tk.Toplevel):
             try:
                 if sys.platform.startswith("linux"):
                     self.withdraw()
-                    self.overrideredirect(self._borderless)
+                    self.overrideredirect(target)
                     self.deiconify()
                 else:
-                    self.overrideredirect(self._borderless)
+                    self.overrideredirect(target)
+                self._borderless = target
                 self.attributes("-topmost", self._topmost)
             except tk.TclError:
-                self._borderless = False
+                try:
+                    self._borderless = bool(self.overrideredirect())
+                except tk.TclError:
+                    self._borderless = prev_borderless
         self._hud_btn.config(
             text="HUD" if self._borderless else "Frame",
             bg="#0d9488" if self._borderless else "#334155",
@@ -422,6 +438,8 @@ class CabDisplayWindow(tk.Toplevel):
         self.actions.set_alpha(alpha)
 
     def set_alpha(self, alpha: float) -> None:
+        if not self.winfo_exists():
+            return
         clamped = max(0.35, min(1.0, float(alpha)))
         try:
             self.attributes("-alpha", clamped)
@@ -432,10 +450,12 @@ class CabDisplayWindow(tk.Toplevel):
             self._alpha_var.set(round(clamped * 100))
 
     def set_goa_mode(self, goa: str) -> None:
-        if hasattr(self, "_goa_var"):
+        if self.winfo_exists() and hasattr(self, "_goa_var"):
             self._goa_var.set(goa)
 
     def set_mode(self, mode: str) -> None:
+        if not self.winfo_exists():
+            return
         target = mode if mode in ("etcs", "e233") else "etcs"
         if self._active_panel is not None and target == self._mode:
             return

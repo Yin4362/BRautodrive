@@ -18,10 +18,10 @@ from dataclasses import dataclass, replace
 import math
 from typing import Optional
 
+from .config import METERS_PER_MILE as MI_TO_M, OVERSPEED_BRAKE_MARGIN_MPH
+
 MPH_TO_MPS = 0.44704
 MPS_TO_MPH = 1.0 / MPH_TO_MPS
-MI_TO_M = 1609.344
-G_ACCEL = 9.80665
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -67,7 +67,7 @@ class ATOParams:
     # Pontryagin coasting band & grace-margin hysteresis near cruise target
     coast_under_mps: float = 0.75 # ~1.7 mph under target -> coast (legacy/fallback)
     coast_over_mps: float = 0.45  # ~1.0 mph over target -> coast
-    overspeed_brake_margin_mph: float = 5.0  # Ignore small overspeed <= target + 5 mph (coast, no brake)
+    overspeed_brake_margin_mph: float = OVERSPEED_BRAKE_MARGIN_MPH  # Ignore small overspeed <= target + 5 mph (coast, no brake)
     cruise_grace_mph: float = 3.5            # Ride overspeed grace up to limit + 3.5 mph before coasting
     coast_reengage_drop_mph: float = 4.5     # Hysteresis drop (mph) before re-engaging power from coast
 
@@ -202,9 +202,13 @@ class CautionSignalTracker:
         eff_dist_m: Optional[float] = None
         if dist_mi is not None:
             cur_m = max(0.0, float(dist_mi) * MI_TO_M)
-            if self.last_dist_m is not None and (cur_m - self.last_dist_m) >= self.NEW_BLOCK_JUMP_M:
-                # Entered a new signal block -> allow picking up speed to new block's envelope
-                self.min_cap_mph = None
+            if self.last_dist_m is not None:
+                dt = max(0.0, now - self.last_dist_t)
+                v_mps = max(0.0, float(spd_mph or 0.0)) * MPH_TO_MPS
+                expected_m = max(0.0, self.last_dist_m - v_mps * dt)
+                if (cur_m - expected_m) >= self.NEW_BLOCK_JUMP_M:
+                    # Entered a new signal block -> allow picking up speed to new block's envelope
+                    self.min_cap_mph = None
             self.last_dist_m = cur_m
             self.last_dist_t = now
             eff_dist_m = cur_m
@@ -213,7 +217,9 @@ class CautionSignalTracker:
             v_mps = max(0.0, float(spd_mph or 0.0)) * MPH_TO_MPS
             eff_dist_m = max(0.0, self.last_dist_m - v_mps * dt)
 
-        if eff_dist_m is not None and spd_mph is not None:
+        computed_from_env = eff_dist_m is not None and spd_mph is not None
+        if computed_from_env:
+            assert eff_dist_m is not None and spd_mph is not None
             v_env = speed_reduction_envelope_mph(
                 eff_dist_m,
                 raw_target,
@@ -239,7 +245,10 @@ class CautionSignalTracker:
         if civil_ref_mph is not None and cap >= float(civil_ref_mph):
             return None, False, None
 
-        self.min_cap_mph = cap
+        # Only latch computed envelope caps into the monotonic ratchet so transient
+        # missing speed/distance frames never permanently collapse min_cap_mph to 42 mph.
+        if computed_from_env:
+            self.min_cap_mph = cap
         if advanced_mode:
             sig_cap = int(round(cap))
         else:
@@ -272,9 +281,13 @@ def resolve_stop_mark_control(
     briefly drops out or disappears close to the board, and prevents acceleration
     whenever a stop mark is visible without a distance reading or within 45 m.
     """
+    live_dist_m: Optional[float] = max(0.0, dist_mi * MI_TO_M) if dist_mi is not None else None
     stop_dist_m: Optional[float] = (
-        max(0.0, dist_mi * MI_TO_M)
-        if ((stop_mark or at_plat or creep_forward) and dist_mi is not None)
+        live_dist_m
+        if (
+            live_dist_m is not None
+            and (stop_mark or creep_forward or (at_plat and live_dist_m <= 120.0))
+        )
         else None
     )
     force_stop = False
@@ -303,8 +316,8 @@ def resolve_stop_mark_control(
         if est_m <= 5.0 or (not stop_mark and est_m <= 20.0) or over_nodist:
             force_stop = True
         eff_no_accel = (est_m <= 45.0) or stop_mark or force_stop
-    elif at_plat or creep_forward:
-        # Unparseable/nonsense distance OCR while creeping or at platform -> treat as 0 cm
+    elif creep_forward:
+        # Unparseable/nonsense distance OCR while creeping forward -> treat as 0 cm
         stop_dist_m = 0.0
         force_stop = True
         eff_no_accel = True
@@ -455,8 +468,15 @@ class BrakeCurveRecorder:
         for b in self.BANDS:
             entry = data.get(b)
             if isinstance(entry, dict) and "a_max" in entry and "samples" in entry:
-                a_val = _clamp(float(entry["a_max"]), 0.45, 1.80)
-                cnt = max(0.0, float(entry["samples"]))
+                try:
+                    raw_a = float(entry["a_max"])
+                    raw_cnt = float(entry["samples"])
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(raw_a) and math.isfinite(raw_cnt)):
+                    continue
+                a_val = _clamp(raw_a, 0.45, 1.80)
+                cnt = max(0.0, raw_cnt)
                 self._bands[b] = [a_val, cnt]
 
 
@@ -547,8 +567,15 @@ class TractionCurveRecorder:
         for b in self.BANDS:
             entry = data.get(b)
             if isinstance(entry, dict) and "a_max" in entry and "samples" in entry:
-                a_val = _clamp(float(entry["a_max"]), 0.25, 2.50)
-                cnt = max(0.0, float(entry["samples"]))
+                try:
+                    raw_a = float(entry["a_max"])
+                    raw_cnt = float(entry["samples"])
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(raw_a) and math.isfinite(raw_cnt)):
+                    continue
+                a_val = _clamp(raw_a, 0.25, 2.50)
+                cnt = max(0.0, raw_cnt)
                 self._bands[b] = [a_val, cnt]
 
 
@@ -573,6 +600,8 @@ class ATOController:
         self._plat_dist_m: float = 0.0
         self._coast_latch: bool = False
         self._eb_active: bool = False
+        self._eb_confirm_streak: int = 0
+        self._overspeed_braking: bool = False
         self.last_decision: Optional[ATODecision] = None
 
     def reset(self) -> None:
@@ -585,6 +614,8 @@ class ATOController:
         self._plat_dist_m = 0.0
         self._coast_latch = False
         self._eb_active = False
+        self._eb_confirm_streak = 0
+        self._overspeed_braking = False
         self.last_decision = None
 
     def _update_accel_estimate(self, v_mps: float, now_t: float) -> float:
@@ -595,7 +626,8 @@ class ATOController:
                 dv = v_mps - self._last_v_mps
                 if abs(dv) > 1e-6:
                     # Measure over time since last speed change to reduce 1-mph quantization spikes
-                    eff_dt = max(dt, now_t - (self._last_v_change_t or self._last_t))
+                    ref_t = self._last_v_change_t if self._last_v_change_t is not None else self._last_t
+                    eff_dt = max(dt, now_t - ref_t)
                     inst_a = _clamp(dv / max(0.05, eff_dt), -2.5, 2.0)
                     self.a_hat = p.accel_alpha * inst_a + (1.0 - p.accel_alpha) * self.a_hat
                     self._last_v_change_t = now_t
@@ -629,18 +661,49 @@ class ATOController:
         actual_handle: Optional[float] = None,
         caution_active: bool = False,
         shunt_sig: bool = False,
+        in_eb: bool = False,
+        speeding_warning: bool = False,
     ) -> ATODecision:
         """Compute desired normalized handle position in [-1.0, +1.0]."""
         p = self.params
 
         if now_speed_mph is None:
+            if self._eb_active or in_eb:
+                self._eb_active = True
+                dec = ATODecision(
+                    handle=-1.0,
+                    v_ref_mph=0.0,
+                    v_env_mph=0.0,
+                    a_cmd=-(p.a_max_brake * 1.25),
+                    a_hat=self.a_hat,
+                    regime="eb",
+                    emergency_brake=True,
+                )
+                self.last_decision = dec
+                return dec
+            prior = self.last_decision
+            prior_braking = prior is not None and prior.handle < -0.02
+            if force_stop:
+                hold_u = min(prior.handle, p.hold_brake_pos) if prior_braking else p.hold_brake_pos
+                reg = prior.regime if (prior_braking and prior.handle < p.hold_brake_pos) else "hold"
+            elif prior_braking:
+                hold_u = prior.handle
+                reg = prior.regime
+            elif (red_dist_m is not None and red_dist_m <= p.eoa_no_accel_dist_m) or (
+                stop_dist_m is not None and stop_dist_m <= p.stop_no_accel_dist_m
+            ):
+                hold_u = p.hold_brake_pos
+                reg = "brake"
+            else:
+                hold_u = 0.0
+                reg = "coast"
             dec = ATODecision(
-                handle=p.hold_brake_pos if force_stop else 0.0,
+                handle=hold_u,
                 v_ref_mph=None,
                 v_env_mph=None,
-                a_cmd=0.0,
+                a_cmd=hold_u * p.a_max_brake if hold_u < 0.0 else 0.0,
                 a_hat=self.a_hat,
-                regime="hold" if force_stop else "coast",
+                regime=reg,
             )
             self.last_decision = dec
             return dec
@@ -651,12 +714,17 @@ class ATOController:
         a_hat = self._update_accel_estimate(v_mps, now_t)
         drag = davis_decel(v_mps, p)
 
-        # Online brake & traction curve recording using observed handle position
+        # Online brake & traction curve recording using observed handle position.
+        # Never learn service brake curves from Emergency Brake ticks.
         obs_handle = actual_handle if actual_handle is not None else (
             self.last_decision.handle if self.last_decision is not None else 0.0
         )
-        self.brake_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
-        self.tract_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
+        if in_eb or self._eb_active:
+            self.brake_curve._braking_since = None
+            self.tract_curve._tract_since = None
+        else:
+            self.brake_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
+            self.tract_curve.observe(float(now_speed_mph), a_hat, drag, obs_handle, now_t)
         eff_max_brake = self.brake_curve.effective_max_brake(float(now_speed_mph), p.a_max_brake)
         eff_service = self.brake_curve.effective_service_decel(
             float(now_speed_mph), p.a_service, p.a_max_brake
@@ -674,34 +742,65 @@ class ATOController:
         )
 
         # ATP Emergency Brake ('E') intervention for imminent SPAD (Red EOA) or extreme
-        # close-range stop-mark overshoot (e.g. terminus buffer stop <= 35 m).
-        # Never fires on normal distant station stop-mark approaches (> 35 m).
-        eb_a_req = 0.0
-        eb_thresh_mult = 0.98
-        eb_eoa_active = False
+        # close-range stop-mark overshoot (e.g. terminus buffer stop <= 30 m at >= 14.5 mph).
+        # Evaluate red-signal EB and stop-mark EB independently so a distant red starter
+        # signal never masks an imminent close buffer-stop overshoot.
+        red_eb_trig = False
+        stop_eb_trig = False
         if not creep_forward and now_speed_mph > 0.5:
             lag_m = v_mps * (p.t_delay * 0.5)
-            if red_dist_m is not None and red_dist_m >= 0.0:
-                eb_eoa_active = True
-                s_rem = max(1.0, float(red_dist_m) - max(p.stop_margin_m, 10.0) - lag_m)
-                eb_a_req = max(eb_a_req, (v_mps * v_mps) / (2.0 * s_rem))
-            elif stop_mark and stop_dist_m is not None and 0.0 <= stop_dist_m <= 35.0:
-                eb_eoa_active = True
-                eb_thresh_mult = 1.15
-                s_rem = max(1.0, float(stop_dist_m) - p.stop_mark_margin_m - lag_m)
-                eb_a_req = max(eb_a_req, (v_mps * v_mps) / (2.0 * s_rem))
+            if red_dist_m is not None and red_dist_m >= 0.0 and v_mps >= 3.5:
+                s_rem_red = max(1.0, float(red_dist_m) - max(p.stop_margin_m, 10.0) - lag_m)
+                red_a_req = (v_mps * v_mps) / (2.0 * s_rem_red)
+                if red_a_req > eff_max_brake * 0.98:
+                    red_eb_trig = True
+            if stop_mark and stop_dist_m is not None and 0.0 <= stop_dist_m <= 30.0 and v_mps >= 6.5:
+                s_rem_stop = max(1.0, float(stop_dist_m) - p.stop_mark_margin_m - lag_m)
+                stop_a_req = (v_mps * v_mps) / (2.0 * s_rem_stop)
+                if stop_a_req > eff_max_brake * 1.25:
+                    stop_eb_trig = True
 
-        if not eb_eoa_active or now_speed_mph <= 0.5:
+        if now_speed_mph <= 0.5:
             self._eb_active = False
-        elif self._eb_active:
-            if eb_a_req < eff_max_brake * 0.72:
-                self._eb_active = False
-        elif v_mps >= 3.5 and eb_a_req > eff_max_brake * eb_thresh_mult:
+            self._eb_confirm_streak = 0
+            if in_eb:
+                # At standstill while HUD still reports EB: request release (emergency_brake=False)
+                # but hold brake instead of commanding traction before EB is cleared.
+                self._integral = 0.0
+                self._coast_latch = False
+                self._overspeed_braking = False
+                dec = ATODecision(
+                    handle=p.hold_brake_pos,
+                    v_ref_mph=0.0,
+                    v_env_mph=0.0,
+                    a_cmd=-p.a_service,
+                    a_hat=a_hat,
+                    regime="hold",
+                    emergency_brake=False,
+                )
+                self.last_decision = dec
+                return dec
+        elif in_eb:
+            # External / visually confirmed in-game EB: stay in EB regime until standstill
             self._eb_active = True
+            self._eb_confirm_streak = 2
+        elif self._eb_active:
+            # Standstill latch: keep EB active while still moving (BR cannot release EB > 0 mph)
+            pass
+        elif red_eb_trig:
+            self._eb_active = True
+            self._eb_confirm_streak = 2
+        elif stop_eb_trig:
+            self._eb_confirm_streak += 1
+            if self._eb_confirm_streak >= 2:
+                self._eb_active = True
+        else:
+            self._eb_confirm_streak = 0
 
         if self._eb_active:
             self._integral = 0.0
             self._coast_latch = False
+            self._overspeed_braking = False
             dec = ATODecision(
                 handle=-1.0,
                 v_ref_mph=0.0,
@@ -917,10 +1016,35 @@ class ATOController:
             and (v_mps >= v_env_mps - 1.5)
         )
 
+        # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit)
+        # on open-line civil limits; tighten to 1.0 mph on caution signals, shunt signals,
+        # platform-entry approaches, or low-speed depot/throat limits (<= 20 mph), and 0.0 mph
+        # on an active "You are speeding!" warning.
+        strict_limit = (
+            caution_active
+            or shunt_sig
+            or plat_start_dist_m is not None
+            or (eff_limit_mph is not None and eff_limit_mph <= 20.0)
+        )
+        eff_overspeed_margin = 0.0 if speeding_warning else (1.0 if strict_limit else p.overspeed_brake_margin_mph)
+
+        # Evaluate overspeed braking hysteresis BEFORE open_line_cruise so cruise grace
+        # never fights an active overspeed braking latch.
+        if on_brake_curve or force_stop or at_plat or eff_limit_mph is None or eff_limit_mph <= 0.0:
+            self._overspeed_braking = False
+        elif speeding_warning or now_speed_mph > (eff_limit_mph + eff_overspeed_margin):
+            self._overspeed_braking = True
+        elif self._overspeed_braking:
+            release_margin = min(1.5, eff_overspeed_margin * 0.4)
+            if now_speed_mph <= (eff_limit_mph + release_margin):
+                self._overspeed_braking = False
+                self._coast_latch = True
+
         # Open-line cruising grace target: ride the overspeed grace window up to
         # limit + cruise_grace_mph (capped safely below overspeed_brake_margin_mph),
         # then latch into coast until speed bleeds down by coast_reengage_drop_mph.
-        # Disabled in shunt/depot/low-speed zones (< 30 mph) and caution approaches.
+        # Disabled in shunt/depot/low-speed zones (< 30 mph), platform approaches,
+        # caution approaches, and while overspeed braking is latched.
         open_line_cruise = (
             not on_brake_curve
             and not force_stop
@@ -928,13 +1052,20 @@ class ATOController:
             and not no_accel
             and not caution_active
             and not shunt_sig
+            and not speeding_warning
+            and not self._overspeed_braking
+            and plat_start_dist_m is None
             and stop_dist_m is None
             and red_dist_m is None
             and eff_limit_mph is not None
             and eff_limit_mph >= 30.0
             and (v_env_mps is None or (v_ceil_mps is not None and v_ceil_mps <= v_env_mps))
         )
-        if open_line_cruise and p.cruise_grace_mph > 0.0:
+        if speeding_warning and eff_limit_mph is not None and eff_limit_mph > 0.0:
+            v_ref_mps = min(v_ref_mps, max(0.0, (eff_limit_mph - 1.0) * MPH_TO_MPS))
+        elif self._overspeed_braking and eff_limit_mph is not None and eff_limit_mph > 0.0:
+            v_ref_mps = min(v_ref_mps, eff_limit_mph * MPH_TO_MPS)
+        elif open_line_cruise and p.cruise_grace_mph > 0.0:
             eff_grace = min(p.cruise_grace_mph, max(0.0, p.overspeed_brake_margin_mph - 1.0))
             v_cruise_upper_mps = (eff_limit_mph + eff_grace) * MPH_TO_MPS
             if v_env_mps is not None:
@@ -944,16 +1075,34 @@ class ATOController:
         # EOA (red signal / stop mark) no-acceleration balance:
         # - Never accelerate within eoa_no_accel_dist_m (200 m) of a red signal or
         #   stop_no_accel_dist_m (45 m) of a stop mark.
+        # - Exception: when approaching a stopping platform whose platform start is CLOSER
+        #   than the red signal (red_dist_m > plat_start_dist_m, e.g. a red starter signal
+        #   at the far end of the platform), allow gently rolling into the platform instead
+        #   of standing still short of it, while still obeying the red braking envelope.
         # - Farther from a red signal, do not accelerate if already at/above
         #   eoa_max_accel_mph or if current speed is already enough to coast to the EOA.
         # - If far from a red signal and too slow to coast there, gently cap traction
         #   at the coast-to-EOA speed (bounded by eoa_max_accel_mph) without braking early.
         eoa_no_accel = False
         s_coast_m = (v_mps * v_mps) / (2.0 * max(0.01, drag))
+        red_margin = max(p.stop_margin_m, 18.0)
+        red_beyond_plat = bool(
+            red_dist_m is not None
+            and plat_start_dist_m is not None
+            and not at_plat
+            and red_dist_m > plat_start_dist_m
+            and red_dist_m > (red_margin + 10.0)
+        )
         if red_dist_m is not None and red_dist_m >= 0.0:
-            red_margin = max(p.stop_margin_m, 18.0)
             s_to_red = max(0.0, red_dist_m - red_margin)
-            if (
+            if red_beyond_plat:
+                roll_cap_mph = min(p.plat_entry_speed_mph, p.eoa_max_accel_mph)
+                if now_speed_mph >= roll_cap_mph or s_coast_m >= s_to_red or on_brake_curve:
+                    eoa_no_accel = True
+                else:
+                    v_roll_cap_mps = roll_cap_mph * MPH_TO_MPS
+                    v_ref_mps = min(v_ref_mps, v_roll_cap_mps)
+            elif (
                 red_dist_m <= p.eoa_no_accel_dist_m
                 or now_speed_mph >= p.eoa_max_accel_mph
                 or s_coast_m >= s_to_red
@@ -970,19 +1119,19 @@ class ATOController:
             if stop_dist_m <= p.stop_no_accel_dist_m or s_coast_m >= s_to_stop:
                 eoa_no_accel = True
 
-        eff_no_accel = no_accel or eoa_no_accel
+        # When rolling into a platform whose red starter signal is past platform start,
+        # do not let caller's near-platform no_accel trap the train at standstill / crawl (< 12 mph).
+        eff_caller_no_accel = no_accel and not (red_beyond_plat and not force_stop and now_speed_mph < 12.0)
+        eff_no_accel = eff_caller_no_accel or eoa_no_accel or self._overspeed_braking
 
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
-        # Do not apply brakes for small overspeed (within +overspeed_brake_margin_mph of limit)
-        # on open-line civil limits; tighten to 1.0 mph on caution signals, shunt signals,
-        # or low-speed depot/throat limits (<= 20 mph).
-        strict_limit = caution_active or shunt_sig or (eff_limit_mph is not None and eff_limit_mph <= 20.0)
-        eff_overspeed_margin = 1.0 if strict_limit else p.overspeed_brake_margin_mph
         within_overspeed_tol = (
             not on_brake_curve
             and not force_stop
             and not at_plat
+            and not speeding_warning
+            and not self._overspeed_braking
             and eff_limit_mph is not None
             and eff_limit_mph > 0.0
             and now_speed_mph <= (eff_limit_mph + eff_overspeed_margin)
@@ -1049,7 +1198,7 @@ class ATOController:
 
         # Map commanded acceleration to normalized handle position in [-1.0, +1.0]
         if a_cmd >= 0.0:
-            if eff_no_accel:
+            if eff_no_accel or on_brake_curve:
                 u = 0.0
                 regime = "coast"
             else:

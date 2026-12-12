@@ -57,10 +57,14 @@ def _cluster_region_strips(
     for b in boxes:
         if not b:
             continue
-        x1 = max(0, int(b["left"]))
-        y1 = max(0, int(b["top"]))
-        x2 = min(screen_w, x1 + int(b["width"]))
-        y2 = min(screen_h, y1 + int(b["height"]))
+        raw_x1 = int(b["left"])
+        raw_y1 = int(b["top"])
+        raw_x2 = raw_x1 + int(b["width"])
+        raw_y2 = raw_y1 + int(b["height"])
+        x1 = max(0, raw_x1)
+        y1 = max(0, raw_y1)
+        x2 = min(screen_w, raw_x2)
+        y2 = min(screen_h, raw_y2)
         if x2 > x1 and y2 > y1:
             rects.append([x1, y1, x2, y2])
     if not rects:
@@ -108,10 +112,14 @@ class FrameCapturer:
         img = frame if frame is not None else self.grab_frame()
         if img is None:
             return None
-        x1 = max(0, int(box["left"]))
-        y1 = max(0, int(box["top"]))
-        x2 = min(img.width, x1 + int(box["width"]))
-        y2 = min(img.height, y1 + int(box["height"]))
+        raw_x1 = int(box["left"])
+        raw_y1 = int(box["top"])
+        raw_x2 = raw_x1 + int(box["width"])
+        raw_y2 = raw_y1 + int(box["height"])
+        x1 = max(0, raw_x1)
+        y1 = max(0, raw_y1)
+        x2 = min(img.width, raw_x2)
+        y2 = min(img.height, raw_y2)
         if x2 <= x1 or y2 <= y1:
             return None
         return img.crop((x1, y1, x2, y2))
@@ -133,58 +141,93 @@ class MssCapturer(FrameCapturer):
     def __init__(self, monitor_index: int = 1):
         self.monitor_index = monitor_index
         self._sct = None
+        self._lock = threading.RLock()
 
     def open(self) -> None:
         import mss
 
         cls = getattr(mss, "MSS", None)
-        self._sct = cls() if cls is not None else mss.mss()
+        with self._lock:
+            if self._sct is not None:
+                self.close()
+            self._sct = cls() if cls is not None else mss.mss()
+
+    def _active_monitor_locked(self) -> dict:
+        assert self._sct is not None
+        monitors = self._sct.monitors
+        idx = self.monitor_index if 0 <= self.monitor_index < len(monitors) else 1
+        return monitors[idx]
 
     def grab_frame(self) -> Optional[Image.Image]:
-        if self._sct is None:
-            return None
-        mon = self._sct.monitors[self.monitor_index]
-        raw = self._sct.grab(mon)
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        with self._lock:
+            if self._sct is None:
+                return None
+            mon = self._active_monitor_locked()
+            raw = self._sct.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
     def grab_hud_frame(self, boxes: list[dict]) -> Optional[Image.Image]:
         """Grab only the tight HUD bounding strips instead of the full 4K monitor."""
-        if self._sct is None:
-            return None
-        mon = self._sct.monitors[self.monitor_index]
-        mon_l = int(mon.get("left", 0))
-        mon_t = int(mon.get("top", 0))
-        mon_w = int(mon["width"])
-        mon_h = int(mon["height"])
-        clusters = _cluster_region_strips(boxes, mon_l + mon_w, mon_t + mon_h)
-        if not clusters:
-            return self.grab_frame()
-        total_strip_area = sum((r - l) * (b - t) for l, t, r, b in clusters)
-        # If strips cover >55% of monitor, a single full-frame grab is just as fast
-        if total_strip_area >= 0.55 * mon_w * mon_h:
-            return self.grab_frame()
-        strips: list[tuple[int, int, int, int, Image.Image]] = []
-        for l, t, r, b in clusters:
-            raw = self._sct.grab({"left": l, "top": t, "width": r - l, "height": b - t})
-            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-            strips.append((l, t, r, b, img))
-        return _CroppedFrame((mon_w, mon_h), strips, fallback_grab=self.grab_region)
+        with self._lock:
+            if self._sct is None:
+                return None
+            mon = self._active_monitor_locked()
+            mon_l = int(mon.get("left", 0))
+            mon_t = int(mon.get("top", 0))
+            mon_w = int(mon["width"])
+            mon_h = int(mon["height"])
+            # Cluster boxes in monitor-local coordinates so negative-coordinate
+            # secondary monitors work identically to primary monitors.
+            clusters = _cluster_region_strips(boxes, mon_w, mon_h)
+            if not clusters:
+                return self.grab_frame()
+            total_strip_area = sum((r - l) * (b - t) for l, t, r, b in clusters)
+            # If strips cover >55% of monitor, a single full-frame grab is just as fast
+            if total_strip_area >= 0.55 * mon_w * mon_h:
+                return self.grab_frame()
+            strips: list[tuple[int, int, int, int, Image.Image]] = []
+            for l, t, r, b in clusters:
+                raw = self._sct.grab(
+                    {"left": mon_l + l, "top": mon_t + t, "width": r - l, "height": b - t}
+                )
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                strips.append((l, t, r, b, img))
+            return _CroppedFrame((mon_w, mon_h), strips, fallback_grab=self.grab_region)
 
     def grab_region(self, box: dict, frame: Optional[Image.Image] = None) -> Optional[Image.Image]:
         if frame is not None:
             return super().grab_region(box, frame)
-        if self._sct is None:
-            return None
-        raw = self._sct.grab(box)
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        with self._lock:
+            if self._sct is None:
+                return None
+            mon = self._active_monitor_locked()
+            mon_l = int(mon.get("left", 0))
+            mon_t = int(mon.get("top", 0))
+            mon_w = int(mon["width"])
+            mon_h = int(mon["height"])
+            raw_x1 = int(box["left"])
+            raw_y1 = int(box["top"])
+            raw_x2 = raw_x1 + int(box["width"])
+            raw_y2 = raw_y1 + int(box["height"])
+            x1 = max(0, raw_x1)
+            y1 = max(0, raw_y1)
+            x2 = min(mon_w, raw_x2)
+            y2 = min(mon_h, raw_y2)
+            if x2 <= x1 or y2 <= y1:
+                return None
+            raw = self._sct.grab(
+                {"left": mon_l + x1, "top": mon_t + y1, "width": x2 - x1, "height": y2 - y1}
+            )
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
 
     def close(self) -> None:
-        if self._sct is not None:
-            try:
-                self._sct.close()
-            except Exception:
-                pass
-            self._sct = None
+        with self._lock:
+            if self._sct is not None:
+                try:
+                    self._sct.close()
+                except Exception:
+                    pass
+                self._sct = None
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -241,6 +284,7 @@ class Win32WindowCapturer(FrameCapturer):
         self._old_bmp = None
         self._bits_ptr = ctypes.c_void_p()
         self._buf_size: tuple[int, int] = (0, 0)
+        self._use_full_window_fallback: bool = False
         self.frame_size: Optional[tuple[int, int]] = None
 
     @property
@@ -352,9 +396,16 @@ class Win32WindowCapturer(FrameCapturer):
                 0,
             )
             if not hbmp or not bits_ptr.value:
+                if hbmp:
+                    self._gdi32.DeleteObject(hbmp)
                 self._gdi32.DeleteDC(mem_dc)
                 return False
             old_bmp = self._gdi32.SelectObject(mem_dc, hbmp)
+            hgdi_error = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+            if not old_bmp or old_bmp == hgdi_error:
+                self._gdi32.DeleteObject(hbmp)
+                self._gdi32.DeleteDC(mem_dc)
+                return False
             self._mem_dc = mem_dc
             self._hbmp = hbmp
             self._old_bmp = old_bmp
@@ -377,7 +428,10 @@ class Win32WindowCapturer(FrameCapturer):
 
         from .platform_win import find_target_window
 
-        self._hwnd = find_target_window(self.target_names)
+        new_hwnd = find_target_window(self.target_names)
+        if new_hwnd != self._hwnd:
+            self._use_full_window_fallback = False
+        self._hwnd = new_hwnd
         return self._hwnd
 
     def _read_dib_rgb_locked(self, w: int, h: int) -> Image.Image:
@@ -402,20 +456,21 @@ class Win32WindowCapturer(FrameCapturer):
             if w <= 0 or h <= 0:
                 return None
 
-            if not self._ensure_dib_locked(w, h):
-                return None
-
-            ok = bool(
-                self._user32.PrintWindow(
-                    hwnd,
-                    self._mem_dc,
-                    self.PW_CLIENTONLY | self.PW_RENDERFULLCONTENT,
+            if not self._use_full_window_fallback:
+                if not self._ensure_dib_locked(w, h):
+                    return None
+                ok = bool(
+                    self._user32.PrintWindow(
+                        hwnd,
+                        self._mem_dc,
+                        self.PW_CLIENTONLY | self.PW_RENDERFULLCONTENT,
+                    )
                 )
-            )
-            if ok:
-                img = self._read_dib_rgb_locked(w, h)
-                self.frame_size = (w, h)
-                return img
+                if ok:
+                    img = self._read_dib_rgb_locked(w, h)
+                    self.frame_size = (w, h)
+                    return img
+                self._use_full_window_fallback = True
 
             # Fallback: capture full window with PW_RENDERFULLCONTENT and crop to client rect
             wrc = wintypes.RECT()
@@ -457,6 +512,7 @@ class DxgiCapturer(FrameCapturer):
         self.output_idx = int(output_idx)
         self._cam = None
         self._last_frame: Optional[Image.Image] = None
+        self._lock = threading.RLock()
 
     def open(self) -> None:
         mod = None
@@ -468,29 +524,37 @@ class DxgiCapturer(FrameCapturer):
                 continue
         if mod is None:
             raise ImportError("Neither bettercam nor dxcam is installed")
-        self._cam = mod.create(output_idx=self.output_idx, output_color="RGB")
+        cam = mod.create(output_idx=self.output_idx, output_color="RGB")
+        if cam is None:
+            raise RuntimeError(f"DXGI capturer failed to open output {self.output_idx}")
+        with self._lock:
+            if self._cam is not None:
+                self.close()
+            self._cam = cam
 
     def grab_frame(self) -> Optional[Image.Image]:
-        if self._cam is None:
-            return None
-        arr = self._cam.grab()
-        if arr is None:
-            return self._last_frame
-        img = Image.fromarray(arr, mode="RGB")
-        self._last_frame = img
-        return img
+        with self._lock:
+            if self._cam is None:
+                return None
+            arr = self._cam.grab()
+            if arr is None:
+                return self._last_frame
+            img = Image.fromarray(arr, mode="RGB")
+            self._last_frame = img
+            return img
 
     def close(self) -> None:
-        if self._cam is not None:
-            try:
-                if hasattr(self._cam, "release"):
-                    self._cam.release()
-                elif hasattr(self._cam, "stop"):
-                    self._cam.stop()
-            except Exception:
-                pass
-            self._cam = None
-        self._last_frame = None
+        with self._lock:
+            if self._cam is not None:
+                try:
+                    if hasattr(self._cam, "release"):
+                        self._cam.release()
+                    elif hasattr(self._cam, "stop"):
+                        self._cam.stop()
+                except Exception:
+                    pass
+                self._cam = None
+            self._last_frame = None
 
 
 class PipeWireCapturer(FrameCapturer):
@@ -502,13 +566,13 @@ class PipeWireCapturer(FrameCapturer):
         )
         self.portal_timeout_sec = portal_timeout_sec
         self._pipeline = None
+        self._sink = None
+        self._gst = None
         self._fd: Optional[int] = None
         self._session_handle: Optional[str] = None
         self._bus = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._latest_frame: Optional[Image.Image] = None
-        self._stop_ev = threading.Event()
-        self._pull_thread: Optional[threading.Thread] = None
         self.frame_size: Optional[tuple[int, int]] = None
 
     def _load_restore_token(self) -> Optional[str]:
@@ -525,13 +589,59 @@ class PipeWireCapturer(FrameCapturer):
         try:
             parent = os.path.dirname(self.restore_token_path)
             if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(self.restore_token_path, "w", encoding="utf-8") as f:
-                f.write(token)
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            fd = os.open(self.restore_token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.chmod(self.restore_token_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(token)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
         except OSError:
             pass
 
+    def _pull_latest_sample_locked(self, timeout_ns: int = 0) -> Optional[Image.Image]:
+        sink = self._sink
+        Gst = self._gst
+        if sink is None or Gst is None:
+            return self._latest_frame
+        try:
+            sample = sink.emit("try-pull-sample", int(timeout_ns))
+        except Exception:
+            return self._latest_frame
+        if sample is None:
+            return self._latest_frame
+        buf = sample.get_buffer()
+        caps = sample.get_caps()
+        if buf is None or caps is None or caps.get_size() == 0:
+            return self._latest_frame
+        s = caps.get_structure(0)
+        w = s.get_value("width")
+        h = s.get_value("height")
+        if not w or not h:
+            return self._latest_frame
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return self._latest_frame
+        try:
+            stride = len(mapinfo.data) // max(1, h)
+            if stride < w * 3:
+                return self._latest_frame
+            img = Image.frombytes("RGB", (w, h), bytes(mapinfo.data), "raw", "RGB", stride, 1)
+            self._latest_frame = img
+            self.frame_size = (w, h)
+            return img
+        except Exception:
+            return self._latest_frame
+        finally:
+            buf.unmap(mapinfo)
+
     def open(self) -> None:
+        self.close()
         import dbus
         from dbus.mainloop.glib import DBusGMainLoop
         import gi
@@ -551,6 +661,7 @@ class PipeWireCapturer(FrameCapturer):
 
         loop = GLib.MainLoop()
         state: dict = {"session": None, "node_id": None, "error": None}
+        active_receivers: list[tuple[object, str]] = []
 
         def make_token(prefix: str = "br") -> str:
             return f"{prefix}_{random.randint(100000, 999999)}"
@@ -563,17 +674,28 @@ class PipeWireCapturer(FrameCapturer):
             path = req_path(token)
 
             def _cb(response, results):
-                bus.remove_signal_receiver(
-                    _cb,
-                    signal_name="Response",
-                    dbus_interface="org.freedesktop.portal.Request",
-                    path=path,
-                )
+                try:
+                    bus.remove_signal_receiver(
+                        _cb,
+                        signal_name="Response",
+                        dbus_interface="org.freedesktop.portal.Request",
+                        path=path,
+                    )
+                except Exception:
+                    pass
+                try:
+                    active_receivers.remove((_cb, path))
+                except ValueError:
+                    pass
                 if response != 0:
                     state["error"] = f"ScreenCast portal cancelled or failed (code={response})"
                     loop.quit()
                     return
-                on_ok(results)
+                try:
+                    on_ok(results)
+                except Exception as exc:
+                    state["error"] = f"ScreenCast portal callback failed: {exc}"
+                    loop.quit()
 
             bus.add_signal_receiver(
                 _cb,
@@ -581,6 +703,7 @@ class PipeWireCapturer(FrameCapturer):
                 dbus_interface="org.freedesktop.portal.Request",
                 path=path,
             )
+            active_receivers.append((_cb, path))
             fn(token)
 
         def on_start(results):
@@ -621,99 +744,112 @@ class PipeWireCapturer(FrameCapturer):
 
             call_portal(_invoke, on_select)
 
-        call_portal(
-            lambda tok: sc.CreateSession(
-                {"handle_token": tok, "session_handle_token": make_token("sess")}
-            ),
-            on_create,
-        )
-
-        GLib.timeout_add_seconds(
+        timeout_id = GLib.timeout_add_seconds(
             self.portal_timeout_sec,
             lambda: (state.update(error="Timed out waiting for ScreenCast selection"), loop.quit(), False)[2],
         )
-        loop.run()
+        try:
+            call_portal(
+                lambda tok: sc.CreateSession(
+                    {"handle_token": tok, "session_handle_token": make_token("sess")}
+                ),
+                on_create,
+            )
+            loop.run()
+        finally:
+            try:
+                GLib.source_remove(timeout_id)
+            except Exception:
+                pass
+            for cb, path in list(active_receivers):
+                try:
+                    bus.remove_signal_receiver(
+                        cb,
+                        signal_name="Response",
+                        dbus_interface="org.freedesktop.portal.Request",
+                        path=path,
+                    )
+                except Exception:
+                    pass
+            active_receivers.clear()
 
         if state["error"]:
             self.close()
             raise RuntimeError(state["error"])
 
-        node_id = state["node_id"]
-        fd_obj = sc.OpenPipeWireRemote(self._session_handle, dbus.Dictionary({}, signature="sv"))
-        self._fd = fd_obj.take()
+        try:
+            node_id = state["node_id"]
+            fd_obj = sc.OpenPipeWireRemote(self._session_handle, dbus.Dictionary({}, signature="sv"))
+            self._fd = fd_obj.take()
 
-        pipeline_str = (
-            f"pipewiresrc fd={self._fd} path={node_id} do-timestamp=true ! "
-            "videoconvert ! video/x-raw,format=RGB ! "
-            "appsink name=sink emit-signals=false max-buffers=1 drop=true"
-        )
-        self._pipeline = Gst.parse_launch(pipeline_str)
-        sink = self._pipeline.get_by_name("sink")
-        self._pipeline.set_state(Gst.State.PLAYING)
+            pipeline_str = (
+                f"pipewiresrc fd={self._fd} path={node_id} do-timestamp=true ! "
+                "videoconvert ! video/x-raw,format=RGB ! "
+                "appsink name=sink emit-signals=false max-buffers=1 drop=true"
+            )
+            pipeline = Gst.parse_launch(pipeline_str)
+            sink = pipeline.get_by_name("sink")
+            if sink is None:
+                raise RuntimeError("Failed to create GStreamer appsink")
+            with self._lock:
+                self._pipeline = pipeline
+                self._sink = sink
+                self._gst = Gst
+            pipeline.set_state(Gst.State.PLAYING)
 
-        self._stop_ev.clear()
-        self._pull_thread = threading.Thread(target=self._pull_loop, args=(sink, Gst), daemon=True)
-        self._pull_thread.start()
-
-        # Wait briefly for first frame so frame_size is populated
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and self._latest_frame is None and not self._stop_ev.is_set():
-            time.sleep(0.05)
-
-    def _pull_loop(self, sink, Gst) -> None:
-        while not self._stop_ev.is_set():
-            sample = sink.emit("try-pull-sample", int(0.5 * Gst.SECOND))
-            if sample is None:
-                continue
-            buf = sample.get_buffer()
-            caps = sample.get_caps()
-            if buf is None or caps is None:
-                continue
-            s = caps.get_structure(0)
-            w = s.get_value("width")
-            h = s.get_value("height")
-            ok, mapinfo = buf.map(Gst.MapFlags.READ)
-            if not ok:
-                continue
-            try:
-                stride = len(mapinfo.data) // max(1, h)
-                img = Image.frombytes("RGB", (w, h), bytes(mapinfo.data), "raw", "RGB", stride, 1)
+            # Warm-up pull for first frame so frame_size is populated
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 with self._lock:
-                    self._latest_frame = img
-                    self.frame_size = (w, h)
-            finally:
-                buf.unmap(mapinfo)
+                    if self._pull_latest_sample_locked(timeout_ns=int(0.2 * Gst.SECOND)) is not None:
+                        break
+        except Exception:
+            self.close()
+            raise
 
     def grab_frame(self) -> Optional[Image.Image]:
         with self._lock:
-            return self._latest_frame
+            # Pull lazily on demand so idle compositor frames are dropped in GStreamer
+            # instead of copying 25 MB/frame continuously in a background thread.
+            timeout_ns = int(0.005 * self._gst.SECOND) if self._gst is not None else 0
+            return self._pull_latest_sample_locked(timeout_ns=timeout_ns)
 
     def close(self) -> None:
-        self._stop_ev.set()
-        if self._pull_thread is not None and self._pull_thread.is_alive():
-            self._pull_thread.join(timeout=1.0)
-        self._pull_thread = None
-        if self._pipeline is not None:
-            try:
-                from gi.repository import Gst
+        with self._lock:
+            pipeline = self._pipeline
+            self._pipeline = None
+            self._sink = None
+            gst = self._gst
+            self._gst = None
+            fd = self._fd
+            self._fd = None
+            sess_handle = self._session_handle
+            self._session_handle = None
+            bus = self._bus
+            self._bus = None
+            self._latest_frame = None
+            self.frame_size = None
 
-                self._pipeline.set_state(Gst.State.NULL)
+        if pipeline is not None:
+            try:
+                if gst is not None:
+                    pipeline.set_state(gst.State.NULL)
+                else:
+                    from gi.repository import Gst
+                    pipeline.set_state(Gst.State.NULL)
             except Exception:
                 pass
-            self._pipeline = None
-        if self._fd is not None:
+        if fd is not None:
             try:
-                os.close(self._fd)
+                os.close(fd)
             except OSError:
                 pass
-            self._fd = None
-        if self._session_handle and self._bus is not None:
+        if sess_handle and bus is not None:
             try:
-                sess = self._bus.get_object("org.freedesktop.portal.Desktop", self._session_handle)
+                sess = bus.get_object("org.freedesktop.portal.Desktop", sess_handle)
                 sess.Close(dbus_interface="org.freedesktop.portal.Session")
             except Exception:
                 pass
-            self._session_handle = None
 
 
 def create_capturer(backend: Optional[str] = None) -> FrameCapturer:

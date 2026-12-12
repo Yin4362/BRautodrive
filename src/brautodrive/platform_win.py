@@ -7,78 +7,141 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 from typing import Optional, Sequence
 
 _SUBPROCESS_PATCHED = False
 _TIMER_PERIOD_SET = False
+_TIMER_LOCK = threading.Lock()
+_WIN32_APIS_LOCK = threading.Lock()
+_WIN32_APIS_CACHE: Optional[tuple] = None
+_WINMM_CACHE = None
 _DEFAULT_WIN32_TARGETS = ("robloxplayerbeta", "roblox")
 _EXCLUDED_ROBLOX_EXES = frozenset({"robloxplayerlauncher.exe", "robloxstudiobeta.exe"})
+
+
+def _get_winmm():
+    global _WINMM_CACHE
+    if _WINMM_CACHE is None:
+        winmm = ctypes.WinDLL("winmm", use_last_error=True)
+        winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeBeginPeriod.restype = ctypes.c_uint
+        winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+        winmm.timeEndPeriod.restype = ctypes.c_uint
+        _WINMM_CACHE = winmm
+    return _WINMM_CACHE
 
 
 def enable_high_res_timer() -> bool:
     """Request 1 ms Windows multimedia timer resolution so short sleeps are accurate."""
     global _TIMER_PERIOD_SET
-    if sys.platform != "win32" or _TIMER_PERIOD_SET:
+    if sys.platform != "win32":
+        return False
+    with _TIMER_LOCK:
+        if _TIMER_PERIOD_SET:
+            return True
+        try:
+            winmm = _get_winmm()
+            if winmm.timeBeginPeriod(1) == 0:
+                _TIMER_PERIOD_SET = True
+                atexit.register(disable_high_res_timer)
+        except Exception:
+            pass
         return _TIMER_PERIOD_SET
-    try:
-        winmm = ctypes.windll.winmm
-        if winmm.timeBeginPeriod(1) == 0:
-            _TIMER_PERIOD_SET = True
-            atexit.register(disable_high_res_timer)
-    except Exception:
-        pass
-    return _TIMER_PERIOD_SET
 
 
 def disable_high_res_timer() -> None:
     """Release the 1 ms Windows timer resolution request."""
     global _TIMER_PERIOD_SET
-    if sys.platform != "win32" or not _TIMER_PERIOD_SET:
+    if sys.platform != "win32":
         return
-    try:
-        ctypes.windll.winmm.timeEndPeriod(1)
-    except Exception:
-        pass
-    _TIMER_PERIOD_SET = False
+    with _TIMER_LOCK:
+        if not _TIMER_PERIOD_SET:
+            return
+        try:
+            _get_winmm().timeEndPeriod(1)
+        except Exception:
+            pass
+        _TIMER_PERIOD_SET = False
 
 
 def setup_windows_environment():
-    """Configure Windows DPI awareness, 1 ms timer, hide console, and suppress subprocess consoles."""
+    """Configure Windows DPI awareness, 1 ms timer, hide owned console, and suppress subprocess consoles."""
     global _SUBPROCESS_PATCHED
     if sys.platform != "win32":
         return
+    from ctypes import wintypes
 
     enable_high_res_timer()
 
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    # Prefer Per-Monitor V2 DPI awareness, falling back cleanly on non-zero HRESULT
+    dpi_ok = False
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        dpi_ok = bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
     except Exception:
+        dpi_ok = False
+    if not dpi_ok:
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            shcore = ctypes.WinDLL("shcore", use_last_error=True)
+            shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+            shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+            hr = int(shcore.SetProcessDpiAwareness(2))
+            # S_OK (0) or E_ACCESSDENIED (already set by manifest/parent)
+            dpi_ok = hr == 0 or (hr & 0xFFFFFFFF) == 0x80070005
+        except Exception:
+            dpi_ok = False
+    if not dpi_ok:
+        try:
+            user32.SetProcessDPIAware.argtypes = []
+            user32.SetProcessDPIAware.restype = wintypes.BOOL
+            user32.SetProcessDPIAware()
         except Exception:
             pass
 
+    # Only hide/free the console when frozen or when this process is the sole owner of its console
+    # (so running from an interactive cmd/PowerShell window does not hide the user's terminal).
     try:
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)
-        ctypes.windll.kernel32.FreeConsole()
+        kernel32.GetConsoleWindow.argtypes = []
+        kernel32.GetConsoleWindow.restype = wintypes.HWND
+        kernel32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+        kernel32.GetConsoleProcessList.restype = wintypes.DWORD
+        kernel32.FreeConsole.argtypes = []
+        kernel32.FreeConsole.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+
+        hwnd = kernel32.GetConsoleWindow()
+        owns_console = getattr(sys, "frozen", False)
+        if hwnd and not owns_console:
+            pid_buf = (wintypes.DWORD * 2)()
+            attached = int(kernel32.GetConsoleProcessList(pid_buf, 2))
+            owns_console = attached <= 1
+        if hwnd and owns_console:
+            user32.ShowWindow(hwnd, 0)
+            kernel32.FreeConsole()
     except Exception:
         pass
 
-    if not _SUBPROCESS_PATCHED:
-        _orig_popen = subprocess.Popen
+    with _WIN32_APIS_LOCK:
+        if not _SUBPROCESS_PATCHED:
+            _orig_popen = subprocess.Popen
 
-        def _hidden_popen(*args, **kwargs):
-            si = kwargs.get("startupinfo") or subprocess.STARTUPINFO()
-            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = subprocess.SW_HIDE
-            kwargs["startupinfo"] = si
-            kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
-            return _orig_popen(*args, **kwargs)
+            class _HiddenPopen(_orig_popen):
+                def __init__(self, *args, **kwargs):
+                    si = kwargs.get("startupinfo") or subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = subprocess.SW_HIDE
+                    kwargs["startupinfo"] = si
+                    kwargs["creationflags"] = (kwargs.get("creationflags") or 0) | subprocess.CREATE_NO_WINDOW
+                    super().__init__(*args, **kwargs)
 
-        subprocess.Popen = _hidden_popen
-        _SUBPROCESS_PATCHED = True
+            subprocess.Popen = _HiddenPopen  # type: ignore[misc]
+            _SUBPROCESS_PATCHED = True
 
 
 def find_tesseract():
@@ -151,10 +214,14 @@ def score_target_window(
     if e_low in _EXCLUDED_ROBLOX_EXES and e_low not in norm_targets and e_stem not in norm_targets:
         return None
 
+    wants_roblox = any(
+        t in ("roblox", "robloxplayerbeta", "robloxplayerbeta.exe", "roblox.exe")
+        for t in norm_targets
+    )
     priority = 0
-    if e_low in ("robloxplayerbeta.exe", "roblox.exe"):
+    if wants_roblox and e_low in ("robloxplayerbeta.exe", "roblox.exe"):
         priority = 3
-    elif e_low == "applicationframehost.exe" and t_low == "roblox":
+    elif wants_roblox and e_low == "applicationframehost.exe" and t_low == "roblox":
         priority = 3
     elif e_stem and (e_stem in norm_targets or e_low in norm_targets):
         priority = 2
@@ -176,46 +243,55 @@ def score_target_window(
 
 
 def _get_win32_apis():
-    """Return configured ``(user32, kernel32)`` ctypes handles with 64-bit safe signatures."""
-    from ctypes import wintypes
+    """Return cached ``(user32, kernel32)`` ctypes handles with 64-bit safe signatures."""
+    global _WIN32_APIS_CACHE
+    if _WIN32_APIS_CACHE is not None:
+        return _WIN32_APIS_CACHE
+    with _WIN32_APIS_LOCK:
+        if _WIN32_APIS_CACHE is not None:
+            return _WIN32_APIS_CACHE
+        from ctypes import wintypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-    user32.IsWindow.argtypes = [wintypes.HWND]
-    user32.IsWindow.restype = wintypes.BOOL
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.IsWindowVisible.restype = wintypes.BOOL
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetClientRect.restype = wintypes.BOOL
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetWindowRect.restype = wintypes.BOOL
-    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-    user32.ClientToScreen.restype = wintypes.BOOL
-    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
-    user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetClientRect.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
 
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
 
-    return user32, kernel32
+        _WIN32_APIS_CACHE = (user32, kernel32)
+        return _WIN32_APIS_CACHE
 
 
 def _get_process_basename(kernel32, pid: int) -> str:
