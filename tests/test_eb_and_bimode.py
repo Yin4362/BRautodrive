@@ -5,6 +5,11 @@ import unittest
 from PIL import Image, ImageDraw
 
 from brautodrive.ato import ATOController, ATOParams
+from brautodrive.hud_pipeline import (
+    should_release_eb_at_standstill,
+    should_send_depart_close_doors,
+    should_send_remind_close_doors,
+)
 from brautodrive.ocr import (
     classify_remind_ui,
     parse_signal_distance,
@@ -376,6 +381,169 @@ class TestBiModeAndTriModeSwitching(unittest.TestCase):
 
         tc.set_power_mode("ohle")
         self.assertEqual(tc.ato.tract_curve.total_samples, ohle_samples)
+
+
+class TestStandstillEBAndLateDoorCloseGuards(unittest.TestCase):
+    def test_eb_release_does_not_loop_while_holding_at_platform_or_doors_open(self):
+        # Never release while still moving
+        self.assertFalse(
+            should_release_eb_at_standstill(
+                spd=5.0,
+                force_stop=True,
+                doors_blocking_eb=False,
+                eb_released_this_stop=False,
+                now=100.0,
+                last_eb_release_t=0.0,
+            )
+        )
+        # First standstill before doors open: allow one release
+        self.assertTrue(
+            should_release_eb_at_standstill(
+                spd=0.0,
+                force_stop=True,
+                doors_blocking_eb=False,
+                eb_released_this_stop=False,
+                now=100.0,
+                last_eb_release_t=0.0,
+            )
+        )
+        # Once released during this stop, gauge re-entering EB while holding must NOT spam release
+        self.assertFalse(
+            should_release_eb_at_standstill(
+                spd=0.0,
+                force_stop=True,
+                doors_blocking_eb=False,
+                eb_released_this_stop=True,
+                now=102.0,
+                last_eb_release_t=100.0,
+            )
+        )
+        # While doors are open (door-interlock brake), never release EB during hold
+        self.assertFalse(
+            should_release_eb_at_standstill(
+                spd=0.0,
+                force_stop=True,
+                doors_blocking_eb=True,
+                eb_released_this_stop=False,
+                now=105.0,
+                last_eb_release_t=0.0,
+            )
+        )
+        # Once doors close (force_stop=False), allow EB release after retry cooldown
+        self.assertFalse(
+            should_release_eb_at_standstill(
+                spd=0.0,
+                force_stop=False,
+                doors_blocking_eb=False,
+                eb_released_this_stop=True,
+                now=101.0,
+                last_eb_release_t=100.0,
+            )
+        )
+        self.assertTrue(
+            should_release_eb_at_standstill(
+                spd=0.0,
+                force_stop=False,
+                doors_blocking_eb=False,
+                eb_released_this_stop=True,
+                now=102.5,
+                last_eb_release_t=100.0,
+            )
+        )
+
+    def test_late_train_does_not_fire_depart_close_right_after_opening_doors(self):
+        # Train arrived 3 min late (diff_s=213), pressed T to open doors at t=100.0,
+        # and at t=101.0 'Emergency brake released' temporarily hid 'Open doors' before
+        # 'Doors open' appeared -> must NOT fire press_t3 yet!
+        self.assertFalse(
+            should_send_depart_close_doors(
+                auto_doors_enabled=True,
+                diff_s=213,
+                already_notified=False,
+                spd=0,
+                doors_open=False,
+                open_doors_ready=False,
+                close_doors_ready=False,
+                now=101.0,
+                last_open_doors_t=100.0,
+            )
+        )
+        # Still blocked while moving or while Open doors / Doors open is shown
+        self.assertFalse(
+            should_send_depart_close_doors(
+                auto_doors_enabled=True,
+                diff_s=213,
+                already_notified=False,
+                spd=3,
+                doors_open=False,
+                open_doors_ready=False,
+                close_doors_ready=False,
+                now=120.0,
+                last_open_doors_t=0.0,
+            )
+        )
+        self.assertFalse(
+            should_send_depart_close_doors(
+                auto_doors_enabled=True,
+                diff_s=213,
+                already_notified=False,
+                spd=0,
+                doors_open=True,
+                open_doors_ready=False,
+                close_doors_ready=False,
+                now=115.0,
+                last_open_doors_t=100.0,
+            )
+        )
+        # Once 'Close doors / loading complete' appears, fire immediately even if < 8s
+        self.assertTrue(
+            should_send_depart_close_doors(
+                auto_doors_enabled=True,
+                diff_s=213,
+                already_notified=False,
+                spd=0,
+                doors_open=False,
+                open_doors_ready=False,
+                close_doors_ready=True,
+                now=105.0,
+                last_open_doors_t=100.0,
+            )
+        )
+
+    def test_remind_close_doors_retries_after_depart_clock_missed_keypress(self):
+        # Before departure time on a scheduled stop -> wait for Depart clock
+        self.assertFalse(
+            should_send_remind_close_doors(
+                auto_doors_enabled=True,
+                can_retry_close=True,
+                has_depart=True,
+                depart_notified=False,
+                now=120.0,
+                depart_t3_sent_t=0.0,
+            )
+        )
+        # Depart clock already fired at t=120, still showing Close doors at t=124 -> retry!
+        self.assertTrue(
+            should_send_remind_close_doors(
+                auto_doors_enabled=True,
+                can_retry_close=True,
+                has_depart=True,
+                depart_notified=True,
+                now=124.0,
+                depart_t3_sent_t=120.0,
+            )
+        )
+        # Unscheduled stop (no Depart) -> press immediately
+        self.assertTrue(
+            should_send_remind_close_doors(
+                auto_doors_enabled=True,
+                can_retry_close=True,
+                has_depart=False,
+                depart_notified=False,
+                now=120.0,
+                depart_t3_sent_t=0.0,
+            )
+        )
 
 
 if __name__ == "__main__":

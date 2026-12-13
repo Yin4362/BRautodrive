@@ -251,3 +251,87 @@ def is_hud_occluded(
     if not has_gauge_box or live_gauge_ok:
         return False
     return probe_spd is None and probe_lim is None
+
+
+def should_release_eb_at_standstill(
+    *,
+    spd: Optional[float],
+    force_stop: bool,
+    doors_blocking_eb: bool,
+    eb_released_this_stop: bool,
+    now: float,
+    last_eb_release_t: float,
+    retry_cooldown_s: float = 2.0,
+) -> bool:
+    """Decide whether to send an EB release command when EB is active.
+
+    - Never release while moving (``spd is None or spd > 0.5``) — British Railway
+      locks Emergency Brake until standstill.
+    - While deliberately holding at standstill (``force_stop`` is True), never
+      fight door-interlock brakes (``doors_blocking_eb``) and do not retry EB
+      release repeatedly once it has already been released during this stop.
+    - When ready to move (``force_stop`` is False, e.g. doors closed / signal
+      cleared), allow releasing EB with a retry cooldown so a stuck gauge never
+      spams keystrokes every frame.
+    """
+    if spd is None or spd > 0.5:
+        return False
+    if force_stop:
+        if doors_blocking_eb or eb_released_this_stop:
+            return False
+        return True
+    return (now - last_eb_release_t) >= retry_cooldown_s
+
+
+def should_send_depart_close_doors(
+    *,
+    auto_doors_enabled: bool,
+    diff_s: int,
+    already_notified: bool,
+    spd: Optional[int],
+    doors_open: bool,
+    open_doors_ready: bool,
+    close_doors_ready: bool,
+    now: float,
+    last_open_doors_t: float,
+    open_grace_s: float = 8.0,
+) -> bool:
+    """Decide whether the scheduled ``Depart`` clock should trigger ``press_t3``.
+
+    Prevents premature closing when a late train has just arrived and pressed T
+    to open doors (before ``Doors open`` appears in ``remindUI``), or while the
+    train is still moving.
+    """
+    if not auto_doors_enabled or diff_s < 1 or already_notified:
+        return False
+    if spd is not None and spd > 0:
+        return False
+    if doors_open or open_doors_ready:
+        return False
+    if not close_doors_ready and last_open_doors_t > 0.0 and (now - last_open_doors_t) < open_grace_s:
+        return False
+    return True
+
+
+def should_send_remind_close_doors(
+    *,
+    auto_doors_enabled: bool,
+    can_retry_close: bool,
+    has_depart: bool,
+    depart_notified: bool,
+    now: float,
+    depart_t3_sent_t: float,
+    depart_retry_s: float = 3.5,
+) -> bool:
+    """Decide whether ``remindUI`` 'Close doors' should trigger ``press_t3``.
+
+    Normally defers to the ``Depart`` clock when a departure time is shown, but
+    if the departure clock already fired (``depart_notified``) and 'Close doors'
+    is still on screen after ``depart_retry_s``, allow retrying ``press_t3`` so
+    a missed keypress never deadlocks the station stop.
+    """
+    if not auto_doors_enabled or not can_retry_close:
+        return False
+    if not has_depart:
+        return True
+    return depart_notified and (now - depart_t3_sent_t) >= depart_retry_s

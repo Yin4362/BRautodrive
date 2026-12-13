@@ -69,6 +69,9 @@ from .hud_pipeline import (
     default_live_flags,
     filter_speed_reading,
     is_hud_occluded,
+    should_release_eb_at_standstill,
+    should_send_depart_close_doors,
+    should_send_remind_close_doors,
     update_distance_state,
 )
 from .input_backend import close_key_sender, get_key_sender, reset_shared_focusers
@@ -176,10 +179,12 @@ class BRMonitorApp:
         self.open_doors_ready = False
         self.open_doors_trig = False
         self._open_doors_sent_t = 0.0
+        self._last_open_doors_t = 0.0
         self.doors_open = False
         self.close_doors_ready = False
         self.close_doors_trig = False
         self._close_doors_sent_t = 0.0
+        self._depart_t3_sent_t = 0.0
         self.signal_bell_ready = False
         self.signal_bell_trig = False
         self._signal_bell_sent_t = 0.0
@@ -210,6 +215,8 @@ class BRMonitorApp:
         self._gauge_in_eb = False
         self._eb_hold_done = threading.Event()
         self._eb_released_trig = False
+        self._eb_released_this_stop = False
+        self._last_eb_release_t = 0.0
         self._speeding_warning = False
         self._speeding_warning_until = 0.0
         self._speeding_logged = False
@@ -1757,10 +1764,12 @@ class BRMonitorApp:
         self.open_doors_ready = False
         self.open_doors_trig = False
         self._open_doors_sent_t = 0.0
+        self._last_open_doors_t = 0.0
         self.doors_open = False
         self.close_doors_ready = False
         self.close_doors_trig = False
         self._close_doors_sent_t = 0.0
+        self._depart_t3_sent_t = 0.0
         self.signal_bell_ready = False
         self.signal_bell_trig = False
         self._signal_bell_sent_t = 0.0
@@ -1801,6 +1810,8 @@ class BRMonitorApp:
         self.adv_ctrl.reset_state()
         self._gauge_in_eb = False
         self._eb_released_trig = False
+        self._eb_released_this_stop = False
+        self._last_eb_release_t = 0.0
         self._speeding_warning = False
         self._speeding_warning_until = 0.0
         self._speeding_logged = False
@@ -2649,6 +2660,7 @@ class BRMonitorApp:
                     )
                     hdl = self.adv_ctrl.format_handle()
                     if moved:
+                        self._eb_released_this_stop = False
                         dist_parts = []
                         if red_dist_m is not None:
                             dist_parts.append(f"紅燈 {red_dist_m:.0f}m")
@@ -2661,9 +2673,24 @@ class BRMonitorApp:
                         )
                     return
                 if self.adv_ctrl.eb_active or self._gauge_in_eb:
-                    # British Railway locks Emergency Brake until standstill (0 mph):
-                    # never attempt EB release or normal brake/power movement while still moving!
-                    if spd is None or spd > 0.5:
+                    # British Railway locks Emergency Brake until standstill (0 mph) and
+                    # holds door-interlock brake while doors are open at a platform:
+                    # never attempt EB release while moving or spam release/B3 while holding.
+                    now_eb = time.monotonic()
+                    doors_blocking_eb = bool(
+                        self.doors_open
+                        or self.close_doors_ready
+                        or self.signal_bell_ready
+                        or (self.open_doors_trig and (now_eb - self._last_open_doors_t) < 10.0)
+                    )
+                    if not should_release_eb_at_standstill(
+                        spd=spd,
+                        force_stop=force_stop,
+                        doors_blocking_eb=doors_blocking_eb,
+                        eb_released_this_stop=self._eb_released_this_stop,
+                        now=now_eb,
+                        last_eb_release_t=self._last_eb_release_t,
+                    ):
                         self._ui(hdl=f"Handle: {self.adv_ctrl.format_handle()}")
                         return
                     if self.adv_ctrl.eb_grace_active(True):
@@ -2678,6 +2705,8 @@ class BRMonitorApp:
                     )
                     if released:
                         self._gauge_in_eb = False
+                        self._eb_released_this_stop = True
+                        self._last_eb_release_t = time.monotonic()
                         self._ui(
                             hdl=f"Handle: {self.adv_ctrl.format_handle()}",
                             alt="已停穩 (0 mph)，自動解除緊急制動 (EB)",
@@ -2956,6 +2985,8 @@ class BRMonitorApp:
 
                             if rflags.get("emergency_brake_released"):
                                 self._gauge_in_eb = False
+                                if self.prev_spd is None or self.prev_spd <= 0.5:
+                                    self._eb_released_this_stop = True
                                 with self.adv_ctrl._lock:
                                     if not self.adv_ctrl.busy:
                                         self.adv_ctrl.eb_active = False
@@ -2985,6 +3016,7 @@ class BRMonitorApp:
                                     is_retry = self.open_doors_trig
                                     self.open_doors_trig = True
                                     self._open_doors_sent_t = now
+                                    self._last_open_doors_t = now
                                     self.plat_t_done = True
                                     self._spawn_worker(press_key, args=("t", 0.10))
                                     retry_tag = "（重試）" if is_retry else ""
@@ -3012,7 +3044,14 @@ class BRMonitorApp:
                                     self.close_doors_ready = True
                                     self._ui(alt=f"remindUI 偵測到 Close doors / loading complete（上客完成）")
                                 can_retry_close = (not self.close_doors_trig) or ((now - self._close_doors_sent_t) >= 3.5)
-                                if self._auto_doors_enabled() and can_retry_close and not self._has_depart:
+                                if should_send_remind_close_doors(
+                                    auto_doors_enabled=self._auto_doors_enabled(),
+                                    can_retry_close=can_retry_close,
+                                    has_depart=self._has_depart,
+                                    depart_notified=(self.notified_hm is not None),
+                                    now=now,
+                                    depart_t3_sent_t=self._depart_t3_sent_t,
+                                ):
                                     is_retry = self.close_doors_trig
                                     self.close_doors_trig = True
                                     self._close_doors_sent_t = now
@@ -3076,6 +3115,7 @@ class BRMonitorApp:
                             if rflags["door_closed"]:
                                 self.open_doors_ready = False
                                 self.open_doors_trig = False
+                                self._last_open_doors_t = 0.0
                                 self.doors_open = False
                                 self.close_doors_ready = False
                                 self.close_doors_trig = False
@@ -3464,6 +3504,7 @@ class BRMonitorApp:
                             self.red_braked = False
                             if at_plat and not self.plat_t_done and self._auto_doors_enabled():
                                 self.plat_t_done = True
+                                self._last_open_doors_t = now
                                 self._spawn_worker(press_key, args=("t", 0.04))
                                 self._ui(alt="At platform 且確認車輛已停定，已立即按 T 鍵開門")
                         elif spd > 0 and self.throttle_mode == "arcade":
@@ -3504,14 +3545,20 @@ class BRMonitorApp:
                                     self._ui(spd="0", alt=f"{rsn}，開始按 {BRAKE_KEY.upper()} 鍵 {cnt} 次將速度減至 0（約 {rk}mph）")
                                     plat_started = True
 
+                    # Reset EB-released-this-stop once moving again
+                    if spd is not None and spd > 2:
+                        self._eb_released_this_stop = False
+
                     # Reset door/creep state once train is clearly moving away from a station
                     if spd is not None and spd > 6:
                         self.door_prompt_seen = False
                         self.open_doors_ready = False
                         self.open_doors_trig = False
+                        self._last_open_doors_t = 0.0
                         self.doors_open = False
                         self.close_doors_ready = False
                         self.close_doors_trig = False
+                        self._depart_t3_sent_t = 0.0
                         self.signal_bell_ready = False
                         self.signal_bell_trig = False
                         self._stop_wait_since = 0.0
@@ -3703,8 +3750,19 @@ class BRMonitorApp:
                             else:
                                 diff_s = raw_diff
                             closed = self.notified_hm == n_tgt
-                            if self._auto_doors_enabled() and diff_s >= 1 and not closed and not self.doors_open:
+                            if should_send_depart_close_doors(
+                                auto_doors_enabled=self._auto_doors_enabled(),
+                                diff_s=diff_s,
+                                already_notified=closed,
+                                spd=spd,
+                                doors_open=self.doors_open,
+                                open_doors_ready=self.open_doors_ready,
+                                close_doors_ready=self.close_doors_ready,
+                                now=now,
+                                last_open_doors_t=self._last_open_doors_t,
+                            ):
                                 self.notified_hm = n_tgt
+                                self._depart_t3_sent_t = now
                                 self.plat_braked = self.plat_decel = self.plat_t_done = False
                                 self.close_doors_ready = False
                                 self._spawn_worker(press_t3, args=(self.stop_ev,))
@@ -3716,6 +3774,7 @@ class BRMonitorApp:
                             self._ui(curr=c_hms, det="已偵測到 Depart，持續偵測 Current 時間與等待清晰目標時間...")
                     else:
                         self.notified_hm = None
+                        self._depart_t3_sent_t = 0.0
                         self._ui(
                             target="--:--",
                             curr=c_hms,
