@@ -14,6 +14,7 @@ evdev>=1.7.0; sys_platform == 'linux'
 # Optional: high-speed Windows DXGI Desktop Duplication capture (uncomment if desired; dxcam is also supported as fallback)
 # bettercam>=1.0.0; sys_platform == 'win32'
 # dxcam>=0.0.5; sys_platform == 'win32'
+# opencv-python>=4.8.0; sys_platform == 'win32'
 
 # Optional: Linux Wayland PipeWire + KWin D-Bus (usually installed via OS packages)
 # dbus-python>=1.3.2; sys_platform == 'linux'
