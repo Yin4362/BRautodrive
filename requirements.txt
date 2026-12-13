@@ -4,15 +4,28 @@ Pillow>=10.0.0
 pytesseract>=0.3.10
 mss>=9.0.1
 
-# Windows-specific dependencies
+# Windows-specific runtime dependencies
 tzdata>=2024.1; sys_platform == 'win32'
 pydirectinput>=1.0.4; sys_platform == 'win32'
 
-# Linux-specific dependencies
+# Linux-specific runtime dependencies
 evdev>=1.7.0; sys_platform == 'linux'
 
-# Optional: high-speed Windows DXGI Desktop Duplication capture (uncomment if desired)
+# Optional: high-speed Windows DXGI Desktop Duplication capture (uncomment if desired; dxcam is also supported as fallback)
 # bettercam>=1.0.0; sys_platform == 'win32'
+# dxcam>=0.0.5; sys_platform == 'win32'
+
 # Optional: Linux Wayland PipeWire + KWin D-Bus (usually installed via OS packages)
 # dbus-python>=1.3.2; sys_platform == 'linux'
 # PyGObject>=3.44.0; sys_platform == 'linux'
+
+# Optional: development, testing, and packaging (uncomment if desired)
+# pytest>=8.0
+# pyinstaller>=6.0
+
+# Note: Non-Python / OS-level prerequisites (not installable via pip):
+# - Python tkinter (bundled on Windows; e.g. python3-tk on Debian/Ubuntu)
+# - Tesseract OCR + libtesseract with eng language data
+# - Linux Wayland: GStreamer 1.0 (pipewiresrc) and xdg-desktop-portal
+# - Linux X11: xdotool and libX11
+# - Windows (optional): Nefarius ViGEmBus driver for the vigem_x360 backend
