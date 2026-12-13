@@ -7,14 +7,14 @@ mss>=9.0.1
 # Windows-specific runtime dependencies
 tzdata>=2024.1; sys_platform == 'win32'
 pydirectinput>=1.0.4; sys_platform == 'win32'
+bettercam>=1.0.0; sys_platform == 'win32'
+opencv-python>=4.8.0; sys_platform == 'win32'
 
 # Linux-specific runtime dependencies
 evdev>=1.7.0; sys_platform == 'linux'
 
-# Optional: high-speed Windows DXGI Desktop Duplication capture (uncomment if desired; dxcam is also supported as fallback)
-# bettercam>=1.0.0; sys_platform == 'win32'
+# Optional: legacy Windows DXGI fallback (alternative to bettercam)
 # dxcam>=0.0.5; sys_platform == 'win32'
-# opencv-python>=4.8.0; sys_platform == 'win32'
 
 # Optional: Linux Wayland PipeWire + KWin D-Bus (usually installed via OS packages)
 # dbus-python>=1.3.2; sys_platform == 'linux'
