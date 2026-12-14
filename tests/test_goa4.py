@@ -15,6 +15,7 @@ from brautodrive.goa4_vision import (
     _select_consensus_int,
     detect_consist_stats,
     detect_screen,
+    find_guard_request_accept_button,
     parse_card_text,
     parse_consist_stats_text,
 )
@@ -1396,6 +1397,38 @@ class TestGoA4VisionRegressions(unittest.TestCase):
         # Bounds & empty guard
         self.assertIsNone(_select_consensus_int(["0", "999"], min_val=1, max_val=250))
         self.assertIsNone(_select_consensus_int([]))
+
+    def test_find_guard_request_accept_button(self):
+        img = Image.new("RGB", (1280, 720), (14, 16, 20))
+        # Negative: blank HUD frame without modal
+        self.assertIsNone(find_guard_request_accept_button(img))
+
+        draw = ImageDraw.Draw(img)
+        cx, cy = 640, 360
+        mx1, my1, mx2, my2 = cx - 125, cy - 115, cx + 125, cy + 115
+        draw.rounded_rectangle((mx1, my1, mx2, my2), radius=18, fill=(42, 44, 52), outline=(120, 124, 134), width=2)
+
+        title_font = _load_font(22)
+        body_font = _load_font(16)
+        btn_font = _load_font(18)
+        _draw_centered_text(draw, (mx1, my1 + 8, mx2, my1 + 36), "Guard Request", title_font)
+        draw.text((mx1 + 18, my1 + 46), "From rester146", fill=(240, 242, 248), font=body_font)
+        draw.text((mx1 + 18, my1 + 70), "Having a guard will give", fill=(240, 242, 248), font=body_font)
+        draw.text((mx1 + 18, my1 + 92), "you 2 extra score per", fill=(240, 242, 248), font=body_font)
+        draw.text((mx1 + 18, my1 + 114), "stop.", fill=(240, 242, 248), font=body_font)
+
+        acc_box = (mx1 + 18, my1 + 146, mx2 - 18, my1 + 176)
+        dec_box = (mx1 + 18, my1 + 186, mx2 - 18, my1 + 216)
+        draw.rounded_rectangle(acc_box, radius=14, fill=(76, 175, 108))
+        draw.rounded_rectangle(dec_box, radius=14, fill=(182, 98, 98))
+        _draw_centered_text(draw, acc_box, "Accept", btn_font)
+        _draw_centered_text(draw, dec_box, "Decline", btn_font)
+
+        pos = find_guard_request_accept_button(img)
+        self.assertIsNotNone(pos)
+        assert pos is not None
+        self.assertTrue(acc_box[0] <= pos[0] <= acc_box[2])
+        self.assertTrue(acc_box[1] <= pos[1] <= acc_box[3])
 
 
 if __name__ == "__main__":

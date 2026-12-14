@@ -160,13 +160,20 @@ if command -v xdotool >/dev/null 2>&1; then
             if [[ -z "${wids}" ]]; then
                 wids="$(xdotool search --onlyvisible --name '^Sober$' 2>/dev/null || true)"
             fi
+            focused_wid="$(xdotool getwindowfocus 2>/dev/null || true)"
+            first_wid=""
             while IFS= read -r wid; do
                 [[ -z "${wid}" ]] && continue
+                [[ -z "${first_wid}" ]] && first_wid="${wid}"
                 if [[ -z "${seen_wids["${wid}"]+x}" ]]; then
                     xdotool windowmove "${wid}" 0 0 windowsize "${wid}" "${WIDTH}" "${HEIGHT}" windowfocus "${wid}" 2>/dev/null || true
                     seen_wids["${wid}"]=1
+                    focused_wid="${wid}"
                 fi
             done <<< "${wids}"
+            if [[ -n "${first_wid}" && ( -z "${focused_wid}" || -z "${seen_wids["${focused_wid}"]+x}" ) ]]; then
+                xdotool windowfocus "${first_wid}" 2>/dev/null || true
+            fi
             sleep 1
         done
     ) &

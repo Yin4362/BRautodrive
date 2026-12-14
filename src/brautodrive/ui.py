@@ -64,6 +64,7 @@ from .controls import (
     test_door_aws,
 )
 from .goa4 import GoA4Controller
+from .goa4_vision import find_guard_request_accept_button
 from .hud_pipeline import (
     HudLoopState,
     default_live_flags,
@@ -242,6 +243,8 @@ class BRMonitorApp:
         self.window_alpha = self.app_settings.window_alpha
         self.goa_ctrl = GoADepartureController(self.app_settings.goa_mode)
         self.goa4_ctrl = GoA4Controller(self.app_settings.goa4, get_pointer_sender())
+        self._last_guard_req_check_t = 0.0
+        self._last_guard_req_click_t = 0.0
         self.throttle_mode = "arcade"  # "arcade" or "advanced"
         self.adv_ctrl = AdvancedThrottleController(
             self.train_profile,
@@ -3388,6 +3391,27 @@ class BRMonitorApp:
                         self._set_auto_drive(True, "GoA4 已完成新路線載入，恢復自動駕駛")
 
                     goa4_blocking = bool((act is not None and act.pause_ato) or self.goa4_ctrl.state != "idle")
+                    if (
+                        need_full
+                        and not goa4_blocking
+                        and self.goa_ctrl.auto_doors_enabled
+                        and (now - self._last_guard_req_check_t) >= 1.0
+                        and (now - self._last_guard_req_click_t) >= 3.0
+                    ):
+                        self._last_guard_req_check_t = now
+                        accept_pos = find_guard_request_accept_button(frame)
+                        if accept_pos is not None:
+                            with self._pointer_lock:
+                                clicked = bool(
+                                    self.goa4_ctrl._pointer.click(
+                                        accept_pos[0], accept_pos[1], (frame.width, frame.height)
+                                    )
+                                )
+                            self._last_guard_req_click_t = now
+                            if clicked:
+                                self._ui(alt="偵測到 Guard Request，已自動點擊 Accept")
+                            else:
+                                self._ui(alt="偵測到 Guard Request，但點擊 Accept 失敗", alt_level="warn")
                     if not goa4_blocking and self.power_ctrl.is_multimode:
                         # Poll bottom-right timetable station names slowly (1.5 s) for bi-mode/tri-mode switching
                         dep_r = regs.get("depart")

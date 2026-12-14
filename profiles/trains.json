@@ -17,30 +17,30 @@
       "a_max_brake": 1.2,
       "brake_curve": {
         "low": {
-          "a_max": 1.2344,
-          "samples": 883
+          "a_max": 1.098,
+          "samples": 1050
         },
         "mid": {
-          "a_max": 1.1219,
-          "samples": 1317
+          "a_max": 1.0836,
+          "samples": 1635
         },
         "high": {
-          "a_max": 1.0024,
-          "samples": 1239
+          "a_max": 0.8538,
+          "samples": 1658
         }
       },
       "tract_curve": {
         "low": {
-          "a_max": 0.4407,
-          "samples": 2291
+          "a_max": 1.7811,
+          "samples": 2798
         },
         "mid": {
-          "a_max": 0.8812,
-          "samples": 2715
+          "a_max": 0.8036,
+          "samples": 3328
         },
         "high": {
-          "a_max": 0.5358,
-          "samples": 2512
+          "a_max": 0.5781,
+          "samples": 3144
         }
       },
       "power_modes": [

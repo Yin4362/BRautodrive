@@ -1388,3 +1388,115 @@ def detect_consist_stats(
             )
         return parsed
     return _parse_consist_panel_rows(panel)
+
+
+def _find_horizontal_pill_box(
+    mask: np.ndarray,
+    *,
+    min_w: int,
+    min_h: int,
+) -> Optional[tuple[int, int, int, int]]:
+    """Locate the widest contiguous horizontal pill region in a boolean 2D mask."""
+    row_counts = mask.sum(axis=1)
+    ys = np.flatnonzero(row_counts >= min_w)
+    if ys.size < min_h:
+        return None
+
+    groups: list[tuple[int, int]] = []
+    start_y = int(ys[0])
+    prev_y = start_y
+    for y_val in ys[1:]:
+        y = int(y_val)
+        if y <= prev_y + 2:
+            prev_y = y
+        else:
+            groups.append((start_y, prev_y + 1))
+            start_y = y
+            prev_y = y
+    groups.append((start_y, prev_y + 1))
+
+    best_box: Optional[tuple[int, int, int, int]] = None
+    best_area = 0
+    for y1, y2 in groups:
+        if (y2 - y1) < min_h:
+            continue
+        cols = np.flatnonzero(mask[y1:y2].mean(axis=0) >= 0.40)
+        if cols.size < min_w:
+            continue
+        x1, x2 = int(cols[0]), int(cols[-1]) + 1
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < min_w or (bw / max(1, bh)) < 2.2:
+            continue
+        area = bw * bh
+        if area > best_area:
+            best_area = area
+            best_box = (x1, y1, x2, y2)
+    return best_box
+
+
+def find_guard_request_accept_button(frame: Image.Image) -> Optional[tuple[int, int]]:
+    """Detect the center-screen ``Guard Request`` modal and return ``(cx, cy)`` for Accept.
+
+    Uses a fast color pre-filter for the stacked green ``Accept`` and red ``Decline``
+    pill buttons in the center of the window, then confirms ``Guard Request`` via OCR.
+    """
+    if frame is None or frame.width < 120 or frame.height < 120:
+        return None
+    w, h = frame.size
+    x0 = int(w * 0.25)
+    x1 = int(w * 0.75)
+    y0 = int(h * 0.20)
+    y1 = int(h * 0.85)
+    crop = frame.crop((x0, y0, x1, y1))
+    rgb = crop if crop.mode == "RGB" else crop.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.int16)
+    if arr.size == 0 or arr.ndim < 3:
+        return None
+
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    green_mask = (g - r >= 22) & (g - b >= 22) & (g >= 110)
+    red_mask = (r - g >= 22) & (r - b >= 22) & (r >= 120)
+
+    min_w = max(50, int(w * 0.06))
+    min_h = max(12, int(h * 0.015))
+    g_box = _find_horizontal_pill_box(green_mask, min_w=min_w, min_h=min_h)
+    if g_box is None:
+        return None
+    r_box = _find_horizontal_pill_box(red_mask, min_w=min_w, min_h=min_h)
+    if r_box is None:
+        return None
+
+    gx1, gy1, gx2, gy2 = g_box
+    rx1, ry1, rx2, ry2 = r_box
+    gw = gx2 - gx1
+    gh = gy2 - gy1
+    rw = rx2 - rx1
+    gcx = (gx1 + gx2) // 2
+    gcy = (gy1 + gy2) // 2
+    rcx = (rx1 + rx2) // 2
+    rcy = (ry1 + ry2) // 2
+
+    if rcy <= gcy:
+        return None
+    if abs(gcx - rcx) > max(20, int(w * 0.03)):
+        return None
+    if abs(gw - rw) > max(25, int(gw * 0.25)):
+        return None
+    if not (0 <= (ry1 - gy2) <= max(40, int(h * 0.06))):
+        return None
+
+    # OCR the modal header/body directly above the green Accept button
+    card_x1 = max(0, gx1 - 16)
+    card_x2 = min(rgb.width, gx2 + 16)
+    card_y2 = max(1, gy1)
+    card_y1 = max(0, card_y2 - max(60, int(gh * 5.2)))
+    header_img = rgb.crop((card_x1, card_y1, card_x2, card_y2))
+    low = _ocr_crop(header_img, psm=6, invert=True, scale=2).lower()
+    if not (
+        ("guard" in low and ("request" in low or "extra score" in low or "having a guard" in low))
+        or "guard request" in low
+    ):
+        return None
+
+    return (x0 + gcx, y0 + gcy)

@@ -1896,17 +1896,150 @@ class XdotoolKeySender(KeySender):
         "`": "grave",
     }
 
-    def __init__(self, display: Optional[str] = None, window_id: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        display: Optional[str] = None,
+        window_id: Optional[str] = None,
+        auto_focus: Optional[bool] = None,
+        restore_focus: Optional[bool] = None,
+        focuser: Optional[KWinWindowFocuser] = None,
+    ) -> None:
         self.display = display or os.environ.get("BRAUTODRIVE_X11_DISPLAY")
         self.window_id = window_id or os.environ.get("BRAUTODRIVE_X11_WINDOW")
         self._lock = threading.RLock()
         self._held_keys: set[str] = set()
         self._closed = False
+        self._resolved_window_id: Optional[str] = None
+        self._last_focus_check_ts: float = 0.0
+        self._last_err_log_ts: float = 0.0
         atexit.register(self.close)
+
+        if auto_focus is None:
+            if self.display or self.window_id:
+                auto_focus = False
+            else:
+                auto_focus = os.environ.get("BRAUTODRIVE_AUTO_FOCUS", "1").strip().lower() not in (
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                )
+        if restore_focus is None:
+            restore_focus = os.environ.get("BRAUTODRIVE_RESTORE_FOCUS", "1").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        self.auto_focus = bool(auto_focus)
+        self._x11_focus_enabled = bool(
+            (self.display or self.window_id)
+            and os.environ.get("BRAUTODRIVE_X11_AUTO_FOCUS", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        try:
+            min_hold_ms = float(os.environ.get("BRAUTODRIVE_X11_MIN_HOLD_MS", "70"))
+        except ValueError:
+            min_hold_ms = 70.0
+        self._min_hold_sec = max(0.0, min_hold_ms / 1000.0)
+        if focuser is not None:
+            self._focuser: Optional[KWinWindowFocuser] = focuser
+        elif self.auto_focus:
+            self._focuser = get_shared_kwin_focuser(restore_focus=restore_focus)
+        else:
+            self._focuser = None
+
+    def _build_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        if self.display:
+            env["DISPLAY"] = self.display
+        return env
+
+    def _log_xdotool_failure(self, action: str, key: str, detail: str) -> None:
+        now = time.monotonic()
+        if (now - self._last_err_log_ts) < 2.0:
+            return
+        self._last_err_log_ts = now
+        print(
+            f"[brautodrive] xdotool {action} {key!r} failed on DISPLAY={self.display or os.environ.get('DISPLAY', '')}: {detail}",
+            file=sys.stderr,
+        )
+
+    def _ensure_x11_focus(self) -> None:
+        if not self._x11_focus_enabled:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if (now - self._last_focus_check_ts) < 0.25:
+                return
+            env = self._build_env()
+            focused_wid = ""
+            try:
+                res = subprocess.run(
+                    ["xdotool", "getwindowfocus"],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=1.0,
+                )
+                if isinstance(res.returncode, int) and res.returncode == 0 and isinstance(res.stdout, str):
+                    focused_wid = res.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                return
+
+            target_wid = str(self.window_id).strip() if self.window_id else self._resolved_window_id
+            if target_wid and focused_wid == target_wid:
+                self._last_focus_check_ts = now
+                return
+
+            if not target_wid:
+                for search_args in (
+                    ["xdotool", "search", "--onlyvisible", "--class", "sober"],
+                    ["xdotool", "search", "--onlyvisible", "--name", "^Sober$"],
+                ):
+                    try:
+                        sres = subprocess.run(
+                            search_args,
+                            env=env,
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                            timeout=1.0,
+                        )
+                        if isinstance(sres.returncode, int) and sres.returncode == 0 and isinstance(sres.stdout, str):
+                            for line in sres.stdout.splitlines():
+                                w = line.strip()
+                                if w.isdigit():
+                                    target_wid = w
+                                    break
+                        if target_wid:
+                            self._resolved_window_id = target_wid
+                            break
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+            if target_wid and focused_wid != target_wid:
+                try:
+                    subprocess.run(
+                        ["xdotool", "windowfocus", target_wid],
+                        env=env,
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.0,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            self._last_focus_check_ts = time.monotonic()
 
     @contextmanager
     def target_window(self) -> Iterator[None]:
-        with self._lock:
+        if self.auto_focus and self._focuser is not None:
+            with self._focuser.focused():
+                yield
+        else:
+            self._ensure_x11_focus()
             yield
 
     @classmethod
@@ -1918,33 +2051,45 @@ class XdotoolKeySender(KeySender):
             return f"F{k[1:]}"
         return k
 
-    def _run(self, action: str, key: str) -> None:
-        cmd = ["xdotool", action]
-        if self.window_id:
-            cmd += ["--window", str(self.window_id)]
-        cmd += ["--", self._to_keysym(key)]
-        env = os.environ.copy()
-        if self.display:
-            env["DISPLAY"] = self.display
-        try:
-            subprocess.run(
-                cmd,
-                env=env,
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+    def _run(self, action: str, key: str) -> bool:
+        # Use XTest (no --window) so SDL2/Sober does not discard XSendEvent inputs.
+        cmd = ["xdotool", action, "--", self._to_keysym(key)]
+        env = self._build_env()
+        for attempt in range(2):
+            try:
+                res = subprocess.run(
+                    cmd,
+                    env=env,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=2.0,
+                )
+                rc = res.returncode
+                if isinstance(rc, int) and rc != 0:
+                    if attempt == 0:
+                        continue
+                    self._log_xdotool_failure(action, key, f"exit={rc} stderr={getattr(res, 'stderr', '')!r}")
+                    return False
+                return True
+            except (OSError, subprocess.SubprocessError) as exc:
+                if attempt == 0:
+                    continue
+                self._log_xdotool_failure(action, key, repr(exc))
+                return False
+        return False
 
     def key_down(self, key: str) -> None:
         k = key.strip().lower()
         with self._lock:
             if self._closed:
                 return
-            self._run("keydown", k)
-            self._held_keys.add(k)
+            if k in self._held_keys:
+                self._run("keyup", k)
+                self._held_keys.discard(k)
+            if self._run("keydown", k):
+                self._held_keys.add(k)
 
     def key_up(self, key: str) -> None:
         k = key.strip().lower()
@@ -1953,6 +2098,10 @@ class XdotoolKeySender(KeySender):
                 return
             self._run("keyup", k)
             self._held_keys.discard(k)
+
+    def press_key(self, key: str, hold: float = 0.06) -> None:
+        eff_hold = max(hold, self._min_hold_sec) if hold > 0 else 0.0
+        super().press_key(key, hold=eff_hold)
 
     def close(self) -> None:
         atexit.unregister(self.close)

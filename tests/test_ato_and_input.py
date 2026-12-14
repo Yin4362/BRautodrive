@@ -908,6 +908,12 @@ class TestOCRAndSignalDetection(unittest.TestCase):
         self.assertFalse(f_open_btn["close_doors"])
         self.assertTrue(f_open_btn["door_prompt"])
 
+        f_unlock_btn = classify_remind_ui("T Unlock Doors")
+        self.assertTrue(f_unlock_btn["open_doors"])
+        self.assertFalse(f_unlock_btn["doors_open"])
+        self.assertFalse(f_unlock_btn["close_doors"])
+        self.assertTrue(f_unlock_btn["door_prompt"])
+
         f_open = classify_remind_ui("Doors open")
         self.assertFalse(f_open["open_doors"])
         self.assertTrue(f_open["doors_open"])

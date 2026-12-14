@@ -598,6 +598,63 @@ class TestInputPointerSettingsProfilesRegressions(unittest.TestCase):
         self.assertIn("--", cmd_down)
         self.assertEqual(cmd_down[-1], "minus")
 
+    def test_xdotool_key_sender_focuses_window_and_uses_xtest(self) -> None:
+        sender = XdotoolKeySender(display=":1", window_id="2097200")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = "1\n" if cmd[:2] == ["xdotool", "getwindowfocus"] else ""
+            res.stderr = ""
+            return res
+
+        with patch("brautodrive.input_backend.subprocess.run", side_effect=fake_run):
+            with sender.target_window():
+                sender.key_down("w")
+                sender.key_up("w")
+
+        self.assertIn(["xdotool", "getwindowfocus"], calls)
+        self.assertIn(["xdotool", "windowfocus", "2097200"], calls)
+        self.assertIn(["xdotool", "keydown", "--", "w"], calls)
+        self.assertIn(["xdotool", "keyup", "--", "w"], calls)
+        for c in calls:
+            if c[1] in ("keydown", "keyup"):
+                self.assertNotIn("--window", c)
+
+    def test_xdotool_key_sender_retries_and_releases_stuck_key(self) -> None:
+        sender = XdotoolKeySender(display=":1")
+        outcomes = [
+            MagicMock(returncode=1, stderr="transient"),
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=0, stderr=""),
+            MagicMock(returncode=0, stderr=""),
+        ]
+        with patch("brautodrive.input_backend.subprocess.run", side_effect=outcomes) as mock_run:
+            sender.key_down("w")
+            sender.key_down("w")
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        self.assertEqual(
+            cmds,
+            [
+                ["xdotool", "keydown", "--", "w"],
+                ["xdotool", "keydown", "--", "w"],
+                ["xdotool", "keyup", "--", "w"],
+                ["xdotool", "keydown", "--", "w"],
+            ],
+        )
+
+    def test_xdotool_key_sender_enforces_min_hold_for_unfocused_xwayland(self) -> None:
+        with patch.dict(os.environ, {"BRAUTODRIVE_X11_MIN_HOLD_MS": "75"}, clear=False):
+            sender = XdotoolKeySender(display=":1")
+        with (
+            patch("brautodrive.input_backend.subprocess.run", return_value=MagicMock(returncode=0, stdout="1\n", stderr="")),
+            patch("brautodrive.input_backend.time.sleep") as mock_sleep,
+        ):
+            sender.press_key("w", hold=0.03)
+        mock_sleep.assert_called_once_with(0.075)
+
     def test_create_key_sender_auto_headless_linux_fallback(self) -> None:
         with (
             patch("brautodrive.input_backend.sys.platform", "linux"),

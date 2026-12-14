@@ -959,7 +959,7 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
     """Classify British Railway remindUI banner OCR text into structured flags.
 
     Detects:
-      - ``open_doors``: '[T] Open doors' (stopped at platform, ready to open)
+      - ``open_doors``: '[T] Open doors' / '[T] Unlock Doors' (stopped at platform, ready to open)
       - ``doors_open``: 'Doors open' (boarding / loading progress bar)
       - ``close_doors``: '[T] Close doors' / 'loading complete'
       - ``door_closed``: 'Door Closed' / 'Doors closed'
@@ -981,7 +981,7 @@ def classify_remind_ui(text: str) -> dict[str, bool]:
       - ``door_prompt``: any door/departure prompt (including 'Press T')
     """
     norm = " ".join((text or "").lower().split())
-    open_doors = bool(re.search(r"\bopen\s+doors?\b", norm))
+    open_doors = bool(re.search(r"\b(?:open|unlock)\s+doors?\b", norm))
     doors_open = bool(not open_doors and re.search(r"\bdoors?\s+open\b", norm))
     close_doors = bool(
         re.search(r"\bclose\s+doors?\b", norm)
