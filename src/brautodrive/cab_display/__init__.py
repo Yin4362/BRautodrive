@@ -5,6 +5,7 @@ from .etcs_dmi import ETCSDMIPanel
 from .goa import GoADepartureController
 from .hotkey import ChordEdgeDetector, GlobalHotkeyListener, parse_hotkey_chord
 from .popout import CabDisplayWindow
+from .train_data_panel import ETCSDataEntryView, open_train_data_dialog
 from .telemetry import (
     CabActions,
     CabTelemetry,
@@ -31,6 +32,7 @@ __all__ = [
     "CabTelemetry",
     "ChordEdgeDetector",
     "E233TIMSPanel",
+    "ETCSDataEntryView",
     "ETCS_PLANNING_HORIZONS",
     "ETCSCSGState",
     "ETCSDMIPanel",
@@ -49,5 +51,6 @@ __all__ = [
     "etcs_supervision_state",
     "goa_standby_hint",
     "log_distance_ratio",
+    "open_train_data_dialog",
     "parse_hotkey_chord",
 ]

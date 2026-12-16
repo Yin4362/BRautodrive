@@ -7,6 +7,8 @@ from enum import Enum
 import math
 from typing import Callable, Literal, Optional
 
+from ..train_data import TrainData
+
 
 class GoAMode(str, Enum):
     """Grade of Automation mode for BRautodrive."""
@@ -60,6 +62,8 @@ class CabActions:
     set_goa_mode: Callable[[str], None]
     set_alpha: Callable[[float], None]
     trigger_ato_start: Callable[[], None]
+    apply_train_data: Optional[Callable[[TrainData], None]] = None
+    open_train_data: Optional[Callable[[], None]] = None
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,17 @@ class CabTelemetry:
     power_notches: int = 4
     brake_notches: int = 7
     recent_logs: tuple[str, ...] = ()
+    train_length_m: Optional[int] = None
+    train_coaches: Optional[int] = None
+    train_data_source: str = "none"
+    train_data_label: str = ""
+    train_data_validated: bool = False
+    train_data_locked: bool = False
+    ocr_length_m: Optional[int] = None
+    ocr_coaches: Optional[int] = None
+    plat_dist_m: float = 0.0
+    virt_stop_m: Optional[float] = None
+    train_profile_id: str = "class_800"
 
     @property
     def effective_limit_mph(self) -> Optional[int]:

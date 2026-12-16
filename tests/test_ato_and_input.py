@@ -285,6 +285,48 @@ class TestATOPhysics(unittest.TestCase):
         self.assertGreaterEqual(s, 0.0, f"Overshot stop mark: {s}")
         self.assertLessEqual(s, 8.0, f"Stopped too far from stop mark: {s}")
 
+    def test_virtual_platform_stop_reports_distance_and_brakes_on_curve(self) -> None:
+        ato = ATOController(ATOParams(train_length_m=100.0, plat_clear_margin_m=5.0))
+        first = ato.step(20.0, 75.0, 1.0, at_plat=True)
+        second = ato.step(20.0, 75.0, 2.0, at_plat=True)
+
+        self.assertEqual(first.plat_dist_m, 0.0)
+        self.assertAlmostEqual(first.virt_stop_m, 105.0)
+        self.assertAlmostEqual(second.plat_dist_m, 8.9408, places=3)
+        self.assertAlmostEqual(second.virt_stop_m, 96.0592, places=3)
+        self.assertIsNotNone(second.v_env_mph)
+        self.assertLess(second.v_env_mph, first.v_env_mph)
+
+    def test_virtual_platform_stop_holds_at_end_and_disables_acceleration(self) -> None:
+        ato = ATOController(ATOParams(train_length_m=20.0, plat_clear_margin_m=0.0))
+        ato._plat_entered_t = 1.0
+        ato._plat_dist_m = 20.0
+        dec = ato.step(0.0, 75.0, 2.0, at_plat=True)
+        self.assertEqual(dec.regime, "hold")
+        self.assertLess(dec.handle, 0.0)
+        self.assertEqual(dec.virt_stop_m, 0.0)
+
+        near = ATOController(ATOParams(train_length_m=100.0, plat_clear_margin_m=0.0))
+        near._plat_entered_t = 1.0
+        near._plat_dist_m = 75.0
+        dec_near = near.step(19.0, 75.0, 2.0, at_plat=True)
+        self.assertAlmostEqual(dec_near.virt_stop_m, 21.177808, places=5)
+        self.assertLessEqual(dec_near.handle, 0.0)
+
+    def test_real_stop_mark_preempts_virtual_platform_stop(self) -> None:
+        ato = ATOController(ATOParams(train_length_m=100.0))
+        dec = ato.step(20.0, 75.0, 1.0, stop_dist_m=80.0, at_plat=True, stop_mark=True)
+        self.assertIsNone(dec.virt_stop_m)
+        self.assertEqual(dec.plat_dist_m, 0.0)
+        self.assertIsNone(ato._plat_entered_t)
+
+    def test_unknown_train_length_keeps_platform_creep(self) -> None:
+        ato = ATOController()
+        dec = ato.step(10.0, 75.0, 1.0, at_plat=True)
+        self.assertIsNone(dec.virt_stop_m)
+        self.assertEqual(dec.plat_dist_m, 0.0)
+        self.assertAlmostEqual(dec.v_ref_mph, 20.0)
+
 
 class TestThrottleFocusBatching(unittest.TestCase):
     def test_multi_notch_transition_batches_single_focus(self) -> None:

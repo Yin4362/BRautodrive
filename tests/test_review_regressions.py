@@ -381,6 +381,44 @@ class TestPowerModeRegressions(unittest.TestCase):
         self.assertEqual(infer_power_capabilities("Class 231/745/755/756"), set())
         self.assertEqual(infer_power_capabilities("Class 756"), {"ohle", "diesel", "battery"})
 
+    def test_ohle_station_before_offwire_does_not_prestart_early(self) -> None:
+        emap = ElectrificationMap({"bawtry road": "ohle", "leaton": "boundary", "meryon": "none"})
+        ctrl = PowerModeController(["ohle", "diesel"], elec_map=emap)
+        ctrl.pan_up = True
+        # Approaching Bawtry Road (OHLE) even if then_station is unelectrified must NOT pre-start engines
+        act_ohle = ctrl.step(
+            now=10.0,
+            current_station="Bawtry Road",
+            then_station="Meryon",
+            dist_mi=0.6,
+            at_plat=False,
+            speed_mph=50.0,
+        )
+        self.assertIsNone(act_ohle)
+        # Approaching Leaton (boundary) heading to another OHLE station must NOT switch
+        act_via_leaton_ohle = ctrl.step(
+            now=20.0,
+            current_station="Leaton",
+            then_station="Bawtry Road",
+            dist_mi=0.6,
+            at_plat=False,
+            speed_mph=50.0,
+        )
+        self.assertIsNone(act_via_leaton_ohle)
+        # Approaching Leaton (boundary) heading to Meryon (none) pre-starts and names Meryon
+        act_via_leaton_none = ctrl.step(
+            now=30.0,
+            current_station="Leaton",
+            then_station="Meryon",
+            dist_mi=0.6,
+            at_plat=False,
+            speed_mph=50.0,
+        )
+        self.assertIsNotNone(act_via_leaton_none)
+        self.assertEqual(act_via_leaton_none.flag, "start_engines")
+        self.assertIn("Meryon", act_via_leaton_none.reason)
+        self.assertNotIn("Leaton", act_via_leaton_none.reason)
+
 
 class TestOCRAndCaptureRegressions(unittest.TestCase):
     def test_parse_arrsta_dist_decimal_m_is_miles(self) -> None:

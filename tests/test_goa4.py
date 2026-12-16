@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw, ImageFont
 from brautodrive.goa4 import GoA4Action, GoA4Controller, _cards_match, select_route_card
 from brautodrive.goa4_vision import (
     ConsistStats,
+    ConsistLength,
     RouteCard,
     RouteScreen,
     ScreenDetection,
@@ -17,6 +18,7 @@ from brautodrive.goa4_vision import (
     detect_screen,
     find_guard_request_accept_button,
     parse_card_text,
+    parse_consist_length_text,
     parse_consist_stats_text,
 )
 from brautodrive.pointer_backend import NullPointerSender
@@ -166,6 +168,13 @@ class TestParseConsistStatsText(unittest.TestCase):
             "Coaches 0\n"
         )
         self.assertIsNone(parse_consist_stats_text(raw))
+
+    def test_partial_consist_length_parsing_keeps_stats_api_strict(self):
+        raw = "Consist Stats\nLength 126 m\nCoaches 6\nAcceleration 0.7 m/s²"
+        self.assertEqual(parse_consist_length_text(raw), ConsistLength(126, 6))
+        self.assertIsNone(parse_consist_stats_text(raw))
+        self.assertEqual(parse_consist_length_text("Length 54 m"), ConsistLength(54, None))
+        self.assertIsNone(parse_consist_length_text("Length 0 m\\nCoaches 0"))
 
 
 class TestDetectScreenSynthetic(unittest.TestCase):
@@ -707,8 +716,10 @@ class TestGoA4Controller(unittest.TestCase):
         act4 = ctrl.step(frame, hud_visible=False, now=5.0, active=True)
         self.assertEqual(act4.state, "wait_hud_ready")
         self.assertTrue(act4.pause_ato)
-        self.assertEqual(len(pointer.events), 4)
+        self.assertEqual(len(pointer.events), 5)
         self.assertEqual((pointer.events[3]["x"], pointer.events[3]["y"]), (1100.0, 990.0))
+        self.assertEqual((pointer.events[3]["action"], pointer.events[4]["action"]), ("click", "move"))
+        self.assertEqual((pointer.events[4]["x"], pointer.events[4]["y"]), (frame.width * 0.12, frame.height * 0.28))
         self.assertEqual(ctrl.visit_counts, {})
 
         # 5) WAIT_HUD_READY -> needs 2 consecutive hud_visible=True ticks (with screen=NONE) to resume ATO & record visit
@@ -756,6 +767,22 @@ class TestGoA4Controller(unittest.TestCase):
         self.assertFalse(act.pause_ato)
         self.assertFalse(act.reset_route_state)
         self.assertEqual(len(pointer.events), 0)
+
+    def test_partial_consist_length_is_emitted_when_full_stats_are_unavailable(self):
+        frame = self._dummy_frame()
+        length = ConsistLength(126, 6)
+        ctrl = GoA4Controller(
+            settings=GoA4Settings(poll_interval_sec=0.5),
+            pointer=NullPointerSender(),
+            detector=lambda _f: ScreenDetection(screen=RouteScreen.NONE),
+            consist_detector=lambda _f: None,
+            consist_length_detector=lambda _f: length,
+        )
+
+        action = ctrl.step(frame, hud_visible=False, now=1.0, active=False)
+
+        self.assertIsNone(action.consist_stats)
+        self.assertEqual(action.consist_length, length)
 
     def test_passive_consist_stats_emitted_once_per_unique_consist(self):
         frame = self._dummy_frame()
@@ -1122,22 +1149,23 @@ class TestGoA4Controller(unittest.TestCase):
         # First click on Start Route -> enters wait_hud_ready
         act1 = ctrl.step(frame, hud_visible=False, now=1.0, active=True)
         self.assertEqual(act1.state, "wait_hud_ready")
-        self.assertEqual(len(pointer.events), 1)
+        self.assertEqual(len(pointer.events), 2)
+        self.assertEqual([event["action"] for event in pointer.events], ["click", "move"])
 
         # Within click_cooldown_sec while CONFIRM_START is still visible -> waits without double-clicking
         act2 = ctrl.step(frame, hud_visible=False, now=1.5, active=True)
         self.assertEqual(act2.state, "wait_hud_ready")
-        self.assertEqual(len(pointer.events), 1)
+        self.assertEqual(len(pointer.events), 2)
 
         # Past click_cooldown_sec and CONFIRM_START is still on screen -> immediately retries without waiting 15s
         act3 = ctrl.step(frame, hud_visible=False, now=2.2, active=True)
         self.assertEqual(act3.state, "wait_hud_ready")
-        self.assertEqual(len(pointer.events), 2)
+        self.assertEqual(len(pointer.events), 4)
 
         # Next attempt hits max_retries=2 -> backs off instead of spam clicking
         act4 = ctrl.step(frame, hud_visible=False, now=3.5, active=True)
         self.assertEqual(act4.state, "confirm_start")
-        self.assertEqual(len(pointer.events), 2)
+        self.assertEqual(len(pointer.events), 4)
         self.assertIsNotNone(act4.log_message)
 
         # If screen changes to CHOOSE_DESTINATION, immediately handles it
@@ -1148,8 +1176,8 @@ class TestGoA4Controller(unittest.TestCase):
         )
         act5 = ctrl.step(frame, hud_visible=False, now=4.1, active=True)
         self.assertEqual(act5.state, "choose_destination")
-        self.assertEqual(len(pointer.events), 3)
-        self.assertEqual((pointer.events[2]["x"], pointer.events[2]["y"]), (150.0, 280.0))
+        self.assertEqual(len(pointer.events), 5)
+        self.assertEqual((pointer.events[4]["x"], pointer.events[4]["y"]), (150.0, 280.0))
 
     def test_hud_flicker_does_not_abort_active_route_screen(self):
         frame = self._dummy_frame()

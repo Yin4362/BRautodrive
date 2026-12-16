@@ -218,6 +218,10 @@ class E233TIMSPanel(tk.Frame):
         tk.Label(rc_top, text="PREV", font=(MONO_FONT, 8, "bold"), bg=BG_CARD, fg="#d1d5db").pack(side=tk.LEFT)
         self.tims_next_lbl = tk.Label(rc_top, text="NEXT STOP · --", font=(MONO_FONT, 9, "bold"), bg=BG_CARD, fg="#fde047")
         self.tims_next_lbl.pack(side=tk.LEFT, expand=True)
+        self.train_data_btn = tk.Button(rc_top, text="TRAIN DATA", font=(MONO_FONT, 7, "bold"),
+                                        bg=BG_SUB, fg="#fde047", relief=tk.RAISED, bd=1,
+                                        command=self.actions.open_train_data or (lambda: None))
+        self.train_data_btn.pack(side=tk.RIGHT, padx=(2, 4))
         tk.Label(rc_top, text="NEXT", font=(MONO_FONT, 8, "bold"), bg=BG_CARD, fg="#d1d5db").pack(side=tk.RIGHT)
 
         self.prog_canvas = tk.Canvas(route_card, height=22, bg=BG_CARD, highlightthickness=0)
@@ -634,7 +638,9 @@ class E233TIMSPanel(tk.Frame):
         self.tims_sig_lbl.config(text=f"信号 {tel.signal_aspect}", fg=sig_clr)
         self.tims_dep_lbl.config(text=f"発車 {tel.depart_hm}")
 
-        if tel.at_plat:
+        if tel.at_plat and tel.virt_stop_m is not None:
+            self.tims_next_lbl.config(text=f"PLAT {tel.plat_dist_m:.0f}m / EST {tel.virt_stop_m:.0f}m")
+        elif tel.at_plat:
             self.tims_next_lbl.config(text="AT PLATFORM")
         elif arr_mi is not None:
             self.tims_next_lbl.config(text=f"NEXT STOP · {arr_mi:.2f} mi")

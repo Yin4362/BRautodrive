@@ -18,6 +18,7 @@ from .config import (
     SPEED_LIMIT_READ_INTERVAL,
 )
 from .profiles import _atomic_write_json, _parse_bool_field, _profiles_dir
+from .train_data import clamp_coaches, clamp_train_length
 
 _log = logging.getLogger(__name__)
 
@@ -130,6 +131,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec("physics", "hold_brake_pos", "停車保持煞車 (hold_brake_pos)", "handle", -1.00, -0.10, "停穩時保持的煞車手柄比例（負值）"),
     # Station & Platform Creep
     SettingSpec("station", "stop_margin_m", "一般停車安全餘量 (stop_margin_m)", "m", 0.0, 30.0, "未見停車標時的停車提前量"),
+    SettingSpec("station", "plat_clear_margin_m", "列車尾端進站餘量 (plat_clear_margin_m)", "m", 0.0, 30.0, "虛擬停車點需留在列車尾端完全進入月台後"),
     SettingSpec("station", "stop_mark_margin_m", "停車標餘量 (stop_mark_margin_m)", "m", 0.0, 15.0, "偵測到停車標/月台末端時的停車餘量"),
     SettingSpec("station", "stop_no_accel_dist_m", "停車前禁加速距離 (stop_no_accel_dist_m)", "m", 0.0, 200.0, "距離停車標/月台末端小於此距離時禁止加速"),
     SettingSpec("station", "eoa_no_accel_dist_m", "紅燈前禁加速距離 (eoa_no_accel_dist_m)", "m", 0.0, 600.0, "接近紅燈 (EOA) 小於此距離時無條件禁止加速"),
@@ -261,6 +263,12 @@ class AppSettings:
 
     # Station & Platform Creep
     stop_margin_m: float = ATOParams.stop_margin_m
+    plat_clear_margin_m: float = ATOParams.plat_clear_margin_m
+    train_length_m: Optional[int] = None
+    train_coaches: Optional[int] = None
+    train_data_source: str = "none"
+    train_data_label: str = ""
+    train_data_locked: bool = False
     stop_mark_margin_m: float = ATOParams.stop_mark_margin_m
     stop_no_accel_dist_m: float = ATOParams.stop_no_accel_dist_m
     eoa_no_accel_dist_m: float = ATOParams.eoa_no_accel_dist_m
@@ -318,6 +326,13 @@ class AppSettings:
                 kwargs[key] = _parse_clamped_float(data[key], getattr(defaults, key), spec.min_val, spec.max_val)
 
         # Cross-field physics invariants
+        kwargs["train_length_m"] = clamp_train_length(data.get("train_length_m"))
+        kwargs["train_coaches"] = clamp_coaches(data.get("train_coaches"))
+        source = str(data.get("train_data_source", defaults.train_data_source)).strip()
+        kwargs["train_data_source"] = source if source in {"none", "consist_ocr", "preset", "manual"} else "none"
+        kwargs["train_data_label"] = str(data.get("train_data_label", defaults.train_data_label) or "")
+        kwargs["train_data_locked"] = _parse_bool_field(data.get("train_data_locked"), defaults.train_data_locked)
+
         a_max_brake = float(kwargs.get("a_max_brake", defaults.a_max_brake))
         a_service = float(kwargs.get("a_service", defaults.a_service))
         if a_service > a_max_brake:
@@ -447,6 +462,8 @@ class AppSettings:
             j_max=self.j_max,
             t_delay=self.t_delay,
             stop_margin_m=self.stop_margin_m,
+            train_length_m=float(self.train_length_m) if self.train_length_m is not None else None,
+            plat_clear_margin_m=self.plat_clear_margin_m,
             stop_mark_margin_m=self.stop_mark_margin_m,
             stop_no_accel_dist_m=self.stop_no_accel_dist_m,
             eoa_no_accel_dist_m=self.eoa_no_accel_dist_m,

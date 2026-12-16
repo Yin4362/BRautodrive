@@ -11,6 +11,8 @@ from typing import Optional
 
 from PIL import Image, ImageDraw, ImageTk
 
+from .train_data_panel import ETCSDataEntryView
+
 from .telemetry import (
     CabActions,
     CabTelemetry,
@@ -107,6 +109,9 @@ class ETCSDMIPanel(tk.Frame):
         self._dial_size: int = 264
         self._plan_horizon_idx: int = 1  # Index into ETCS_PLANNING_HORIZONS (default 2000 m)
         self._msg_scroll: int = 0
+        self._data_entry_open = False
+        self._data_entry_view: Optional[ETCSDataEntryView] = None
+        self._data_entry_overlay: Optional[tk.Frame] = None
 
         self._build_layout()
         self.update_telemetry(self._last_tel)
@@ -281,12 +286,14 @@ class ETCSDMIPanel(tk.Frame):
 
         # ---- MIDDLE COLUMN (Area D Planning Area + Area G Timetable/Telemetry — 300:150) ----
         mid_col = tk.Frame(self, bg=ETCS_BLACK)
+        self.mid_col = mid_col
         mid_col.grid(row=0, column=1, sticky="nsew")
         mid_col.columnconfigure(0, weight=1)
         mid_col.rowconfigure(0, weight=67)
         mid_col.rowconfigure(1, weight=33)
 
         area_d = self._cell(mid_col)
+        self.area_d = area_d
         area_d.grid(row=0, column=0, sticky="nsew", padx=(0, 1), pady=(0, 1))
         d_hdr = tk.Frame(area_d, bg=ETCS_DARK_BLUE)
         d_hdr.pack(fill=tk.X, padx=4, pady=(3, 1))
@@ -383,6 +390,7 @@ class ETCSDMIPanel(tk.Frame):
 
         # Area G (Depart / Clock / Accel / Handle)
         area_g = tk.Frame(mid_col, bg=ETCS_BLACK)
+        self.area_g = area_g
         area_g.grid(row=1, column=0, sticky="nsew")
         area_g.columnconfigure(0, weight=1, uniform="ag")
         area_g.columnconfigure(1, weight=1, uniform="ag")
@@ -415,6 +423,7 @@ class ETCSDMIPanel(tk.Frame):
             ("aws", "AWS\nDOOR", self.actions.test_door_aws),
             ("set", "SET\nPARAM", self.actions.open_settings),
             ("mode", "DMI\n→E233", lambda: self.actions.set_display_mode("e233")),
+            ("data", "DATA\nENTRY", self._toggle_train_data_entry),
         ]
         self.f_btns: dict[str, tk.Button] = {}
         for row_i, (k, text, cmd) in enumerate(f_specs):
@@ -433,6 +442,41 @@ class ETCSDMIPanel(tk.Frame):
             )
             btn.grid(row=row_i, column=0, sticky="nsew", pady=(0, 1))
             self.f_btns[k] = btn
+
+    def _toggle_train_data_entry(self) -> None:
+        if self._data_entry_open:
+            self._close_train_data_entry()
+            return
+        self._data_entry_open = True
+        self.area_d.grid_remove()
+        self.area_g.grid_remove()
+        overlay = tk.Frame(self.mid_col, bg=ETCS_DARK_BLUE)
+        overlay.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        overlay.columnconfigure(0, weight=1)
+        overlay.rowconfigure(0, weight=1)
+        self._data_entry_overlay = overlay
+        self._data_entry_view = ETCSDataEntryView(
+            overlay,
+            self._last_tel,
+            on_confirm=lambda data: self.actions.apply_train_data(data) if self.actions.apply_train_data else None,
+            on_close=self._close_train_data_entry,
+        )
+        self._data_entry_view.grid(row=0, column=0, sticky="nsew")
+        self.f_btns["data"].config(text="DATA\nCLOSE", fg=ETCS_YELLOW)
+
+    def _close_train_data_entry(self) -> None:
+        self._data_entry_open = False
+        if self._data_entry_overlay is not None:
+            self._data_entry_overlay.destroy()
+            self._data_entry_overlay = None
+        self._data_entry_view = None
+        self.area_d.grid()
+        self.area_g.grid()
+        if "data" in self.f_btns:
+            if self._last_tel.train_length_m is not None:
+                self.f_btns["data"].config(text=f"DATA\n{self._last_tel.train_length_m}m", fg=ETCS_GREY)
+            else:
+                self.f_btns["data"].config(text="DATA\n---m", fg=ETCS_ORANGE)
 
     def _step_plan_horizon(self, delta: int) -> None:
         new_idx = max(0, min(len(ETCS_PLANNING_HORIZONS) - 1, self._plan_horizon_idx + delta))
@@ -592,6 +636,10 @@ class ETCSDMIPanel(tk.Frame):
         c.create_rectangle(w - 54, by - 12, w - 10, by + 12, fill=mode_bg, outline=ETCS_DARK_GREY)
         c.create_text(w - 32, by, text=mode_sym, fill=mode_fg, font=(MONO_FONT, 10, "bold"))
         c.create_text(cx, by, text=f"ATO · {tel.goa_mode.value}", fill=ETCS_GREY, font=(MONO_FONT, 9, "bold"))
+        if tel.at_plat and tel.virt_stop_m is not None:
+            progress = max(0.0, tel.plat_dist_m)
+            c.create_text(cx, by - 22, text=f"PLAT {progress:.0f}m  EST {tel.virt_stop_m:.0f}m",
+                          fill=ETCS_YELLOW, font=(MONO_FONT, 8, "bold"))
 
     def _draw_distance_bar(self, tel: CabTelemetry) -> None:
         if not self.winfo_exists():
@@ -616,9 +664,12 @@ class ETCSDMIPanel(tk.Frame):
 
         csg = etcs_csg_state(tel)
         tgt_dist = _finite(tel.target_dist_m)
+        virtual_active = tel.at_plat and tel.virt_stop_m is not None
+        if tgt_dist is None and virtual_active:
+            tgt_dist = _finite(tel.virt_stop_m)
         target_active = (
             tgt_dist is not None
-            and (csg.regime in ("TSM", "RSM") or tel.signal_aspect == "RED" or tel.stop_mark)
+            and (virtual_active or csg.regime in ("TSM", "RSM") or tel.signal_aspect == "RED" or tel.stop_mark)
         )
         if target_active:
             ratio = log_distance_ratio(tgt_dist, 1000.0)
@@ -672,6 +723,8 @@ class ETCSDMIPanel(tk.Frame):
         lim = tel.effective_limit_mph or 0
         tgt = tel.target_speed_mph if tel.target_speed_mph is not None else lim
         tgt_dist = _finite(tel.target_dist_m)
+        if tgt_dist is None and tel.at_plat:
+            tgt_dist = _finite(tel.virt_stop_m)
         y_mark: Optional[float] = None
         if tgt_dist is not None:
             dist_r = etcs_planning_distance_ratio(tgt_dist, horizon_m)
@@ -822,12 +875,25 @@ class ETCSDMIPanel(tk.Frame):
 
         # Area D next stop
         arr_mi = _finite(tel.arr_mi)
-        if tel.at_plat:
+        if tel.at_plat and tel.virt_stop_m is not None:
+            self.d_next_lbl.config(text=f"PLAT {tel.plat_dist_m:.0f}m · EST {tel.virt_stop_m:.0f}m")
+        elif tel.at_plat:
             self.d_next_lbl.config(text="AT PLATFORM")
         elif arr_mi is not None:
             self.d_next_lbl.config(text=f"NEXT {arr_mi:.2f} mi")
         else:
             self.d_next_lbl.config(text="NEXT --")
+
+        if tel.at_plat and tel.virt_stop_m is not None:
+            self.a4_lbl.config(text=f"EST {tel.virt_stop_m:.0f}m")
+        else:
+            self.a4_lbl.config(text="")
+
+        if "data" in self.f_btns and not self._data_entry_open:
+            if tel.train_length_m is not None:
+                self.f_btns["data"].config(text=f"DATA\n{tel.train_length_m}m", fg=ETCS_GREY)
+            else:
+                self.f_btns["data"].config(text="DATA\n---m", fg=ETCS_ORANGE)
 
         # Area E1 Safe Radio (ST03/ST04) & E5-E9 scrollable 5-line messages
         self._draw_radio_status(tel.monitoring)

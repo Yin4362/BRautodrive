@@ -460,10 +460,16 @@ class PowerModeController:
                 and (at_plat or (dist_mi is not None and dist_mi <= 1.2))
             )
             or (
-                then_sup == "none"
+                cur_sup is None
+                and then_sup == "none"
                 and dist_mi is not None
                 and dist_mi <= 0.8
             )
+        )
+        offwire_station = (
+            current_station
+            if cur_sup == "none"
+            else (then_station if then_sup == "none" else (current_station or then_station))
         )
         # Only proactively toggle engines/battery when we are known to be on OHLE (pan_up is True).
         # If pan_up is unknown at an unelectrified spawn (cur_sup == "none"), sending 'O' would
@@ -477,7 +483,7 @@ class PowerModeController:
                         flag="start_engines",
                         key="o",
                         label="Start Engines",
-                        reason=f"前方非電氣化區間（{current_station or then_station}），預先啟動柴油引擎",
+                        reason=f"前方非電氣化區間（{offwire_station}），預先啟動柴油引擎",
                         target_mode="diesel",
                     )
                 if self.engine_on is True:
@@ -487,7 +493,7 @@ class PowerModeController:
                         flag="lower_pantograph",
                         key="p",
                         label="Lower Pantograph",
-                        reason=f"進入非電氣化區間（{current_station or then_station}），自動降弓",
+                        reason=f"進入非電氣化區間（{offwire_station}），自動降弓",
                         target_mode="diesel",
                     )
             elif "battery" in self.capabilities:
@@ -498,7 +504,7 @@ class PowerModeController:
                         flag="enable_battery",
                         key="9",
                         label="Enable Battery",
-                        reason=f"前方非電氣化區間（{current_station or then_station}），啟用電池模式",
+                        reason=f"前方非電氣化區間（{offwire_station}），啟用電池模式",
                         target_mode="battery",
                     )
                 self._phase = "to_offwire_lower_pan"
@@ -507,7 +513,7 @@ class PowerModeController:
                     flag="lower_pantograph",
                     key="p",
                     label="Lower Pantograph",
-                    reason=f"進入非電氣化區間（{current_station or then_station}），自動降弓",
+                    reason=f"進入非電氣化區間（{offwire_station}），自動降弓",
                     target_mode="battery",
                 )
 

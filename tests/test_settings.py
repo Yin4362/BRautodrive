@@ -27,7 +27,32 @@ class TestAppSettings(unittest.TestCase):
             self.assertGreaterEqual(val, spec.min_val)
             self.assertLessEqual(val, spec.max_val)
 
-    def test_to_ato_params_propagates_custom_values(self) -> None:
+    def test_train_data_and_platform_margin_roundtrip(self) -> None:
+        settings = AppSettings.from_dict({
+            "plat_clear_margin_m": 8.5,
+            "train_length_m": 130,
+            "train_coaches": 5,
+            "train_data_source": "manual",
+            "train_data_label": "80X 5c",
+            "train_data_locked": True,
+        })
+        self.assertEqual(settings.plat_clear_margin_m, 8.5)
+        self.assertEqual(settings.train_length_m, 130)
+        self.assertEqual(settings.train_coaches, 5)
+        self.assertEqual(settings.train_data_source, "manual")
+        self.assertEqual(settings.train_data_label, "80X 5c")
+        self.assertTrue(settings.train_data_locked)
+        self.assertEqual(AppSettings.from_dict(settings.to_dict()), settings)
+        self.assertEqual(AppSettings.from_dict({"plat_clear_margin_m": 90}).plat_clear_margin_m, 30.0)
+        self.assertEqual(AppSettings.from_dict({"train_length_m": 900}).train_length_m, 600)
+        self.assertEqual(AppSettings.from_dict({"train_coaches": 0}).train_coaches, 1)
+        self.assertIsNotNone(next(s for s in SETTING_SPECS if s.key == "plat_clear_margin_m" and s.group == "station"))
+
+    def test_to_ato_params_includes_train_length_and_clearance(self) -> None:
+        params = AppSettings(train_length_m=130, plat_clear_margin_m=8.0).to_ato_params()
+        self.assertEqual(params.train_length_m, 130.0)
+        self.assertEqual(params.plat_clear_margin_m, 8.0)
+
         s = AppSettings(
             a_service=0.60,
             stop_mark_margin_m=0.5,

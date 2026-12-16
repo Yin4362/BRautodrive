@@ -12,10 +12,12 @@ from typing import Callable, Mapping, Optional, Sequence
 from PIL import Image
 
 from .goa4_vision import (
+    ConsistLength,
     ConsistStats,
     RouteCard,
     RouteScreen,
     ScreenDetection,
+    detect_consist_length,
     detect_consist_stats,
     detect_screen,
 )
@@ -32,6 +34,16 @@ STATE_WAIT_HUD_READY = "wait_hud_ready"
 _FUZZY_THRESHOLD = 0.78
 _SCROLL_STEP_DELTA = -3
 _SCROLL_BACK_DELTA = 3
+CURSOR_PARK_FRAC: tuple[float, float] = (0.12, 0.28)
+
+
+def park_cursor(pointer: PointerSender, frame_size: tuple[int, int]) -> None:
+    """Best-effort move away from the bottom driving HUD after a successful start click."""
+    try:
+        w, h = frame_size
+        pointer.move(w * CURSOR_PARK_FRAC[0], h * CURSOR_PARK_FRAC[1], frame_size)
+    except Exception:
+        pass
 
 
 @dataclass
@@ -44,6 +56,7 @@ class GoA4Action:
     state: str = STATE_IDLE
     consist_stats: Optional[ConsistStats] = None
     log_message: Optional[str] = None
+    consist_length: Optional[ConsistLength] = None
 
 
 # ---------------------------------------------------------------------------
@@ -317,12 +330,14 @@ class GoA4Controller:
         detector: Callable[[Image.Image], ScreenDetection] = detect_screen,
         consist_detector: Callable[[Image.Image], Optional[ConsistStats]] = detect_consist_stats,
         rng: Optional[random.Random] = None,
+        consist_length_detector: Callable[[Image.Image], Optional[ConsistLength]] = detect_consist_length,
     ) -> None:
         self._lock = threading.RLock()
         self.settings: GoA4Settings = settings
         self._pointer: PointerSender = pointer
         self._detector = detector
         self._consist_detector = consist_detector
+        self._consist_length_detector = consist_length_detector
         self._rng = rng
 
         self.state: str = STATE_IDLE
@@ -342,6 +357,7 @@ class GoA4Controller:
         self._hud_ready_ticks: int = 0
         self._wait_hud_screen_cleared: bool = False
         self._last_consist_stats: Optional[ConsistStats] = None
+        self._last_consist_length: Optional[ConsistLength] = None
 
         # Scroll-scan state for CHOOSE_DESTINATION / CHOOSE_PATTERN
         self._scan_phase: str = "idle"  # "idle" | "scanning" | "scrolling_back"
@@ -416,17 +432,24 @@ class GoA4Controller:
         self,
         frame: Image.Image,
         regions: Optional[dict[str, dict[str, int]]] = None,
-    ) -> tuple[Optional[ConsistStats], Optional[str]]:
+    ) -> tuple[Optional[ConsistStats], Optional[ConsistLength], Optional[str]]:
         stats = self._call_detector(self._consist_detector, frame, regions)
-        if stats is None or stats == self._last_consist_stats:
-            return None, None
-        self._last_consist_stats = stats
-        msg = (
-            f"GoA4: Consist Stats ({stats.top_speed_mph} mph, "
-            f"accel {stats.acceleration_mps2:.2f} m/s², "
-            f"brake {stats.braking_mps2:.2f} m/s², {stats.coaches} coaches)"
-        )
-        return stats, msg
+        if stats is not None:
+            if stats == self._last_consist_stats:
+                return None, None, None
+            self._last_consist_stats = stats
+            msg = (
+                f"GoA4: Consist Stats ({stats.top_speed_mph} mph, "
+                f"accel {stats.acceleration_mps2:.2f} m/s², "
+                f"brake {stats.braking_mps2:.2f} m/s², {stats.coaches} coaches)"
+            )
+            return stats, None, msg
+
+        length = self._call_detector(self._consist_length_detector, frame, regions)
+        if length is None or length == self._last_consist_length:
+            return None, None, None
+        self._last_consist_length = length
+        return None, length, f"GoA4: partial Consist Stats ({length.length_m} m)"
 
     def _step_wait_hud_ready_no_screen(
         self,
@@ -681,7 +704,11 @@ class GoA4Controller:
                 self._wait_hud_screen_cleared = True
                 return self._step_wait_hud_ready_no_screen(hud_visible, now)
 
-            stats, stats_msg = (None, None) if hud_visible else self._poll_consist_stats(frame, regions=regions)
+            stats, partial_length, stats_msg = (
+                (None, None, None)
+                if hud_visible
+                else self._poll_consist_stats(frame, regions=regions)
+            )
             if self.state != STATE_IDLE:
                 self._none_streak += 1
                 # Reset immediately when HUD reappears or GoA4 is inactive; otherwise require
@@ -705,6 +732,7 @@ class GoA4Controller:
                 resume_ato=False,
                 state=self.state,
                 consist_stats=stats,
+                consist_length=partial_length,
                 log_message=stats_msg,
             )
 
@@ -797,6 +825,7 @@ class GoA4Controller:
                     state=self.state,
                     log_message="GoA4: click failed on Start Route (retrying)",
                 )
+            park_cursor(self._pointer, frame_size)
             self._transition_to(STATE_WAIT_HUD_READY)
             self._wait_hud_since = now
             self._hud_ready_ticks = 0

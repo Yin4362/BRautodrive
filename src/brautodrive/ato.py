@@ -51,6 +51,8 @@ class ATOParams:
     plat_creep_min_mph: float = 5.0     # Floor of in-platform decreasing creep curve
     plat_creep_decay_mph_per_s: float = 1.0   # Time decay of in-platform target speed (mph/s)
     plat_creep_decay_mph_per_m: float = 0.10  # Distance decay of in-platform target speed (mph/m)
+    train_length_m: Optional[float] = None
+    plat_clear_margin_m: float = 5.0
     a_signal_approach: float = 0.55     # Comfortable decel (m/s^2) for distant yellow/YY signals
 
     # Davis running resistance specific deceleration: r_b(v) = davis_a + davis_b*v + davis_c*v^2 (m/s^2)
@@ -90,6 +92,8 @@ class ATODecision:
     a_hat: float                  # Estimated current acceleration (m/s^2)
     regime: str                   # "tract", "cruise", "coast", "brake", "flare", "hold", "eb"
     emergency_brake: bool = False # True when ATP Emergency Brake ('E') intervention is active
+    plat_dist_m: float = 0.0
+    virt_stop_m: Optional[float] = None
 
 
 def davis_decel(v_mps: float, params: ATOParams) -> float:
@@ -902,6 +906,12 @@ class ATOController:
                 a_cmd=-p.a_service,
                 a_hat=a_hat,
                 regime="hold",
+                plat_dist_m=self._plat_dist_m,
+                virt_stop_m=(
+                    max(0.0, float(p.train_length_m) + max(0.0, float(p.plat_clear_margin_m)) - self._plat_dist_m)
+                    if at_plat and stop_dist_m is None and p.train_length_m is not None and p.train_length_m > 0.0
+                    else None
+                ),
             )
             self.last_decision = dec
             return dec
@@ -978,6 +988,8 @@ class ATOController:
         #   cap at plat_in_start_mph and let braking_envelope(stop_dist_m) handle the
         #   deceleration curve so we do not brake down to 5 mph hundreds of meters early.
         # - Only fall back to the time/distance decay curve when stop_dist_m is unknown.
+        virt_stop_m: Optional[float] = None
+        v_virt_mps: Optional[float] = None
         if at_plat:
             if stop_dist_m is not None:
                 self._plat_entered_t = None
@@ -990,11 +1002,30 @@ class ATOController:
                 else:
                     self._plat_dist_m += v_mps * dt
                 elapsed_plat_s = max(0.0, now_t - self._plat_entered_t)
-                decay_mph = max(
-                    elapsed_plat_s * p.plat_creep_decay_mph_per_s,
-                    self._plat_dist_m * p.plat_creep_decay_mph_per_m,
-                )
-                v_plat_cap_mph = max(p.plat_creep_min_mph, p.plat_in_start_mph - decay_mph)
+                if p.train_length_m is not None and p.train_length_m > 0.0:
+                    target_entry_m = float(p.train_length_m) + max(0.0, float(p.plat_clear_margin_m))
+                    virt_stop_m = max(0.0, target_entry_m - self._plat_dist_m)
+                    v_plat_cap_mph = p.plat_in_start_mph
+                    v_virt_mps = braking_envelope(
+                        virt_stop_m, v_mps, eff_params, stop_margin_m=p.stop_mark_margin_m
+                    )[0]
+                    v_env_mps = v_virt_mps if v_env_mps is None else min(v_env_mps, v_virt_mps)
+                    if virt_stop_m <= 0.5 or (virt_stop_m <= 1.5 and now_speed_mph <= 1.0):
+                        self._integral = 0.0
+                        hold_u = p.hold_brake_pos
+                        dec = ATODecision(
+                            handle=hold_u, v_ref_mph=0.0, v_env_mph=0.0,
+                            a_cmd=-p.a_service, a_hat=a_hat, regime="hold",
+                            plat_dist_m=self._plat_dist_m, virt_stop_m=virt_stop_m,
+                        )
+                        self.last_decision = dec
+                        return dec
+                else:
+                    decay_mph = max(
+                        elapsed_plat_s * p.plat_creep_decay_mph_per_s,
+                        self._plat_dist_m * p.plat_creep_decay_mph_per_m,
+                    )
+                    v_plat_cap_mph = max(p.plat_creep_min_mph, p.plat_in_start_mph - decay_mph)
             v_plat_cap_mps = v_plat_cap_mph * MPH_TO_MPS
             v_ceil_mps = v_plat_cap_mps if v_ceil_mps is None else min(v_ceil_mps, v_plat_cap_mps)
             eff_limit_mph = v_plat_cap_mph if eff_limit_mph is None else min(eff_limit_mph, v_plat_cap_mph)
@@ -1182,7 +1213,11 @@ class ATOController:
         if no_accel and allow_plat_approach_accel:
             v_ref_mps = min(v_ref_mps, approach_cap_mph * MPH_TO_MPS)
         eff_caller_no_accel = no_accel and not allow_plat_approach_accel
-        eff_no_accel = eff_caller_no_accel or eoa_no_accel or self._overspeed_braking
+        virtual_no_accel = (
+            virt_stop_m is not None and virt_stop_m <= 30.0
+            and v_virt_mps is not None and v_mps >= v_virt_mps - 0.5
+        )
+        eff_no_accel = eff_caller_no_accel or eoa_no_accel or self._overspeed_braking or virtual_no_accel
 
         err_v = v_ref_mps - v_mps  # positive = too slow, negative = too fast
 
@@ -1229,6 +1264,8 @@ class ATOController:
                 a_cmd=-drag,
                 a_hat=a_hat,
                 regime="coast",
+                plat_dist_m=self._plat_dist_m,
+                virt_stop_m=virt_stop_m,
             )
             self.last_decision = dec
             return dec
@@ -1291,6 +1328,8 @@ class ATOController:
             a_cmd=a_cmd,
             a_hat=a_hat,
             regime=regime,
+            plat_dist_m=self._plat_dist_m,
+            virt_stop_m=virt_stop_m,
         )
         self.last_decision = dec
         return dec

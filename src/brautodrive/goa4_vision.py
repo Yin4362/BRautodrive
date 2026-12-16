@@ -69,6 +69,12 @@ class ScreenDetection:
 
 
 @dataclass
+class ConsistLength:
+    length_m: int
+    coaches: Optional[int]
+
+
+@dataclass
 class ConsistStats:
     top_speed_mph: int
     acceleration_mps2: float
@@ -348,6 +354,27 @@ def parse_card_text(
         "stops": stops,
         "raw_text": raw_text,
     }
+
+
+def parse_consist_length_text(text: str) -> Optional[ConsistLength]:
+    """Parse available length/coaches even when other Consist Stats OCR is incomplete."""
+    if not text or not text.strip():
+        return None
+
+    match = re.search(r"length\D{0,16}(\d{1,4})\s*m\b(?!\s*/|ph|in)", text, re.IGNORECASE)
+    if not match:
+        match = re.search(r"\b(\d{1,4})\s*m\b(?!\s*/|ph|in)", text, re.IGNORECASE)
+    if not match:
+        return None
+    length_m = int(match.group(1))
+    if length_m <= 0:
+        return None
+
+    coaches_match = re.search(r"coach\w*\D{0,16}(\d{1,2})\b", text, re.IGNORECASE)
+    coaches = int(coaches_match.group(1)) if coaches_match else None
+    if coaches is not None and coaches <= 0:
+        coaches = None
+    return ConsistLength(length_m=length_m, coaches=coaches)
 
 
 def parse_consist_stats_text(text: str) -> Optional[ConsistStats]:
@@ -1388,6 +1415,24 @@ def detect_consist_stats(
             )
         return parsed
     return _parse_consist_panel_rows(panel)
+
+
+def detect_consist_length(
+    frame: Image.Image,
+    regions: Optional[dict[str, dict[str, int]]] = None,
+) -> Optional[ConsistLength]:
+    """Read train length/coaches independently of other possibly incomplete stats."""
+    if frame is None or frame.width < 64 or frame.height < 64:
+        return None
+    panel_raw, _ = _crop_region_or_frac(frame, regions, "consist_stats", 0.855, 0.085, 0.992, 0.42)
+    panel = panel_raw if panel_raw.mode == "RGB" else panel_raw.convert("RGB")
+    if not _looks_like_consist_panel(panel):
+        return None
+    text = _ocr_crop(panel, psm=6, invert=True, scale=2)
+    low = text.lower()
+    if "consist stats" not in low and not ("consist" in low and "stats" in low):
+        return None
+    return parse_consist_length_text(text)
 
 
 def _find_horizontal_pill_box(

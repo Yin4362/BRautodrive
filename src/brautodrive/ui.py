@@ -19,6 +19,8 @@ from .cab_display import (
     CabTelemetry,
     E233TIMSPanel,
     ETCSDMIPanel,
+    ETCSDataEntryView,
+    open_train_data_dialog,
     GlobalHotkeyListener,
     GoADepartureController,
     GoAMode,
@@ -63,7 +65,7 @@ from .controls import (
     round_step,
     test_door_aws,
 )
-from .goa4 import GoA4Controller
+from .goa4 import GoA4Controller, park_cursor
 from .goa4_vision import find_guard_request_accept_button
 from .hud_pipeline import (
     HudLoopState,
@@ -143,6 +145,7 @@ from .settings import (
 )
 from .status import StatusBadge, StatusLogBuffer, StatusSnapshot, compute_status_badges
 from .throttle import AdvancedThrottleController
+from .train_data import TrainData
 
 UI_FONT = "Microsoft JhengHei" if sys.platform == "win32" else "Noto Sans CJK TC"
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
@@ -238,6 +241,15 @@ class BRMonitorApp:
             self.train_profiles[0],
         )
         self.app_settings = load_app_settings()
+        self.train_data = TrainData(
+            self.app_settings.train_length_m,
+            self.app_settings.train_coaches,
+            self.app_settings.train_data_source,
+            self.app_settings.train_data_label,
+            self.app_settings.train_length_m is not None,
+            self.app_settings.train_data_locked,
+        )
+        self._last_ocr_train_data: TrainData | None = None
         self.app_settings.apply_runtime_env(preserve_existing=True)
         self.display_mode = self.app_settings.display_mode
         self.window_alpha = self.app_settings.window_alpha
@@ -292,6 +304,8 @@ class BRMonitorApp:
             set_goa_mode=self._set_goa_mode,
             set_alpha=self._set_window_alpha,
             trigger_ato_start=self._trigger_ato_start,
+            apply_train_data=self._apply_train_data,
+            open_train_data=self._open_train_data_dialog,
         )
 
         self._build_ui()
@@ -608,6 +622,9 @@ class BRMonitorApp:
         self.top_btn = tk.Button(ctrl, text="置頂: 關", font=(UI_FONT, 10, "bold"), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=self._toggle_top)
         self.top_btn.pack(side=tk.LEFT, padx=(8, 0))
         tk.Button(ctrl, text="參數設定", font=(UI_FONT, 10, "bold"), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=self._open_settings_dialog).pack(side=tk.LEFT, padx=(8, 0))
+        self.train_data_btn = tk.Button(ctrl, text="列車資料: --", font=(UI_FONT, 10, "bold"), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=self._open_train_data_dialog)
+        self.train_data_btn.pack(side=tk.LEFT, padx=(8, 0))
+        self._refresh_train_data_button()
         self.fs_btn = tk.Button(ctrl, text="全螢幕", font=(UI_FONT, 10), bg="#334155", fg=fg, relief=tk.FLAT, padx=10, pady=6, command=lambda: self._set_fs(not self.fullscreen))
         self.fs_btn.pack(side=tk.RIGHT)
 
@@ -846,7 +863,59 @@ class BRMonitorApp:
             power_notches=tp.power_notches,
             brake_notches=tp.brake_notches,
             recent_logs=recent,
+            train_length_m=self.train_data.length_m,
+            train_coaches=self.train_data.coaches,
+            train_data_source=self.train_data.source,
+            train_data_label=self.train_data.preset_label,
+            train_data_validated=self.train_data.validated,
+            train_data_locked=self.train_data.locked,
+            ocr_length_m=self._last_ocr_train_data.length_m if self._last_ocr_train_data else None,
+            ocr_coaches=self._last_ocr_train_data.coaches if self._last_ocr_train_data else None,
+            plat_dist_m=dec.plat_dist_m if dec is not None else 0.0,
+            virt_stop_m=dec.virt_stop_m if dec is not None else None,
+            train_profile_id=tp.id,
         )
+
+    def _refresh_train_data_button(self) -> None:
+        button = getattr(self, "train_data_btn", None)
+        if button is None:
+            return
+        data = self.train_data
+        text = f"列車資料: {data.length_m}m ({data.coaches}c)" if data.length_m is not None else "列車資料: --"
+        button.config(text=text)
+
+    def _open_train_data_dialog(self) -> None:
+        open_train_data_dialog(self.root, self._build_cab_telemetry(), self._apply_train_data)
+
+    def _apply_train_data(self, train_data: TrainData) -> None:
+        self.train_data = train_data
+        self._refresh_train_data_button()
+        self.app_settings.train_length_m = train_data.length_m
+        self.app_settings.train_coaches = train_data.coaches
+        self.app_settings.train_data_source = train_data.source
+        self.app_settings.train_data_label = train_data.preset_label
+        self.app_settings.train_data_locked = train_data.locked
+        params = replace(
+            self.adv_ctrl.ato.params,
+            train_length_m=float(train_data.length_m) if train_data.validated and train_data.length_m else None,
+            plat_clear_margin_m=self.app_settings.plat_clear_margin_m,
+        )
+        self.adv_ctrl.set_ato_params(params)
+        save_app_settings(self.app_settings)
+        self._push_cab_telemetry(force=True)
+
+    def _apply_partial_consist_length(self, consist_length) -> None:
+        self._last_ocr_train_data = TrainData(
+            length_m=consist_length.length_m,
+            coaches=consist_length.coaches,
+            source="consist_ocr",
+            preset_label="Consist OCR",
+            validated=True,
+        )
+        if not self.train_data.locked:
+            self._apply_train_data(self._last_ocr_train_data)
+            self._ui(alt=f"偵測列車長度 {consist_length.length_m} m")
+        self._push_cab_telemetry(force=True)
 
     def _push_cab_telemetry(self, force: bool = False) -> None:
         has_embedded = self._embedded_cab_panel is not None
@@ -1342,7 +1411,13 @@ class BRMonitorApp:
                 return None, f"{label} 必須為非負整數或留空"
 
         def _save_and_apply():
-            parsed: dict[str, object] = {}
+            parsed: dict[str, object] = {
+                "train_length_m": self.app_settings.train_length_m,
+                "train_coaches": self.app_settings.train_coaches,
+                "train_data_source": self.app_settings.train_data_source,
+                "train_data_label": self.app_settings.train_data_label,
+                "train_data_locked": self.app_settings.train_data_locked,
+            }
             for spec in SETTING_SPECS:
                 val, err = validate_setting_value(spec.key, vars_by_key[spec.key].get())
                 if err is not None:
@@ -1834,6 +1909,15 @@ class BRMonitorApp:
                 a_max_tract=a_tract,
                 a_max_brake=a_brake,
             )
+        self._last_ocr_train_data = TrainData(
+            length_m=stats.length_m,
+            coaches=stats.coaches,
+            source="consist_ocr",
+            preset_label="Consist OCR",
+            validated=True,
+        )
+        if not self.train_data.locked:
+            self._apply_train_data(self._last_ocr_train_data)
         pmodes = getattr(stats, "power_modes", None)
         if pmodes:
             caps = infer_power_capabilities(self.train_profile.name, pmodes)
@@ -2922,6 +3006,8 @@ class BRMonitorApp:
                                     self._ui(alt=act.log_message)
                                 if act is not None and act.consist_stats is not None:
                                     self._apply_consist_stats(act.consist_stats)
+                                elif act is not None and act.consist_length is not None:
+                                    self._apply_partial_consist_length(act.consist_length)
                                 if act is not None and act.pause_ato and self.auto_drive:
                                     self._set_auto_drive(False, "偵測到路線結束/選路畫面，暫停自動駕駛")
                                 if act is not None and act.reset_route_state:
@@ -3383,6 +3469,8 @@ class BRMonitorApp:
                         self._ui(alt=act.log_message)
                     if act is not None and act.consist_stats is not None:
                         self._apply_consist_stats(act.consist_stats)
+                    elif act is not None and act.consist_length is not None:
+                        self._apply_partial_consist_length(act.consist_length)
                     if act is not None and act.pause_ato and self.auto_drive:
                         self._set_auto_drive(False, "偵測到路線結束/選路畫面，暫停自動駕駛")
                     if act is not None and act.reset_route_state:
@@ -3407,6 +3495,8 @@ class BRMonitorApp:
                                         accept_pos[0], accept_pos[1], (frame.width, frame.height)
                                     )
                                 )
+                                if clicked:
+                                    park_cursor(self.goa4_ctrl._pointer, (frame.width, frame.height))
                             self._last_guard_req_click_t = now
                             if clicked:
                                 self._ui(alt="偵測到 Guard Request，已自動點擊 Accept")

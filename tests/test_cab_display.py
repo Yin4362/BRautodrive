@@ -43,6 +43,35 @@ from brautodrive.settings import AppSettings, load_app_settings, save_app_settin
 
 
 class TestCabTelemetryAndMath(unittest.TestCase):
+    def test_train_data_and_virtual_stop_telemetry_defaults_and_values(self) -> None:
+        self.assertEqual(CabTelemetry().train_data_source, "none")
+        self.assertIsNone(CabTelemetry().virt_stop_m)
+        tel = CabTelemetry(
+            train_length_m=130,
+            train_coaches=5,
+            train_data_source="preset",
+            train_data_label="80X 5c",
+            train_data_validated=True,
+            train_data_locked=True,
+            ocr_length_m=128,
+            ocr_coaches=5,
+            plat_dist_m=42.0,
+            virt_stop_m=93.0,
+            train_profile_id="class_800",
+        )
+        self.assertEqual(tel.train_length_m, 130)
+        self.assertEqual(tel.train_coaches, 5)
+        self.assertTrue(tel.train_data_validated and tel.train_data_locked)
+        self.assertEqual(tel.virt_stop_m, 93.0)
+
+    def test_cab_actions_train_data_callbacks_are_optional(self) -> None:
+        from brautodrive.cab_display.telemetry import CabActions
+
+        noop = lambda: None
+        actions = CabActions(noop, noop, noop, noop, noop, noop, noop, noop, lambda _: None, lambda _: None, noop)
+        self.assertIsNone(actions.apply_train_data)
+        self.assertIsNone(actions.open_train_data)
+
     def test_etcs_supervision_states_and_era_colors(self) -> None:
         normal = CabTelemetry(now_speed_mph=70, civil_limit_mph=90)
         self.assertEqual(etcs_supervision_state(normal), "normal")
